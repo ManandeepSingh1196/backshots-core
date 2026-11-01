@@ -14,16 +14,22 @@ import os
 import re
 import tempfile
 import zipfile
-from zlib import error as zlib_error
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
+from zlib import error as zlib_error
 
 import httpx
 import polars as pl
-from tenacity import RetryError, Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import (
+    RetryError,
+    Retrying,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from bt.core.errors import ArchiveError, ChecksumMismatchError
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA, Market, Timeframe, check_symbol
@@ -98,7 +104,10 @@ def kline_archive_files(
         last = min(end, today - timedelta(days=1))
         while day <= last:
             files.append(
-                _file(_kline_url(market, symbol, timeframe, "daily", f"{day:%Y-%m-%d}"), f"{day:%Y-%m-%d}")
+                _file(
+                    _kline_url(market, symbol, timeframe, "daily", f"{day:%Y-%m-%d}"),
+                    f"{day:%Y-%m-%d}",
+                )
             )
             day += timedelta(days=1)
     return files
@@ -140,21 +149,21 @@ class ArchiveData:
     csv: bytes
 
 
-class _Retryable(Exception):
+class _RetryableError(Exception):
     """Internal marker for a failure worth retrying (transport error, 5xx, 429)."""
 
 
 def _get(client: httpx.Client, url: str) -> httpx.Response:
-    """GET once. Returns 200 or 404; raises _Retryable or ArchiveError otherwise."""
+    """GET once. Returns 200 or 404; raises _RetryableError or ArchiveError otherwise."""
     try:
         resp = client.get(url)
     except httpx.TransportError as exc:
-        raise _Retryable(f"{url}: {exc!r}") from exc
+        raise _RetryableError(f"{url}: {exc!r}") from exc
     code = resp.status_code
     if code in (200, 404):
         return resp
     if code >= 500 or code == 429:
-        raise _Retryable(f"{url}: HTTP {code}")
+        raise _RetryableError(f"{url}: HTTP {code}")
     raise ArchiveError(f"{url}: HTTP {code}")
 
 
@@ -162,7 +171,7 @@ def _get_with_retries(client: httpx.Client, url: str) -> httpx.Response:
     retrying = Retrying(
         stop=stop_after_attempt(_MAX_ATTEMPTS),
         wait=wait_exponential(multiplier=_BACKOFF_SECONDS),
-        retry=retry_if_exception_type(_Retryable),
+        retry=retry_if_exception_type(_RetryableError),
         reraise=False,
     )
     try:
@@ -239,7 +248,9 @@ def _from_cache(file: ArchiveFile, zip_path: Path, sum_path: Path) -> ArchiveDat
     return ArchiveData(file=file, sha256=actual, csv=csv)
 
 
-def download_archive(client: httpx.Client, file: ArchiveFile, cache_dir: Path) -> ArchiveData | None:
+def download_archive(
+    client: httpx.Client, file: ArchiveFile, cache_dir: Path
+) -> ArchiveData | None:
     """Download `file` with SHA-256 verification and an on-disk cache.
 
     Returns None if Binance does not publish it (checksum 404). A verified cache hit makes
@@ -305,7 +316,9 @@ def _integer(field: str, line: int, name: str) -> int:
 
 
 def _ts_series(values: list[int]) -> pl.Series:
-    return pl.Series("ts", values, dtype=pl.Int64).cast(pl.Datetime("us")).dt.replace_time_zone("UTC")
+    return (
+        pl.Series("ts", values, dtype=pl.Int64).cast(pl.Datetime("us")).dt.replace_time_zone("UTC")
+    )
 
 
 def parse_klines_csv(raw: bytes) -> pl.DataFrame:
@@ -317,7 +330,9 @@ def parse_klines_csv(raw: bytes) -> pl.DataFrame:
     if rows and rows[0][1][0].strip() == "open_time":
         rows = rows[1:]
     ts: list[int] = []
-    cols: dict[str, list[float]] = {k: [] for k in ("open", "high", "low", "close", "volume", "quote_volume")}
+    cols: dict[str, list[float]] = {
+        k: [] for k in ("open", "high", "low", "close", "volume", "quote_volume")
+    }
     trades: list[int] = []
     for line, f in rows:
         if len(f) != _KLINE_COLUMNS:
@@ -348,7 +363,11 @@ def parse_funding_csv(raw: bytes) -> pl.DataFrame:
         missing = [h for h in ("calc_time", "last_funding_rate") if h not in header]
         if missing:
             raise ArchiveError(f"line {rows[0][0]}: funding header lacks {missing}")
-        t_idx, r_idx, width = header.index("calc_time"), header.index("last_funding_rate"), len(header)
+        t_idx, r_idx, width = (
+            header.index("calc_time"),
+            header.index("last_funding_rate"),
+            len(header),
+        )
         rows = rows[1:]
     ts: list[int] = []
     rates: list[float] = []

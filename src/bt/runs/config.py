@@ -66,7 +66,10 @@ _MODEL = ConfigDict(frozen=True, extra="forbid")
 
 
 class RunSection(BaseModel):
-    """Run identity and window. Invariants: frozen; start <= end (inclusive); finite positive amounts."""
+    """Run identity and window.
+
+    Invariants: frozen; start <= end (inclusive); finite positive amounts.
+    """
 
     model_config = _MODEL
 
@@ -266,7 +269,9 @@ def _apply(raw: dict[str, object], path: tuple[str, ...], value: object) -> None
     for i, part in enumerate(path[:-1]):
         child: object = node.setdefault(part, {})
         if not isinstance(child, dict):
-            raise ConfigError(f"cannot set {'.'.join(path)}: {'.'.join(path[: i + 1])} is not a table")
+            raise ConfigError(
+                f"cannot set {'.'.join(path)}: {'.'.join(path[: i + 1])} is not a table"
+            )
         node = cast("dict[str, object]", child)
     node[path[-1]] = value
 
@@ -306,11 +311,21 @@ def resolve_config(config: RunConfig) -> RunConfig:
         params = _PARAMS_ADAPTER.validate_python(dumped)
     except ValidationError as exc:
         raise ConfigError(f"resolved params are not JSON values: {exc}") from exc
-    universe = config.universe.model_copy(update={"symbols": tuple(sorted(config.universe.symbols))})
+    universe = config.universe.model_copy(
+        update={"symbols": tuple(sorted(config.universe.symbols))}
+    )
     return config.model_copy(update={"params": params, "universe": universe})
 
 
-_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+_ESCAPES = {
+    '"': '\\"',
+    "\\": "\\\\",
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
 
 
 def _str(s: str) -> str:

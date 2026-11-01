@@ -196,7 +196,9 @@ def meta_from_json(text: str) -> RunMeta:
         d = _obj(json.loads(text), "meta")
         if _int(d["schema"], "schema") != _SCHEMA:
             raise ValueError(f"unsupported meta schema {d['schema']!r}")
-        versions = tuple((k, _str(v, "version")) for k, v in _obj(d["versions"], "versions").items())
+        versions = tuple(
+            (k, _str(v, "version")) for k, v in _obj(d["versions"], "versions").items()
+        )
         return RunMeta(
             run_id=_str(d["run_id"], "run_id"),
             strategy=_str(d["strategy"], "strategy"),

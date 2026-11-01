@@ -146,7 +146,7 @@ def _retry_wait() -> float:
     return _RETRY_WAIT_S
 
 
-def _call(fn: Callable[[], _T]) -> _T:
+def _call(fn: Callable[[], _T]) -> _T:  # noqa: UP047  # module-level TypeVar kept; no signature change
     """Run `fn`, retrying ccxt.NetworkError up to MAX_ATTEMPTS; ccxt errors become DataError."""
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
@@ -183,7 +183,7 @@ def _to_float(value: object, what: str) -> float:
         raise DataError(f"malformed {what}: {value!r}") from exc
 
 
-def _paginate(
+def _paginate(  # noqa: UP047  # module-level TypeVar kept; no signature change
     fetch: Callable[[int], list[_T]], open_ms: Callable[[_T], int], since_ms: int, now_ms: int
 ) -> list[_T]:
     """Collect pages from `since_ms` until a short page or a row at/after `now_ms`."""
