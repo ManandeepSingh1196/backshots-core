@@ -677,3 +677,12 @@ def test_perp_flip_against_real_portfolio() -> None:
     pos = pf.position("PAUSDT")
     assert (pos.qty, pos.posted_margin) == (pytest.approx(-2.0), pytest.approx(110.0))
     assert pf.available_cash == pytest.approx(900.0, abs=1e-9)
+
+
+def test_perp_dust_close_at_loss_is_not_refused_for_margin() -> None:
+    # Long 0.8999999999999999 @100, posted 45, available 0. SELL 0.9 @30: pnl -63, so the
+    # running available is 45 - 63 = -18. The 1e-16 remainder is dust, not an open: no margin check.
+    b, log = mkp(0.0, {"PAUSDT": (0.8999999999999999, 100.0, 45.0)})
+    b.submit([pord("c", "PAUSDT", Side.SELL, 0.9)])
+    assert len(b.process(pstep(1, PAUSDT=30.0))) == 1
+    assert _rejects(log) == {}
