@@ -354,3 +354,13 @@ def test_oversell_within_tolerance_closes_flat() -> None:
     assert q.position("PUSDT").qty == 0.0
     assert q.position("PUSDT").posted_margin == 0.0
     assert q.available_cash == q.cash
+
+
+@pytest.mark.parametrize(("qty", "fee", "match"), [(4, 0.0, "margin"), (3, 101.0, "wallet")])
+def test_refused_flip_leaves_state_unchanged(qty: float, fee: float, match: str) -> None:
+    p = mk(cash=100.0)
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, T0))
+    before = (p.cash, p.available_cash, p.position("PUSDT"), p.equity)
+    with pytest.raises(PortfolioError, match=match):
+        p.apply_fill(fill("PUSDT", Side.SELL, qty, 100, fee, T0))
+    assert (p.cash, p.available_cash, p.position("PUSDT"), p.equity) == before
