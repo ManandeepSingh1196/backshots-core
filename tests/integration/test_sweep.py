@@ -93,7 +93,12 @@ def test_grid_change_changes_hash(tmp_path: Path) -> None:
 
 def test_budget_raises_before_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
-    monkeypatch.setattr(sweep_mod, "run_jobs", lambda *a, **k: calls.append(1) or [])
+
+    def spy(*a: object, **k: object) -> list[object]:
+        calls.append(1)
+        return []
+
+    monkeypatch.setattr(sweep_mod, "run_jobs", spy)
     big = ParamGrid(axes=(("fast", tuple(range(1, 514))),))
     out = tmp_path / "out"
     with pytest.raises(ConfigError):
