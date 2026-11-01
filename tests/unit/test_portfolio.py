@@ -158,8 +158,8 @@ def test_fill_before_any_mark_uses_fill_price() -> None:
 def test_snapshot_before_mark_and_ctor_errors() -> None:
     with pytest.raises(PortfolioError):
         mk().snapshot()
-    with pytest.raises(PortfolioError, match="M6"):
-        Portfolio(1000.0, [inst("PPPUSDT", 0.001, InstrumentKind.PERP)])
+    with pytest.raises(PortfolioError, match="kind"):
+        Portfolio(1000.0, [AAA, inst("PPPUSDT", 0.001, InstrumentKind.PERP)])
     for cash in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(PortfolioError):
             Portfolio(cash, [AAA])
