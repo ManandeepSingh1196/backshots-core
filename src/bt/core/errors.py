@@ -55,3 +55,11 @@ class ConfigError(BtError):
 
 class RunError(BtError):
     """A run directory cannot be written, read or found, or has the wrong schema."""
+
+
+class ResearchError(BtError):
+    """A research run failed: no selectable config, bad evidence, or a perp run."""
+
+
+class DataSplitError(ResearchError):
+    """A window reaches a data set the caller did not request."""
