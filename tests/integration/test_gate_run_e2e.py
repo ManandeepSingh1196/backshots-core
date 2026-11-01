@@ -1,0 +1,98 @@
+"""run_gate end to end on the crosscheck fixture (ticket T063)."""
+
+import datetime as dt
+import math
+from pathlib import Path
+
+from bt.research.curves import stitch_curves
+from bt.research.gate_run import GatePlan, plan_runs, run_gate
+from bt.research.grid import ParamGrid, grid_index
+from bt.research.simulate import BASELINE, StressScenario, simulate
+from bt.research.splits import walk_forward_folds
+from bt.research.store import VOLATILE_FILES
+from bt.research.stress import GATE_SCENARIO, get_scenario
+from bt.runs.config import RunConfig, load_config
+from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+
+BASE = [
+    "run.strategy=ma_cross",
+    "run.start=2023-01-01",
+    "run.end=2023-12-31",
+    'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+    "universe.kind=spot",
+    "costs.slippage.model=fixed_bps",
+    "costs.slippage.bps=5",
+]
+GRID = ParamGrid(axes=(("fast", (10, 20)), ("slow", (50, 100))))
+PLAN = GatePlan(dt.date(2023, 1, 1), dt.date(2023, 12, 31), 6, 2)
+
+
+def cfg() -> RunConfig:
+    return load_config(None, BASE)
+
+
+def window(c: RunConfig, start: dt.date, end: dt.date) -> RunConfig:
+    return c.model_copy(update={"run": c.run.model_copy(update={"start": start, "end": end})})
+
+
+def go(tmp: Path, workers: int = 1):
+    return run_gate(
+        cfg(),
+        GRID,
+        prior_trials=1,
+        access="design",
+        plan=PLAN,
+        data_dir=CROSSCHECK_DIR,
+        research_dir=tmp,
+        workers=workers,
+    )
+
+
+def stitched(scn: StressScenario) -> tuple[list[float], list[float]]:
+    folds = walk_forward_folds(PLAN.walk_start, PLAN.walk_end, 6, 2)
+    sims = [
+        simulate(window(cfg(), f.test_start, f.test_end), data_dir=CROSSCHECK_DIR, scenario=scn)
+        for f in folds
+    ]
+    _, pre = stitch_curves([(s.ts, s.equity_pre_tax) for s in sims])
+    _, post = stitch_curves([(s.ts, s.equity_after_tax) for s in sims])
+    return pre, post
+
+
+def test_end_to_end(tmp_path: Path) -> None:
+    r = go(tmp_path)
+    assert r.result.verdict == "pending"
+    assert [i.status for i in r.result.items] == ["n/a", *["pending"] * 6]
+    assert r.n_trials == 5
+    assert len(r.walkforward.folds) == 3
+    assert r.evidence.n_runs == plan_runs(4, 3, 5) == 38
+    assert r.run_dir is not None
+    assert r.run_dir.is_dir()
+    assert r.oos_costs is r.fixed.costs
+    assert r.stability.chosen_index == grid_index(GRID, cfg())
+    assert len(r.regimes) == 4
+    assert len(r.evidence.regime_returns) == 4
+    assert any(math.isnan(m.pre_tax) for m in r.evidence.regime_returns)
+
+    pre, post = stitched(BASELINE)
+    assert list(r.fixed.equity_pre_tax) == pre
+    assert list(r.fixed.equity_after_tax) == post
+    assert r.evidence.oos_sharpe.pre_tax == r.fixed.stats_pre_tax.sharpe
+    assert r.evidence.selection_sharpe.pre_tax == r.walkforward.stats_pre_tax.sharpe
+
+    s_pre, _ = stitched(get_scenario(GATE_SCENARIO))
+    curve = next(c for c in r.stressed if c.scenario == GATE_SCENARIO)
+    assert list(curve.equity_pre_tax) == s_pre
+    assert r.evidence.stress_sharpe.pre_tax == curve.stats_pre_tax.sharpe
+
+
+def test_workers_parity(tmp_path: Path) -> None:
+    a = go(tmp_path / "a", 1)
+    b = go(tmp_path / "b", 2)
+    assert a.run_dir is not None
+    assert b.run_dir is not None
+    fa = {f.name: f.read_bytes() for f in a.run_dir.iterdir() if f.name not in VOLATILE_FILES}
+    fb = {f.name: f.read_bytes() for f in b.run_dir.iterdir() if f.name not in VOLATILE_FILES}
+    assert fa.keys() == fb.keys()
+    assert {"gate.parquet", "report.txt", "summary.json"} <= fa.keys()
+    assert fa == fb
