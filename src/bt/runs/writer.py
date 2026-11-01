@@ -66,7 +66,11 @@ class RunArtifacts:
 
 def run_hash(config: RunConfig, data: DataFingerprint) -> str:
     """sha256 hex of the resolved config and the data fingerprint (config is not resolved here)."""
-    payload: dict[str, JsonValue] = {"config": config.model_dump(mode="json"), "data": data.sha256, "v": _HASH_VERSION}
+    payload: dict[str, JsonValue] = {
+        "config": config.model_dump(mode="json"),
+        "data": data.sha256,
+        "v": _HASH_VERSION,
+    }
     return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
 
 

@@ -285,7 +285,7 @@ def _failed(dataset: str, error: str) -> ValidationReport:
 
 
 def _dataset_name(rel: str) -> str:
-    """"binance/perp/klines/1d/BTCUSDT.parquet" -> "perp/klines/1d/BTCUSDT"."""
+    """ "binance/perp/klines/1d/BTCUSDT.parquet" -> "perp/klines/1d/BTCUSDT"."""
     return rel.removeprefix("binance/").removesuffix(".parquet")
 
 

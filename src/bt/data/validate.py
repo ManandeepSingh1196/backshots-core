@@ -220,14 +220,12 @@ def validate_klines(df: pl.DataFrame, timeframe: Timeframe, dataset: str) -> Val
 
     gaps: list[Gap] = []
     flags = _flags(df, pl.col("volume") == 0, "zero_volume")
-    flags += _flags(df, ((h - lo) / lo > _RANGE_LIMIT) & h.is_finite() & lo.is_finite(), "wide_range"
+    flags += _flags(
+        df, ((h - lo) / lo > _RANGE_LIMIT) & h.is_finite() & lo.is_finite(), "wide_range"
     )
     if ordered:
         d = _diffs(df).filter(pl.col("d_us") > delta_us)
-        gaps = [
-            Gap(a, b, d_us // delta_us - 1)
-            for a, b, d_us in d.iter_rows()
-        ]
+        gaps = [Gap(a, b, d_us // delta_us - 1) for a, b, d_us in d.iter_rows()]
         jump = (c / c.shift(1) - 1).abs() > _JUMP_LIMIT
         flags += _flags(df, jump & c.is_finite() & c.shift(1).is_finite(), "jump")
     return ValidationReport(

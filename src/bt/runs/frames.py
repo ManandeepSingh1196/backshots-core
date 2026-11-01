@@ -79,7 +79,9 @@ MESSAGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
 )
 
 
-def _frame(columns: Mapping[str, Sequence[object]], schema: Mapping[str, pl.DataType]) -> pl.DataFrame:
+def _frame(
+    columns: Mapping[str, Sequence[object]], schema: Mapping[str, pl.DataType]
+) -> pl.DataFrame:
     return pl.DataFrame(columns, schema=dict(schema))
 
 
@@ -111,9 +113,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
     notional = [f.qty * f.price for f in fills]
-    cash_flow = [
-        -(n + f.fee) if f.side == Side.BUY else n - f.fee for f, n in zip(fills, notional)
-    ]
+    cash_flow = [-(n + f.fee) if f.side == Side.BUY else n - f.fee for f, n in zip(fills, notional)]
     cols: Mapping[str, Sequence[object]] = {
         "event": ["fill" for _ in fills],
         "ts": [f.ts for f in fills],

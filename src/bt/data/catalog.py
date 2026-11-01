@@ -135,7 +135,9 @@ def _entry_from_json(raw: object) -> ManifestEntry:
     return ManifestEntry(
         path=_str(d["path"], "path"),
         sources=tuple(_str(x, "sources[]") for x in _list(d["sources"], "sources")),
-        checksums={k: _str(v, "checksums value") for k, v in _obj(d["checksums"], "checksums").items()},
+        checksums={
+            k: _str(v, "checksums value") for k, v in _obj(d["checksums"], "checksums").items()
+        },
         rows=rows,
         first_ts=_dt(d["first_ts"], "first_ts"),
         last_ts=_dt(d["last_ts"], "last_ts"),
@@ -327,7 +329,9 @@ class Catalog:
         """
         ingested = ensure_utc(ingested_at, "ingested_at")
         if not report.ok:
-            raise DataValidationError(f"{report.dataset} failed validation: " + "; ".join(report.errors))
+            raise DataValidationError(
+                f"{report.dataset} failed validation: " + "; ".join(report.errors)
+            )
         assert report.first_ts is not None and report.last_ts is not None
         # Load the manifest first: a corrupt one must fail before the data file changes.
         existing = self.manifest()
@@ -351,7 +355,5 @@ class Catalog:
         files = {p: _entry_to_json(e) for p, e in existing.items()}
         files[entry.path] = _entry_to_json(entry)
         doc = {"version": _MANIFEST_VERSION, "files": files}
-        _atomic_write_text(
-            self._manifest_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n"
-        )
+        _atomic_write_text(self._manifest_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n")
         return entry
