@@ -71,13 +71,13 @@ def test_leverage_one_long_never_negative() -> None:
 def test_split_close(held: float, side: Side, qty: float, want: tuple[float, float]) -> None:
     got = split_close(held, side, qty)
     assert got == want
-    assert got[0] + got[1] == qty
+    assert abs((got[0] + got[1]) - qty) <= math.ulp(qty)
 
 
 def test_split_close_sum_exact_awkward_floats() -> None:
     for held, qty in ((0.1, 0.3), (1e-3, 7.123456789), (0.3, 1.1), (1e-9, 3.3)):
         c, o = split_close(held, Side.SELL, qty)
-        assert c + o == qty
+        assert abs((c + o) - qty) <= math.ulp(qty)
         assert c >= 0
         assert o >= 0
 
@@ -282,3 +282,21 @@ def test_portfolio_view_margin_leverage() -> None:
 def test_portfolio_rejects_bad_margin_leverage(bad: float) -> None:
     with pytest.raises(PortfolioError):
         Portfolio(1000.0, [_spot()], margin_leverage=bad)
+
+
+def test_split_close_regression_terminates_within_ulp() -> None:
+    c, o = split_close(20.52, Side.SELL, 59.621)  # used to hang in a nudge loop
+    assert c == 20.52
+    assert o == pytest.approx(59.621 - 20.52, abs=1e-12)
+    assert abs((c + o) - 59.621) <= math.ulp(59.621)
+
+
+@pytest.mark.parametrize("bad", ["100", 10**400, None])
+def test_non_numbers_and_overflow_raise(bad: object) -> None:
+    with pytest.raises(InvariantError):
+        initial_margin(bad, 2.0)  # pyright: ignore[reportArgumentType]
+
+
+def test_close_tolerance_message_names_itself() -> None:
+    with pytest.raises(InvariantError, match="close_tolerance"):
+        close_tolerance(NAN, 0.001)

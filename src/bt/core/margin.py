@@ -1,6 +1,7 @@
 """Pure isolated-margin maths for perpetuals. No state; bad input raises InvariantError."""
 
 import math
+from numbers import Real
 
 from bt.core.errors import InvariantError
 from bt.core.rounding import QTY_REL_TOL
@@ -10,9 +11,11 @@ from bt.core.types import Side
 def _num(fn: str, name: str, x: object) -> float:
     if isinstance(x, bool) or type(x).__name__ in ("bool", "bool_"):  # incl. numpy bools
         raise InvariantError(f"{fn}: {name} must be a number, got bool {x!r}")
+    if isinstance(x, str) or not isinstance(x, Real):
+        raise InvariantError(f"{fn}: {name} must be a number, got {x!r}")
     try:
-        f = float(x)  # pyright: ignore[reportArgumentType]
-    except (TypeError, ValueError) as exc:
+        f = float(x)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise InvariantError(f"{fn}: {name} must be a number, got {x!r}") from exc
     if not math.isfinite(f):
         raise InvariantError(f"{fn}: {name} must be finite, got {f!r}")
@@ -74,8 +77,9 @@ def bankruptcy_price(qty: float, avg_entry: float, posted_margin: float) -> floa
 
 
 def split_close(held: float, side: Side, qty: float) -> tuple[float, float]:
-    """Split an order of qty into (closing_qty, opening_qty), both >= 0, summing to qty exactly.
+    """Split an order of qty into (closing_qty, opening_qty), both >= 0.
 
+    The parts sum to qty within ulp(qty).
     An order on the side of the position, or against a flat one, is all opening. An
     opposing order closes up to |held| first and the rest opens.
     """
@@ -90,8 +94,6 @@ def split_close(held: float, side: Side, qty: float) -> tuple[float, float]:
         return 0.0, q
     closing = min(q, abs(h))
     opening = q - closing
-    while closing + opening != q:  # float subtraction may round; keep the sum exact
-        opening = math.nextafter(opening, math.inf if closing + opening < q else -math.inf)
     return closing, opening
 
 
@@ -119,6 +121,8 @@ def close_credit(
 
     f = closing_qty / |held|, s = sign(held), p = ref * (1 - s * buffer):
     posted * f + closing_qty * s * (p - avg_entry) - closing_qty * p * rate.
+
+    closing_qty must be > 0: callers must skip the call when split_close returns 0 closing.
     """
     fn = "close_credit"
     h = _num(fn, "held", held)
