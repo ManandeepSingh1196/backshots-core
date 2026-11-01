@@ -74,7 +74,7 @@ def _number(market: Mapping[str, object], venue_symbol: str, *path: str) -> floa
         raise DataError(f"{venue_symbol}: market field {'.'.join(path)} is missing or None")
     try:
         return float(value)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise DataError(f"{venue_symbol}: market field {'.'.join(path)} is not numeric") from exc
 
 

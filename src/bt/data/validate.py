@@ -239,8 +239,9 @@ def _inferred_gaps(d: pl.DataFrame, max_hours: int) -> list[Gap]:
     """Gaps a shorter-interval segment hides from the 8h rule (INTERFACES §16.3).
 
     Spacing i, in whole hours `h`, is a gap when `h <= max_hours`, `local >= 1` and
-    `h >= 1.5 * local`, with `local` the larger neighbouring spacing (first and last spacing: the largest other one). Spacings the 8h rule
-    already reports (`d_us` beyond its limit) are skipped, so none is reported twice.
+    `h >= 1.5 * local`, with `local` the larger neighbouring spacing (first and last spacing:
+    the largest other one). Spacings the 8h rule already reports (`d_us` beyond its limit) are
+    skipped, so none is reported twice.
     """
     rows = d.rows()
     hour_us = 3_600_000_000
@@ -252,7 +253,8 @@ def _inferred_gaps(d: pl.DataFrame, max_hours: int) -> list[Gap]:
             neighbours = [x for j, x in enumerate(hours) if j != i]
         else:
             neighbours = [hours[i - 1], hours[i + 1]]
-        if not neighbours or h > max_hours or d_us > (max_hours * hour_us + _FUNDING_TOLERANCE // _US):
+        reported_by_8h_rule = d_us > max_hours * hour_us + _FUNDING_TOLERANCE // _US
+        if not neighbours or h > max_hours or reported_by_8h_rule:
             continue
         local = max(neighbours)
         if local < 1 or h < 1.5 * local:
@@ -262,7 +264,7 @@ def _inferred_gaps(d: pl.DataFrame, max_hours: int) -> list[Gap]:
 
 
 def validate_funding(df: pl.DataFrame, dataset: str) -> ValidationReport:
-    """Validate a funding frame against FUNDING_SCHEMA; no grid check, 8h/4h intervals."""
+    """Validate a funding frame against FUNDING_SCHEMA: no grid check, 8h rule + inferred gaps."""
     schema_err = _schema_error(df, FUNDING_SCHEMA)
     if schema_err is not None:
         return ValidationReport(dataset, df.height, None, None, (schema_err,), (), ())

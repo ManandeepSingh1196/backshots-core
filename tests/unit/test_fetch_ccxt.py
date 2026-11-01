@@ -465,3 +465,8 @@ def test_max_leverage_catalog_round_trip(tmp_path: Path) -> None:
     cat.write_instruments([inst], D(1))
     got, _ = cat.read_instruments()
     assert got[0].max_leverage == pytest.approx(20.0, abs=1e-9)
+
+
+def test_huge_int_is_data_error() -> None:
+    with pytest.raises(DataError, match="requiredMarginPercent"):
+        fetch_instruments(FakeExchange([_with_required(10**400)]), "perp", ["BTCUSDT"])
