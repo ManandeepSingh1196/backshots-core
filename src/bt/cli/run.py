@@ -10,8 +10,9 @@ from rich.console import Console
 from rich.markup import escape
 
 from bt.analytics.report import WARNING_PREFIX, render_report
-from bt.core.errors import BtError, ConfigError, RunError, StrategyError
+from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
 from bt.engine.backtest import run_backtest
+from bt.research.splits import check_window
 from bt.runs.config import RunConfig, load_config, resolve_config
 from bt.runs.fingerprint import canonical_json
 from bt.runs.reader import read_run, resolve_run_ref
@@ -20,6 +21,10 @@ from bt.strategy.registry import list_strategies
 _EXIT_FAILED = 1
 _EXIT_USAGE = 2
 _WIDE = 140
+
+HOLDOUT_WARNING = (
+    "WARNING: holdout is single-use per strategy version; record this run in docs/research-log.md"
+)
 
 _RunsDirOpt = Annotated[Path, typer.Option("--runs-dir", help="Runs root directory.")]
 
@@ -65,6 +70,9 @@ def run_cmd(
         "data"
     ),
     runs_dir: _RunsDirOpt = Path("runs"),
+    holdout: Annotated[
+        bool, typer.Option("--holdout", help="Allow a window that reaches the holdout set.")
+    ] = False,
 ) -> None:
     """Backtest a strategy and write a run directory."""
     console = _console()
@@ -77,6 +85,12 @@ def run_cmd(
         raise _fail(console, e, _EXIT_USAGE) from e
     except BtError as e:
         raise _fail(console, e, _EXIT_FAILED) from e
+    try:
+        check_window(cfg.run.start, cfg.run.end, "holdout" if holdout else "validation")
+    except (ConfigError, DataSplitError) as e:
+        raise _fail(console, e, _EXIT_USAGE) from e
+    if holdout:
+        console.print(HOLDOUT_WARNING, style="red", markup=False, soft_wrap=True)
     try:
         result = run_backtest(cfg, data_dir=data_dir, runs_dir=runs_dir)
         data = read_run(result.run_dir)

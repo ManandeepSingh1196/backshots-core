@@ -1,0 +1,254 @@
+"""`bt sweep`, `walkforward`, `stress`, `gate`: research tooling (INTERFACES section 17.7).
+
+Every command checks its options before touching data, and never reaches the holdout set.
+"""
+
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.markup import escape
+
+from bt.cli.run import (
+    _console,  # pyright: ignore[reportPrivateUsage]
+    _ensure_strategies_importable,  # pyright: ignore[reportPrivateUsage]
+    _fail,  # pyright: ignore[reportPrivateUsage]
+    _print_report,  # pyright: ignore[reportPrivateUsage]
+)
+from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
+from bt.research.gate_run import GatePlan, run_gate
+from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
+from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
+from bt.research.splits import ResearchAccess
+from bt.research.stress import SCENARIOS, get_scenario, run_stress
+from bt.research.sweep import run_sweep
+from bt.research.walkforward import run_walkforward
+from bt.runs.config import RunConfig, load_config, resolve_config
+from bt.runs.reader import read_run, resolve_run_ref
+
+_EXIT_FAILED = 1
+_EXIT_USAGE = 2
+_DEFAULT_PLAN = GatePlan()
+
+_ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Run config TOML.")]
+_SetOpt = Annotated[
+    list[str] | None,
+    typer.Option("--set", help="Override KEY=VALUE, e.g. run.start=2023-01-01. Repeatable."),
+]
+_GridOpt = Annotated[Path, typer.Option("--grid", help="Parameter grid TOML.")]
+_DatasetOpt = Annotated[
+    str, typer.Option("--dataset", help="Data set: design or validation (holdout is refused).")
+]
+_WorkersOpt = Annotated[int, typer.Option("--workers", help="Worker processes (>= 1).")]
+_MaxRunsOpt = Annotated[int, typer.Option("--max-runs", help="Run budget.")]
+_DataDirOpt = Annotated[Path, typer.Option("--data-dir", help="Data root directory.")]
+_RunsDirOpt = Annotated[Path, typer.Option("--runs-dir", help="Runs root directory.")]
+
+
+def _access(console_fail: Callable[[BaseException], typer.Exit], dataset: str) -> ResearchAccess:
+    if dataset == "design":
+        return "design"
+    if dataset == "validation":
+        return "validation"
+    if dataset == "holdout":
+        raise console_fail(
+            DataSplitError(
+                "holdout is not available to research; only `bt run --holdout` can reach it"
+            )
+        )
+    raise console_fail(ConfigError(f"--dataset must be design or validation, got {dataset!r}"))
+
+
+def _check_workers(workers: int) -> None:
+    if workers < 1:
+        raise ConfigError(f"--workers must be >= 1, got {workers}")
+
+
+def _execute(
+    command: Callable[[], tuple[str, Path | None]],
+) -> None:
+    """Run `command`, print its report and directory, map errors to exit codes."""
+    console = _console()
+    try:
+        text, run_dir = command()
+    except (ConfigError, DataSplitError, StrategyError, RunError) as e:
+        raise _fail(console, e, _EXIT_USAGE) from e
+    except BtError as e:
+        raise _fail(console, e, _EXIT_FAILED) from e
+    _print_report(console, text)
+    console.print(f"research dir: {escape(str(run_dir))}", markup=False, soft_wrap=True)
+
+
+def _load(config: Path | None, set_values: list[str] | None) -> RunConfig:
+    _ensure_strategies_importable(Path.cwd())
+    cfg = load_config(config, list(set_values or []))
+    resolve_config(cfg)
+    return cfg
+
+
+def _load_grid(path: Path, max_runs: int) -> ParamGrid:
+    grid = load_grid(path)
+    check_budget(grid.size, max_runs)
+    return grid
+
+
+def sweep_cmd(
+    grid: _GridOpt,
+    config: _ConfigOpt = None,
+    set_values: _SetOpt = None,
+    dataset: _DatasetOpt = "design",
+    workers: _WorkersOpt = 1,
+    max_runs: _MaxRunsOpt = MAX_RUNS,
+    data_dir: _DataDirOpt = Path("data"),
+    runs_dir: _RunsDirOpt = Path("runs"),
+) -> None:
+    """Run every point of a parameter grid and write a research directory."""
+    access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
+
+    def command() -> tuple[str, Path | None]:
+        _check_workers(workers)
+        cfg = _load(config, set_values)
+        g = _load_grid(grid, max_runs)
+        result = run_sweep(
+            cfg,
+            g,
+            data_dir=data_dir,
+            research_dir=runs_dir / "research",
+            access=access,
+            workers=workers,
+            max_runs=max_runs,
+        )
+        return render_sweep(result), result.run_dir
+
+    _execute(command)
+
+
+def walkforward_cmd(
+    grid: _GridOpt,
+    config: _ConfigOpt = None,
+    set_values: _SetOpt = None,
+    dataset: _DatasetOpt = "design",
+    train_months: Annotated[int, typer.Option("--train-months")] = 24,
+    test_months: Annotated[int, typer.Option("--test-months")] = 6,
+    workers: _WorkersOpt = 1,
+    max_runs: _MaxRunsOpt = MAX_RUNS,
+    data_dir: _DataDirOpt = Path("data"),
+    runs_dir: _RunsDirOpt = Path("runs"),
+) -> None:
+    """Walk-forward selection over a parameter grid."""
+    access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
+
+    def command() -> tuple[str, Path | None]:
+        _check_workers(workers)
+        cfg = _load(config, set_values)
+        g = _load_grid(grid, max_runs)
+        result = run_walkforward(
+            cfg,
+            g,
+            data_dir=data_dir,
+            research_dir=runs_dir / "research",
+            access=access,
+            train_months=train_months,
+            test_months=test_months,
+            workers=workers,
+            max_runs=max_runs,
+        )
+        return render_walkforward(result), result.run_dir
+
+    _execute(command)
+
+
+def stress_cmd(
+    run: Annotated[str, typer.Argument(help="Run directory, name, hash8 prefix or 'latest'.")],
+    scenario: Annotated[
+        list[str] | None, typer.Option("--scenario", help="Scenario name. Repeatable.")
+    ] = None,
+    dataset: _DatasetOpt = "design",
+    workers: _WorkersOpt = 1,
+    data_dir: _DataDirOpt = Path("data"),
+    runs_dir: _RunsDirOpt = Path("runs"),
+) -> None:
+    """Replay a stored run's config under stress scenarios."""
+    access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
+
+    def command() -> tuple[str, Path | None]:
+        _check_workers(workers)
+        chosen = tuple(get_scenario(n) for n in scenario) if scenario else SCENARIOS
+        _ensure_strategies_importable(Path.cwd())
+        cfg = read_run(resolve_run_ref(runs_dir, run)).config
+        result = run_stress(
+            cfg,
+            scenarios=chosen,
+            data_dir=data_dir,
+            research_dir=runs_dir / "research",
+            access=access,
+            workers=workers,
+        )
+        return render_stress(result), result.run_dir
+
+    _execute(command)
+
+
+def _parse_day(name: str, value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as e:
+        raise ConfigError(f"{name} must be YYYY-MM-DD, got {value!r}") from e
+
+
+def gate_cmd(
+    grid: _GridOpt,
+    config: _ConfigOpt = None,
+    set_values: _SetOpt = None,
+    dataset: Annotated[
+        str | None, typer.Option("--dataset", help="design or validation (required).")
+    ] = None,
+    prior_trials: Annotated[
+        int | None, typer.Option("--prior-trials", help="Trials already spent (required).")
+    ] = None,
+    walk_start: Annotated[str, typer.Option("--walk-start")] = _DEFAULT_PLAN.walk_start.isoformat(),
+    walk_end: Annotated[str, typer.Option("--walk-end")] = _DEFAULT_PLAN.walk_end.isoformat(),
+    train_months: Annotated[int, typer.Option("--train-months")] = _DEFAULT_PLAN.train_months,
+    test_months: Annotated[int, typer.Option("--test-months")] = _DEFAULT_PLAN.test_months,
+    workers: _WorkersOpt = 1,
+    max_runs: _MaxRunsOpt = MAX_RUNS,
+    data_dir: _DataDirOpt = Path("data"),
+    runs_dir: _RunsDirOpt = Path("runs"),
+) -> None:
+    """Run the validation plan and print the gate verdict."""
+
+    def usage(e: BaseException) -> typer.Exit:
+        return _fail(_console(), e, _EXIT_USAGE)
+
+    if dataset is None:
+        raise usage(ConfigError("--dataset is required: design or validation"))
+    if prior_trials is None:
+        raise usage(ConfigError("--prior-trials is required"))
+    access = _access(usage, dataset)
+
+    def command() -> tuple[str, Path | None]:
+        _check_workers(workers)
+        plan = GatePlan(
+            _parse_day("--walk-start", walk_start),
+            _parse_day("--walk-end", walk_end),
+            train_months,
+            test_months,
+        )
+        cfg = _load(config, set_values)
+        g = _load_grid(grid, max_runs)
+        result = run_gate(
+            cfg,
+            g,
+            prior_trials=prior_trials,
+            access=access,
+            plan=plan,
+            data_dir=data_dir,
+            research_dir=runs_dir / "research",
+            workers=workers,
+            max_runs=max_runs,
+        )
+        return render_gate(result), result.run_dir
+
+    _execute(command)

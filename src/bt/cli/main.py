@@ -3,6 +3,7 @@
 import typer
 
 from bt.cli.data import data_app
+from bt.cli.research import gate_cmd, stress_cmd, sweep_cmd, walkforward_cmd
 from bt.cli.run import list_strategies_cmd, run_cmd, show_cmd
 
 app = typer.Typer(no_args_is_help=True, help="Crypto backtest and trading engine.")
@@ -12,6 +13,10 @@ list_app.command("strategies")(list_strategies_cmd)
 app.add_typer(list_app, name="list")
 app.command("run")(run_cmd)
 app.command("show")(show_cmd)
+app.command("sweep")(sweep_cmd)
+app.command("walkforward")(walkforward_cmd)
+app.command("stress")(stress_cmd)
+app.command("gate")(gate_cmd)
 
 
 @app.callback()
