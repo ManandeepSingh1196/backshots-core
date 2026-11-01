@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping
 from datetime import datetime
 from typing import get_args
@@ -28,11 +29,16 @@ def _inst(
 
 AAA = _inst("AAAUSDT", 0.001, 0.001)
 BBB = _inst("BBBUSDT", 0.1, 0.1)
-PERP = _inst("AAAUSDT-PERP", 0.001, 0.001, InstrumentKind.PERP)
+PERP = Instrument(
+    "P", "P", InstrumentKind.PERP, "X", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0002, 0.0005, 2.0, 0.005
+)
 
 
 class FakeView:
-    def __init__(self, cash: float = 1000.0, held: Mapping[str, float] | None = None) -> None:
+    def __init__(
+        self, cash: float = 1000.0, held: Mapping[str, float] | None = None, leverage: float = 1.0
+    ) -> None:
+        self._leverage = leverage
         self._cash = cash
         self._held = {"AAAUSDT": 2.0} if held is None else dict(held)
 
@@ -54,7 +60,7 @@ class FakeView:
 
     @property
     def margin_leverage(self) -> float:
-        return 1.0
+        return self._leverage
 
     def position(self, symbol: str) -> PositionView:
         q = self._held.get(symbol, 0.0)
@@ -182,8 +188,96 @@ def test_reduce_only() -> None:
     assert _reason(_mk(Side.SELL, 1.0, reduce_only=True)) == "new"
 
 
-def test_unsupported_kind() -> None:
-    assert _reason(_mk(Side.BUY, 1.0, symbol="AAAUSDT-PERP"), PERP) == "unsupported_kind"
+def _perp(order: Order, avail: float, held: float = 0.0) -> str:
+    view = FakeView(cash=avail, held={"P": held}, leverage=2.0)
+    return _reason(order, PERP, 100.0, view)
+
+
+def _pm(side: Side, qty: float, *, reduce_only: bool = False) -> Order:
+    return _mk(side, qty, symbol="P", reduce_only=reduce_only)
+
+
+@pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
+def test_perp_open_margin_boundary(side: Side) -> None:
+    assert _perp(_pm(side, 1.0), 50.05) == "new"
+    assert _perp(_pm(side, 1.0), 50.04) == "insufficient_margin"
+
+
+def test_perp_close_needs_no_margin() -> None:
+    assert _perp(_pm(Side.SELL, 1.0), 0.0, held=1.0) == "new"
+    assert _perp(_pm(Side.BUY, 1.0), 0.0, held=-1.0) == "new"
+
+
+def test_perp_flip_margin_on_opening_part() -> None:
+    assert _perp(_pm(Side.SELL, 3.0), 100.15, held=1.0) == "new"
+    assert _perp(_pm(Side.SELL, 3.0), 100.14, held=1.0) == "insufficient_margin"
+
+
+def test_perp_reduce_only() -> None:
+    assert _perp(_pm(Side.BUY, 1.0, reduce_only=True), 0.0, held=-1.0) == "new"
+    r = "reduce_only_increases"
+    assert _perp(_pm(Side.BUY, 2.0, reduce_only=True), 1e6, held=-1.0) == r
+    assert _perp(_pm(Side.BUY, 1.0, reduce_only=True), 1e6) == r
+    assert _perp(_pm(Side.SELL, 1.0, reduce_only=True), 1e6) == r
+    assert _perp(_pm(Side.BUY, 1.0, reduce_only=True), 1e6, held=1.0) == r
+
+
+def test_perp_reduce_only_exempt_from_min_notional() -> None:
+    assert _perp(_pm(Side.SELL, 0.04, reduce_only=True), 0.0, held=1.0) == "new"
+    assert _perp(_pm(Side.SELL, 0.04), 1e6, held=1.0) == "below_min_notional"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"type": OrderType.LIMIT, "limit": 100.0},
+        {"type": OrderType.STOP, "stop": 100.0},
+        {"type": OrderType.LIMIT, "limit": 100.005},
+    ],
+)
+def test_perp_limit_stop_unsupported_first(kw: dict[str, object]) -> None:
+    for qty in (1.0, 0.0005, 0.0015):
+        o = _mk(Side.BUY, qty, symbol="P", **kw)  # pyright: ignore[reportArgumentType]
+        assert _perp(o, 0.0) == "unsupported_order_type"
+
+
+def test_perp_dust_full_close_not_refused() -> None:
+    held = 0.8999999999999999
+    assert held < 0.9
+    for ro in (False, True):
+        assert _perp(_pm(Side.SELL, 0.9, reduce_only=ro), 0.0, held=held) == "new"
+    assert _perp(_pm(Side.BUY, 0.9, reduce_only=True), 0.0, held=-held) == "new"
+
+
+def test_perp_qty_rules() -> None:
+    assert _perp(_pm(Side.BUY, 0.0005), 1e6) == "below_min_qty"
+    assert _perp(_pm(Side.BUY, 0.0015), 1e6) == "qty_off_step"
+
+
+def test_spot_oversell_tolerance_ulp_error() -> None:
+    held = 1e6
+    qty = math.nextafter(math.nextafter(held, math.inf), math.inf)
+    assert qty > held
+    view = FakeView(held={"AAAUSDT": held})
+    assert _reason(_mk(Side.SELL, qty), view=view) == "new"
+
+
+def test_spot_oversell_tolerance_summed_floats() -> None:
+    held = 0.0
+    for _ in range(1000):
+        held += 1000.001
+    sell = round(held / 0.001) * 0.001
+    view = FakeView(held={"AAAUSDT": held})
+    assert _reason(_mk(Side.SELL, sell), view=view) == "new"
+
+
+def test_spot_oversell_one_step_and_half_step_cap() -> None:
+    view = FakeView(held={"AAAUSDT": 1.0})
+    assert _reason(_mk(Side.SELL, 1.001), view=view) == "insufficient_holdings"
+    big = FakeView(held={"BBBUSDT": 1e12})
+    assert _reason(_mk(Side.SELL, 1e12 + 0.1, symbol="BBBUSDT"), BBB, 20.0, big) == (
+        "insufficient_holdings"
+    )
 
 
 def test_programmer_errors() -> None:

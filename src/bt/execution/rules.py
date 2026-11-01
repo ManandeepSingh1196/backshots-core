@@ -6,7 +6,8 @@ from typing import Final, get_args
 
 from bt.core.errors import ExecutionError, InvariantError
 from bt.core.events import RejectReason
-from bt.core.rounding import QTY_REL_TOL, floor_to_step
+from bt.core.margin import split_close
+from bt.core.rounding import QTY_REL_TOL, close_tolerance, floor_to_step
 from bt.core.types import (
     Instrument,
     InstrumentKind,
@@ -74,6 +75,25 @@ def _reject(order: Order, reason: RejectReason) -> OrderAck:
     return OrderAck(order.id, OrderStatus.REJECTED, reason)
 
 
+def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: PortfolioView) -> OrderAck:
+    """Perp steps 2-5 of INTERFACES 16.5; qty min and step checks are done by the caller."""
+    qty = order.qty
+    if not order.reduce_only and qty * p < inst.min_notional * (1 - QTY_REL_TOL):
+        return _reject(order, "below_min_notional")
+    held = portfolio.position(order.symbol).qty
+    closing, opening = split_close(held, order.side, qty)
+    if closing > 0 and opening <= close_tolerance(held, inst.qty_step):
+        opening = 0.0  # an oversell within tolerance is not a dust flip
+    if order.reduce_only and opening > close_tolerance(held, inst.qty_step):
+        return _reject(order, "reduce_only_increases")
+    if opening > 0:
+        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        need = opening * p / portfolio.margin_leverage + qty * p * rate
+        if need > portfolio.available_cash + CASH_ABS_TOL:
+            return _reject(order, "insufficient_margin")
+    return OrderAck(order.id, OrderStatus.NEW)
+
+
 def validate_order(
     order: Order, inst: Instrument, ref_price: float, portfolio: PortfolioView
 ) -> OrderAck:
@@ -86,13 +106,16 @@ def validate_order(
         raise ExecutionError(f"order {order.id} is for {order.symbol}, not {inst.symbol}")
     if not math.isfinite(ref_price) or ref_price <= 0:
         raise ExecutionError(f"ref_price must be finite and > 0, got {ref_price!r}")
-    if inst.kind != InstrumentKind.SPOT:
-        return _reject(order, "unsupported_kind")
+    perp = inst.kind == InstrumentKind.PERP
+    if perp and order.type != OrderType.MARKET:
+        return _reject(order, "unsupported_order_type")
     qty = order.qty
     if qty < inst.min_qty * (1 - QTY_REL_TOL):
         return _reject(order, "below_min_qty")
     if not _on_grid(qty, inst.qty_step):
         return _reject(order, "qty_off_step")
+    if perp:
+        return _validate_perp(order, inst, ref_price, portfolio)
     if order.type == OrderType.LIMIT:
         assert order.limit_price is not None
         p = order.limit_price
@@ -113,6 +136,6 @@ def validate_order(
             return _reject(order, "insufficient_cash")
     else:
         held = portfolio.position(order.symbol).qty
-        if qty > held + QTY_REL_TOL * inst.qty_step:
+        if qty > held + close_tolerance(held, inst.qty_step):
             return _reject(order, "insufficient_holdings")
     return OrderAck(order.id, OrderStatus.NEW)
