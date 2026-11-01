@@ -44,6 +44,8 @@ KLINE_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
 FUNDING_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
     {"ts": _TS, "rate": pl.Float64(), "mark_price": pl.Float64()}
 )
+# Longest regular spacing. Shorter intervals (4h, 2h, 1h) are inferred from neighbouring spacings
+# by `_inferred_gaps`, so storage needs no interval column.
 FUNDING_INTERVAL: Final[timedelta] = timedelta(hours=8)
 
 _FUNDING_TOLERANCE: Final[timedelta] = timedelta(seconds=60)
@@ -233,6 +235,32 @@ def validate_klines(df: pl.DataFrame, timeframe: Timeframe, dataset: str) -> Val
     )
 
 
+def _inferred_gaps(d: pl.DataFrame, max_hours: int) -> list[Gap]:
+    """Gaps a shorter-interval segment hides from the 8h rule (INTERFACES §16.3).
+
+    Spacing i, in whole hours `h`, is a gap when `h <= max_hours`, `local >= 1` and
+    `h >= 1.5 * local`, with `local` the larger neighbouring spacing (first and last spacing: the largest other one). Spacings the 8h rule
+    already reports (`d_us` beyond its limit) are skipped, so none is reported twice.
+    """
+    rows = d.rows()
+    hour_us = 3_600_000_000
+    hours = [round(r[2] / hour_us) for r in rows]
+    out: list[Gap] = []
+    for i, (after, before, d_us) in enumerate(rows):
+        h = hours[i]
+        if i in (0, len(hours) - 1):  # one neighbour cannot tell a change from a gap
+            neighbours = [x for j, x in enumerate(hours) if j != i]
+        else:
+            neighbours = [hours[i - 1], hours[i + 1]]
+        if not neighbours or h > max_hours or d_us > (max_hours * hour_us + _FUNDING_TOLERANCE // _US):
+            continue
+        local = max(neighbours)
+        if local < 1 or h < 1.5 * local:
+            continue
+        out.append(Gap(after, before, max(1, round(h / local) - 1)))
+    return out
+
+
 def validate_funding(df: pl.DataFrame, dataset: str) -> ValidationReport:
     """Validate a funding frame against FUNDING_SCHEMA; no grid check, 8h/4h intervals."""
     schema_err = _schema_error(df, FUNDING_SCHEMA)
@@ -264,8 +292,11 @@ def validate_funding(df: pl.DataFrame, dataset: str) -> ValidationReport:
     limit_us = (FUNDING_INTERVAL + _FUNDING_TOLERANCE) // _US
     gaps: list[Gap] = []
     if ordered:
-        d = _diffs(df).filter(pl.col("d_us") > limit_us)
+        diffs = _diffs(df)
+        d = diffs.filter(pl.col("d_us") > limit_us)
         gaps = [Gap(a, b, max(1, round(d_us / interval_us) - 1)) for a, b, d_us in d.iter_rows()]
+        gaps += _inferred_gaps(diffs, interval_us // 3_600_000_000)
+        gaps.sort(key=lambda g: g.after_ts)
     flags = _flags(
         df, (pl.col("rate").abs() > _EXTREME_RATE) & pl.col("rate").is_finite(), "extreme_rate"
     )
