@@ -89,8 +89,12 @@ def _build_instrument(market: Mapping[str, object], kind: Market) -> Instrument:
     if kind == "spot":
         symbol, ikind, leverage, mmr = venue_symbol, InstrumentKind.SPOT, 1.0, 0.0
     else:
-        symbol, ikind, leverage = f"{venue_symbol}-PERP", InstrumentKind.PERP, 1.0
+        symbol, ikind = f"{venue_symbol}-PERP", InstrumentKind.PERP
         mmr = _number(market, venue_symbol, "info", "maintMarginPercent") / 100
+        required = _number(market, venue_symbol, "info", "requiredMarginPercent")
+        if required <= 0:
+            raise DataError(f"{venue_symbol}: market field info.requiredMarginPercent is not > 0")
+        leverage = 100 / required
     base, quote = market.get("base"), market.get("quote")
     if not isinstance(base, str) or not isinstance(quote, str):
         raise DataError(f"{venue_symbol}: market field base/quote is missing or None")
@@ -119,7 +123,8 @@ def fetch_instruments(
 ) -> list[Instrument]:
     """Instruments for `venue_symbols` in input order; one DataError lists all missing symbols.
 
-    Perp `max_leverage` is a 1.0 placeholder: public market data carries no leverage limits.
+    Perp `max_leverage` is `100 / info.requiredMarginPercent` from public exchangeInfo (no key);
+    conservative, since Binance's real top tier is higher.
     """
     markets = _call(exchange.load_markets)
     by_id: dict[str, Mapping[str, object]] = {}

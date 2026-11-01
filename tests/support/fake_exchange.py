@@ -72,7 +72,7 @@ def perp_market(
         "precision": {"amount": 0.001, "price": 0.1},
         "maker": 0.0002,
         "taker": 0.0005,
-        "info": {"maintMarginPercent": "2.5000"},
+        "info": {"maintMarginPercent": "2.5000", "requiredMarginPercent": "5.0000"},
     }
 
 
