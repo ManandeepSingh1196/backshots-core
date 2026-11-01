@@ -81,7 +81,9 @@ def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: Portfoli
     if not order.reduce_only and qty * p < inst.min_notional * (1 - QTY_REL_TOL):
         return _reject(order, "below_min_notional")
     held = portfolio.position(order.symbol).qty
-    _, opening = split_close(held, order.side, qty)
+    closing, opening = split_close(held, order.side, qty)
+    if closing > 0 and opening <= close_tolerance(held, inst.qty_step):
+        opening = 0.0  # an oversell within tolerance is not a dust flip
     if order.reduce_only and opening > close_tolerance(held, inst.qty_step):
         return _reject(order, "reduce_only_increases")
     if opening > 0:

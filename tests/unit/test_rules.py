@@ -241,6 +241,14 @@ def test_perp_limit_stop_unsupported_first(kw: dict[str, object]) -> None:
         assert _perp(o, 0.0) == "unsupported_order_type"
 
 
+def test_perp_dust_full_close_not_refused() -> None:
+    held = 0.8999999999999999
+    assert held < 0.9
+    for ro in (False, True):
+        assert _perp(_pm(Side.SELL, 0.9, reduce_only=ro), 0.0, held=held) == "new"
+    assert _perp(_pm(Side.BUY, 0.9, reduce_only=True), 0.0, held=-held) == "new"
+
+
 def test_perp_qty_rules() -> None:
     assert _perp(_pm(Side.BUY, 0.0005), 1e6) == "below_min_qty"
     assert _perp(_pm(Side.BUY, 0.0015), 1e6) == "qty_off_step"
