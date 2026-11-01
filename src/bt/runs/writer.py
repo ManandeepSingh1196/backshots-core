@@ -1,4 +1,4 @@
-"""Atomic run-directory writer: RunArtifacts -> `<runs_dir>/<run_id>/` (DESIGN §9, INTERFACES §14.7).
+"""Atomic run-directory writer: RunArtifacts -> `<runs_dir>/<run_id>/` (DESIGN §9, INTERFACES §14.7)
 
 The directory is built under `.<run_id>.tmp` and renamed into place, so a visible run
 directory is always complete. Nothing existing is ever overwritten.
@@ -75,7 +75,7 @@ def run_hash(config: RunConfig, data: DataFingerprint) -> str:
 
 
 def next_run_id(runs_dir: Path, started_at: datetime, strategy: str, hash8: str) -> str:
-    """`<YYYY-MM-DDTHHMM>_<strategy>_<hash8>`, with -2, -3, ... when the name (or its tmp) is taken."""
+    """`<YYYY-MM-DDTHHMM>_<strategy>_<hash8>`, with -2, -3, ... when the name/tmp is taken."""
     if started_at.tzinfo is None:
         ensure_utc(started_at, "started_at")  # raises TimezoneError for naive input
     started_at = started_at.astimezone(UTC)

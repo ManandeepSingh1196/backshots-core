@@ -113,7 +113,10 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
     notional = [f.qty * f.price for f in fills]
-    cash_flow = [-(n + f.fee) if f.side == Side.BUY else n - f.fee for f, n in zip(fills, notional)]
+    cash_flow = [
+        -(n + f.fee) if f.side == Side.BUY else n - f.fee
+        for f, n in zip(fills, notional, strict=True)
+    ]
     cols: Mapping[str, Sequence[object]] = {
         "event": ["fill" for _ in fills],
         "ts": [f.ts for f in fills],

@@ -71,7 +71,8 @@ _DAY: Final = timedelta(days=1)
 class IngestResult:
     """Outcome of ingesting one dataset.
 
-    Invariants: `entry` is None iff nothing was stored (then `report` is not ok); `missing_archives` holds only 404s that were not publication lag.
+    Invariants: `entry` is None iff nothing was stored (then `report` is not ok);
+    `missing_archives` holds only 404s that were not publication lag.
     """
 
     dataset: str

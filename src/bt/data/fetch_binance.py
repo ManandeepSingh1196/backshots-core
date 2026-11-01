@@ -14,12 +14,12 @@ import os
 import re
 import tempfile
 import zipfile
-from zlib import error as zlib_error
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
+from zlib import error as zlib_error
 
 import httpx
 import polars as pl
@@ -149,21 +149,21 @@ class ArchiveData:
     csv: bytes
 
 
-class _Retryable(Exception):
+class _RetryableError(Exception):
     """Internal marker for a failure worth retrying (transport error, 5xx, 429)."""
 
 
 def _get(client: httpx.Client, url: str) -> httpx.Response:
-    """GET once. Returns 200 or 404; raises _Retryable or ArchiveError otherwise."""
+    """GET once. Returns 200 or 404; raises _RetryableError or ArchiveError otherwise."""
     try:
         resp = client.get(url)
     except httpx.TransportError as exc:
-        raise _Retryable(f"{url}: {exc!r}") from exc
+        raise _RetryableError(f"{url}: {exc!r}") from exc
     code = resp.status_code
     if code in (200, 404):
         return resp
     if code >= 500 or code == 429:
-        raise _Retryable(f"{url}: HTTP {code}")
+        raise _RetryableError(f"{url}: HTTP {code}")
     raise ArchiveError(f"{url}: HTTP {code}")
 
 
@@ -171,7 +171,7 @@ def _get_with_retries(client: httpx.Client, url: str) -> httpx.Response:
     retrying = Retrying(
         stop=stop_after_attempt(_MAX_ATTEMPTS),
         wait=wait_exponential(multiplier=_BACKOFF_SECONDS),
-        retry=retry_if_exception_type(_Retryable),
+        retry=retry_if_exception_type(_RetryableError),
         reraise=False,
     )
     try:

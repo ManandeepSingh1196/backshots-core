@@ -66,7 +66,10 @@ _MODEL = ConfigDict(frozen=True, extra="forbid")
 
 
 class RunSection(BaseModel):
-    """Run identity and window. Invariants: frozen; start <= end (inclusive); finite positive amounts."""
+    """Run identity and window.
+
+    Invariants: frozen; start <= end (inclusive); finite positive amounts.
+    """
 
     model_config = _MODEL
 

@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from datetime import datetime
+from itertools import pairwise
 from typing import Protocol
 
 import numpy as np
@@ -51,8 +52,8 @@ class _Series:
 class ParquetFeed:
     """DataFeed over a catalog for one backtest window.
 
-    Invariants: everything is loaded at construction; bars with ts >= end are never kept, and funding
-    events are kept only up to end (those past the last step go to trailing_funding());
+    Invariants: everything is loaded at construction; bars with ts >= end are never kept, and
+    funding events are kept only up to end (those past the last step go to trailing_funding());
     steps() can be iterated once; history() and funding_history() raise LookAheadError unless
     `end` is strictly before both the next undelivered step and the last delivered step plus one
     bar (no limit once exhausted), and return fresh copies, never views of feed storage; funding
@@ -180,7 +181,7 @@ class ParquetFeed:
                     f"bad funding event for {inst.symbol} at {ts.isoformat()}: {exc}"
                 ) from exc
         events.sort(key=lambda e: e.ts)
-        for a, b in zip(events, events[1:], strict=False):
+        for a, b in pairwise(events):
             if a.ts == b.ts:
                 raise DataError(
                     f"{inst.symbol}: two funding events floor to the same minute {a.ts.isoformat()}"

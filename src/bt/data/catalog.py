@@ -332,7 +332,8 @@ class Catalog:
             raise DataValidationError(
                 f"{report.dataset} failed validation: " + "; ".join(report.errors)
             )
-        assert report.first_ts is not None and report.last_ts is not None
+        assert report.first_ts is not None
+        assert report.last_ts is not None
         # Load the manifest first: a corrupt one must fail before the data file changes.
         existing = self.manifest()
         digest: list[str] = []
