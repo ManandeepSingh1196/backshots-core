@@ -40,6 +40,12 @@ def sim(job: SimJob, score: float, liq: bool, killed: bool) -> SimResult:
     return SimResult(job.config, "baseline", {wf.SELECTION_METRIC: score}, ts, eq, eq, liq, killed)
 
 
+def fast(j: SimJob) -> float:
+    v = j.config.params["fast"]
+    assert isinstance(v, int)
+    return float(v)
+
+
 def install(monkeypatch: pytest.MonkeyPatch, script: Script) -> list[SimJob]:
     seen: list[SimJob] = []
 
@@ -51,7 +57,7 @@ def install(monkeypatch: pytest.MonkeyPatch, script: Script) -> list[SimJob]:
     return seen
 
 
-def run(tmp_path: Path, **kw: int) -> wf.WalkForwardResult:
+def run(tmp_path: Path, max_runs: int = 512) -> wf.WalkForwardResult:
     return wf.run_walkforward(
         base(),
         GRID,
@@ -59,7 +65,7 @@ def run(tmp_path: Path, **kw: int) -> wf.WalkForwardResult:
         research_dir=tmp_path,
         train_months=6,
         test_months=2,
-        **kw,
+        max_runs=max_runs,
     )
 
 
@@ -72,7 +78,7 @@ def test_select_best() -> None:
 
 def test_no_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def train_score(j: SimJob) -> float:
-        return float(j.config.params["fast"]) * (1 + j.config.run.start.month)  # type: ignore[arg-type]
+        return fast(j) * (1 + j.config.run.start.month)
 
     def script_a(j: SimJob) -> tuple[float, bool, bool]:
         return train_score(j), False, False
@@ -97,7 +103,7 @@ def test_train_flags_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         # fold 0 train: fast=10 liquidated, fast=20 killed; fast=20 scores higher but both are train
         if j.config.run.start == dt.date(2023, 1, 1) and j.config.run.end == dt.date(2023, 6, 30):
             return (1.0, True, False) if j.config.params["fast"] == 10 else (2.0, False, True)
-        return float(j.config.params["fast"]), False, False
+        return fast(j), False, False
 
     install(monkeypatch, script)
     r = run(tmp_path)
