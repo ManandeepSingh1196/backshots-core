@@ -193,8 +193,8 @@ def _perp(order: Order, avail: float, held: float = 0.0) -> str:
     return _reason(order, PERP, 100.0, view)
 
 
-def _pm(side: Side, qty: float, **kw: bool) -> Order:
-    return _mk(side, qty, symbol="P", **kw)
+def _pm(side: Side, qty: float, *, reduce_only: bool = False) -> Order:
+    return _mk(side, qty, symbol="P", reduce_only=reduce_only)
 
 
 @pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
