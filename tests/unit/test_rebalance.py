@@ -46,6 +46,8 @@ class FakeCtx:
         default_factory=lambda: {"A": _inst("A"), "B": _inst("B")}
     )
     now: datetime = TS
+    posted: Mapping[str, float] = field(default_factory=dict[str, float])
+    entry: Mapping[str, float] = field(default_factory=dict[str, float])
 
     def history(self, symbol: str, n: int) -> HistoryView:
         r = self.refs.get(symbol)
@@ -56,7 +58,14 @@ class FakeCtx:
         return ()
 
     def position(self, symbol: str) -> PositionView:
-        return PositionView(symbol, self.held.get(symbol, 0.0), 0.0, 0.0, 0.0)
+        return PositionView(
+            symbol,
+            self.held.get(symbol, 0.0),
+            self.entry.get(symbol, 0.0),
+            0.0,
+            0.0,
+            self.posted.get(symbol, 0.0),
+        )
 
     def instrument(self, symbol: str) -> Instrument:
         return self.insts[symbol]
@@ -368,3 +377,234 @@ def test_overflowing_ints(big: int) -> None:
 def test_gross_sum_overflow() -> None:
     with pytest.raises(StrategyError):
         run({"A": 1e308, "B": 1e308})
+
+
+# ---- perps (INTERFACES 16.6) ----
+
+
+def _perp(
+    sym: str, step: float = 0.01, rate: float = 0.0, kind: InstrumentKind = InstrumentKind.PERP
+) -> Instrument:
+    return Instrument(sym, sym, kind, sym, "USDT", 0.01, step, 5.0, 0.01, rate, rate, 20.0, 0.025)
+
+
+def pctx(
+    held: Mapping[str, float] | None = None,
+    *,
+    posted: Mapping[str, float] | None = None,
+    equity: float = 1000.0,
+    cash: float | None = None,
+    refs: Mapping[str, float | None] | None = None,
+    steps: tuple[float, float] = (0.01, 0.01),
+    rate: float = 0.0,
+) -> FakeCtx:
+    held = held or {}
+    posted = posted or {}
+    return FakeCtx(
+        equity=equity,
+        cash=equity if cash is None else cash,
+        held=held,
+        refs=refs or {"A": 100.0, "B": 50.0},
+        insts={"A": _perp("A", steps[0], rate), "B": _perp("B", steps[1], rate)},
+        posted=posted,
+        entry=dict.fromkeys(held, 100.0) | ({"B": 50.0} if "B" in held else {}),
+    )
+
+
+def prun(
+    weights: Mapping[str, float],
+    ctx: FakeCtx,
+    band: float = 0.02,
+    cap: float = 2.0,
+    open_orders: Sequence[Order] = (),
+    buf: float = 0.0,
+    lev: float = 2.0,
+) -> tuple[list[Order], list[SkippedOrder]]:
+    return weights_to_orders(
+        weights, ctx, band, cap, open_orders=open_orders, cash_buffer=buf, margin_leverage=lev
+    )
+
+
+def test_perp_short_from_flat() -> None:
+    orders, skipped = prun({"A": -0.5}, pctx())
+    check(orders, [("A", Side.SELL, 5.0)])
+    assert not orders[0].reduce_only
+    assert skipped == []
+
+
+def test_perp_exit_short() -> None:
+    orders, _ = prun({}, pctx({"A": -3.0}, posted={"A": 150.0}))
+    check(orders, [("A", Side.BUY, 3.0)])
+    assert orders[0].reduce_only
+
+
+def test_perp_exit_bypasses_min_notional_reduce_does_not() -> None:
+    orders, skipped = prun({}, pctx({"A": 0.04}, posted={"A": 2.0}), band=0.0)
+    check(orders, [("A", Side.SELL, 0.04)])
+    assert orders[0].reduce_only
+    assert skipped == []
+    orders, skipped = prun({"A": 0.096}, pctx({"A": 1.0}, posted={"A": 50.0}), band=0.0)
+    assert orders == []
+    assert [(k.symbol, k.reason) for k in skipped] == [("A", "below_min_notional")]
+    assert skipped[0].qty == pytest.approx(0.04, abs=1e-9)
+
+
+def test_perp_exit_below_min_qty_skipped() -> None:
+    orders, skipped = prun({}, pctx({"A": 0.005}), band=0.0)
+    assert orders == []
+    assert [k.reason for k in skipped] == ["below_min_qty"]
+
+
+def test_perp_flip_waits() -> None:
+    orders, _ = prun({"A": -0.5}, pctx({"A": 1.0}, posted={"A": 50.0}))
+    check(orders, [("A", Side.SELL, 1.0)])
+    assert orders[0].reduce_only
+    orders, _ = prun({"A": -0.5}, pctx())
+    check(orders, [("A", Side.SELL, 5.0)])
+
+
+def test_perp_reduce() -> None:
+    orders, _ = prun({"A": 0.5}, pctx({"A": 10.0}, posted={"A": 500.0}))
+    check(orders, [("A", Side.SELL, 5.0)])
+    assert not orders[0].reduce_only
+    orders, _ = prun({"A": -0.5}, pctx({"A": -10.0}, posted={"A": 500.0}))
+    check(orders, [("A", Side.BUY, 5.0)])
+    assert not orders[0].reduce_only
+
+
+def test_perp_grow_existing_short() -> None:
+    orders, _ = prun({"A": -1.0}, pctx({"A": -5.0}, posted={"A": 250.0}))
+    check(orders, [("A", Side.SELL, 5.0)])
+
+
+def test_perp_left_alone_gross() -> None:
+    # The T037 bug: the 8 @ 100 position sits inside the band and counts against the cap.
+    ctx = pctx({"A": 8.0}, posted={"A": 400.0})
+    orders, skipped = prun({"A": 0.75, "B": 0.75}, ctx, band=0.06, cap=1.5)
+    check(orders, [("B", Side.BUY, 14.0)])
+    assert skipped == []
+    assert pytest.approx(1500, abs=1e-9) == 800 + 14 * 50
+
+
+def test_perp_floored_reduce_counts_as_left() -> None:
+    ctx = pctx({"A": 12.0}, posted={"A": 600.0}, steps=(1.0, 0.001))
+    orders, _ = prun({"A": 0.955, "B": 0.845}, ctx, band=0.0, cap=1.8)
+    check(orders, [("A", Side.SELL, 2.0), ("B", Side.BUY, 16.0)])
+    assert pytest.approx(1800, abs=1e-9) == (12 - 2) * 100 + 16 * 50
+
+
+def test_perp_skipped_reducer_counts_as_alone() -> None:
+    ctx = pctx({"A": 1.0}, posted={"A": 50.0})
+    orders, skipped = prun({"A": 0.096, "B": 0.904}, ctx, band=0.0, cap=1.0)
+    check(orders, [("B", Side.BUY, 18.0)])  # room 1000 - 100 = 900, not 996
+    assert [k.reason for k in skipped] == ["below_min_notional"]
+
+
+def test_perp_margin_budget_binds() -> None:
+    ctx = pctx({"A": 12.0}, posted={"A": 600.0}, rate=0.0005)
+    orders, _ = prun({"A": 1.2, "B": 0.8}, ctx, buf=0.001)
+    check(orders, [("B", Side.BUY, 15.96)])
+    assert pytest.approx(798, abs=1e-9) == 15.96 * 50
+
+
+def test_perp_credit_from_reduce() -> None:
+    # Reducing 5 of 10 @ 100 (posted 500) at ref 120 frees 349.1003; free 500; budget 849.1003.
+    ctx = pctx(
+        {"A": 10.0},
+        posted={"A": 500.0},
+        equity=1200.0,
+        cash=1000.0,
+        refs={"A": 120.0, "B": 50.0},
+        rate=0.0005,
+    )
+    orders, _ = prun({"A": 0.5, "B": 1.5}, ctx, buf=0.001)
+    check(orders, [("A", Side.SELL, 5.0), ("B", Side.BUY, 33.89)])
+    # need = 1800 * 0.5005 * 1.001 = 901.8, above the budget: 849.1003 / 0.5010005 / 50 = 33.896
+    assert not orders[1].reduce_only
+
+
+def test_perp_open_market_exit_credited() -> None:
+    ctx = pctx({"A": 10.0}, posted={"A": 500.0}, cash=700.0)
+    pending = [mkt(Side.SELL, "A", 10.0)]
+    orders, _ = prun({"B": 1.6}, ctx, open_orders=pending)
+    check(orders, [("B", Side.BUY, 28.0)])  # budget 200 + 500 = 700, need 800
+    # a pending LIMIT sell is not credited
+    lim = Order("x2", "A", Side.SELL, 10.0, OrderType.LIMIT, limit_price=100.0)
+    orders, _ = prun({"B": 1.6}, ctx, open_orders=[lim])
+    check(orders, [("B", Side.BUY, 8.0)])
+
+
+def test_perp_open_opening_order_reserved() -> None:
+    ctx = pctx(cash=500.0, rate=0.001)
+    pending = [mkt(Side.BUY, "A", 5.0)]
+    orders, _ = prun({"A": 0.5, "B": 1.0}, ctx, open_orders=pending, buf=0.01)
+    # reserve 253.005, budget 246.995, need 506.01
+    check(orders, [("B", Side.BUY, 9.76)])
+
+
+def test_perp_pending_buy_at_target_no_order() -> None:
+    orders, skipped = prun({"A": 0.5}, pctx(), open_orders=[mkt(Side.BUY, "A", 5.0)])
+    assert (orders, skipped) == ([], [])
+
+
+def test_perp_open_orders_use_running_qty() -> None:
+    # held 1 (posted 50); SELL 3 closes 1 and opens short 2; BUY 2 then closes that short.
+    ctx = pctx({"A": 1.0}, posted={"A": 50.0}, cash=300.0)
+    pending = [mkt(Side.SELL, "A", 3.0, "x1"), mkt(Side.BUY, "A", 2.0, "x2")]
+    orders, _ = prun({"B": 0.8}, ctx, open_orders=pending)
+    # free 250, +50 close credit, -100 reserve, +100 credit of the second close = 300; need 400
+    check(orders, [("B", Side.BUY, 12.0)])
+
+
+def test_perp_no_room() -> None:
+    # A (2 @ 1000, step 1) cannot shed 0.1: the floored reduce is skipped and counts whole.
+    ctx = pctx(
+        {"A": 2.0},
+        posted={"A": 1000.0},
+        cash=2000.0,
+        refs={"A": 1000.0, "B": 50.0},
+        steps=(1, 0.01),
+    )
+    ctx.entry = {"A": 1000.0}
+    orders, skipped = prun({"A": 1.9, "B": 0.1}, ctx, band=0.0)
+    assert orders == []
+    assert [(k.symbol, k.reason) for k in skipped] == [("A", "zero_qty"), ("B", "zero_qty")]
+
+
+def test_perp_zero_equity() -> None:
+    assert prun({"A": 0.5}, pctx(equity=0.0, cash=0.0)) == ([], [])
+
+
+def test_perp_return_order() -> None:
+    ctx = pctx({"B": 3.0}, posted={"B": 75.0}, refs={"A": 100.0, "B": 50.0})
+    orders, _ = prun({"A": 0.5}, ctx)
+    check(orders, [("B", Side.SELL, 3.0), ("A", Side.BUY, 5.0)])
+    assert [o.reduce_only for o in orders] == [True, False]
+    assert orders[0].id == rebalance_order_id("B", TS)
+
+
+def test_perp_mapping_order_irrelevant() -> None:
+    a = prun({"A": 0.5, "B": -0.3}, pctx())
+    b = prun({"B": -0.3, "A": 0.5}, pctx())
+    assert a == b
+
+
+def test_perp_negative_weight_spot_still_raises() -> None:
+    with pytest.raises(StrategyError):
+        run({"A": -0.5})
+
+
+@pytest.mark.parametrize("bad", [0.5, 0.0, float("nan"), float("inf"), True, "2"])
+def test_margin_leverage_validated(bad: object) -> None:
+    with pytest.raises(EngineError):
+        weights_to_orders({"A": 0.5}, pctx(), 0.02, 2.0, margin_leverage=bad)  # pyright: ignore[reportArgumentType]
+
+
+def test_spot_ignores_margin_leverage() -> None:
+    base = run({"A": 0.5, "B": 0.3})
+    for lev in (1.0, 2.0, 7.5):
+        out = weights_to_orders({"A": 0.5, "B": 0.3}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF)
+        out2 = weights_to_orders(
+            {"A": 0.5, "B": 0.3}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, margin_leverage=lev
+        )
+        assert out == out2 == base
