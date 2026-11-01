@@ -316,3 +316,41 @@ def test_ctor_errors() -> None:
     with pytest.raises(PortfolioError):
         Portfolio(1000.0, [perp(mmr=0.6)], margin_leverage=2.0)
     Portfolio(1000.0, [perp(mmr=0.49)], margin_leverage=2.0)
+
+
+def test_reducing_fill_allowed_with_negative_wallet() -> None:
+    p = mk(cash=100.0)
+    p.apply_fill(fill("PUSDT", Side.BUY, 2, 100, 0.0, T0))
+    p.mark(T0, {"PUSDT": 1000.0})
+    rec = p.apply_funding(FundingEvent("PUSDT", T1, 0.0505), T1)
+    assert rec is not None
+    assert rec.amount == pytest.approx(-101, abs=A)
+    assert p.cash == pytest.approx(-1, abs=A)
+    assert p.position("PUSDT").posted_margin == 0.0
+    assert p.equity == pytest.approx(1799, abs=A)
+    p.apply_fill(fill("PUSDT", Side.SELL, 0.001, 1000, 0.0, T1))
+    assert p.position("PUSDT").qty == pytest.approx(1.999, abs=A)
+    assert p.cash == pytest.approx(-1 + 0.001 * 900, abs=A)
+
+
+def test_opening_fill_refused_for_negative_wallet() -> None:
+    p = mk(cash=100.0)
+    with pytest.raises(PortfolioError, match="wallet"):
+        p.apply_fill(fill("PUSDT", Side.BUY, 0.1, 100, 101.0, T0))
+    assert p.cash == 100.0
+    assert p.positions() == {}
+
+
+def test_oversell_within_tolerance_closes_flat() -> None:
+    p = mk()
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, T0))
+    p.apply_fill(fill("PUSDT", Side.SELL, 1 + 1e-12, 100, 0.0, T0))
+    assert p.positions() == {}
+    assert p.position("PUSDT").posted_margin == 0.0
+    q = mk()
+    q.apply_fill(fill("PUSDT", Side.SELL, 1, 100, 0.0, T0))
+    q.apply_fill(fill("PUSDT", Side.BUY, 1 + 1e-12, 100, 0.0, T0))
+    assert q.positions() == {}
+    assert q.position("PUSDT").qty == 0.0
+    assert q.position("PUSDT").posted_margin == 0.0
+    assert q.available_cash == q.cash

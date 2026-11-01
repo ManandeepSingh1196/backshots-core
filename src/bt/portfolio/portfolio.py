@@ -22,8 +22,8 @@ from bt.core.types import (
     Side,
 )
 
-# Private copies of the bt.execution.rules tolerances (portfolio may import only bt.core).
-# T019 asserts they stay equal.
+# Aliases for the shared tolerances; _CASH_ABS_TOL is a private copy of bt.execution.rules'
+# (portfolio may import only bt.core). T019 and test_tolerance_parity assert they stay equal.
 _QTY_REL_TOL = QTY_REL_TOL
 _CASH_ABS_TOL = 1e-6
 
@@ -223,9 +223,9 @@ class Portfolio:
             new_qty = new_qty + delta
             posted += opening * fill.price / self._margin_leverage
         new_cash = self._cash + pnl - fill.fee
-        if new_cash < -_CASH_ABS_TOL:
-            raise PortfolioError(f"fill {fill.order_id}: would leave wallet cash {new_cash!r}")
         if opening > 0:
+            if new_cash < -_CASH_ABS_TOL:
+                raise PortfolioError(f"fill {fill.order_id}: would leave wallet cash {new_cash!r}")
             others = sum(self._pos[s].posted_margin for s in self._order if s != fill.symbol)
             avail = new_cash - others - posted
             if avail < -_CASH_ABS_TOL:
