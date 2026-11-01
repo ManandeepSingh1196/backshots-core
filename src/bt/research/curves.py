@@ -72,6 +72,10 @@ def _regime_return(days: Sequence[date], eq: Sequence[float], regime: Regime) ->
         return 0, math.nan
     before = [i for i, d in enumerate(days) if d < regime.start]
     base = eq[before[-1]] if before else eq[idx[0]]
+    if not math.isfinite(base) or base <= 0.0:
+        raise InvariantError(f"regime {regime.name!r}: base equity must be positive and finite")
+    if not math.isfinite(eq[idx[-1]]):
+        raise InvariantError(f"regime {regime.name!r}: last equity must be finite")
     return len(idx), eq[idx[-1]] / base - 1.0
 
 

@@ -118,3 +118,13 @@ def test_regimes_errors() -> None:
         regime_table(_DATES, _EQ, _EQ[:-1])
     with pytest.raises(InvariantError):
         regime_table([datetime(2021, 1, 1, tzinfo=UTC).replace(tzinfo=None)], [1.0], [1.0])
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_regimes_bad_base_raises(bad: float) -> None:
+    eq = [*_EQ]
+    eq[1] = bad  # base of the 2022 regime
+    with pytest.raises(InvariantError):
+        regime_table(_DATES, eq, _EQ)
+    with pytest.raises(InvariantError):
+        regime_table(_DATES, _EQ, eq)
