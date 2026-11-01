@@ -31,3 +31,7 @@ class BacktestBroker(Broker, Protocol):
         """Fill market orders now at each symbol's last seen close, worsened by slippage,
         with the taker fee."""
         ...
+
+    def cancel_symbol(self, symbol: str, ts: datetime, reason: CancelReason) -> list[OrderAck]:
+        """Cancel one symbol's open orders, recorded at ts (not earlier than the last step)."""
+        ...

@@ -8,10 +8,13 @@ from datetime import datetime
 from bt.core.clock import ensure_utc
 from bt.core.errors import ExecutionError
 from bt.core.events import CancelReason, EventLog, OrderRecord, RejectReason
+from bt.core.margin import split_close
+from bt.core.rounding import close_tolerance
 from bt.core.types import (
     Bar,
     Fill,
     Instrument,
+    InstrumentKind,
     Order,
     OrderAck,
     OrderStatus,
@@ -21,7 +24,7 @@ from bt.core.types import (
     Step,
 )
 from bt.execution.fees import FeeModel
-from bt.execution.rules import CASH_ABS_TOL, QTY_REL_TOL
+from bt.execution.rules import CASH_ABS_TOL
 from bt.execution.slippage import SlippageModel
 
 
@@ -38,13 +41,24 @@ class _Exec:
     is_maker: bool
 
 
+@dataclass(slots=True)
+class _Run:
+    """Running budgets of one walk: available cash and per-symbol signed position state."""
+
+    cash: float
+    held: dict[str, float]
+    posted: dict[str, float]
+    avg: dict[str, float]
+
+
 class BrokerSim:
     """Queues orders decided on bar t and fills them against bar t+1 (DESIGN section 5).
 
     Invariants: open orders keep submission order; an order id is accepted at most once
     ever; process() timestamps strictly increase; each order gets exactly ttl_bars
-    fill chances; sells are walked before buys within a step and fills are checked
-    against running cash and holdings budgets; no partial fills; deterministic.
+    fill chances; within a step orders that close a position are walked first, then
+    sells, then buys, and fills are checked against running cash, holdings and margin
+    budgets; no partial fills; deterministic.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -102,11 +116,10 @@ class BrokerSim:
         self._last_ts = step.ts
         for sym, bar in step.bars.items():
             self._last_bar[sym] = bar
-        cash = self._portfolio.available_cash
-        held = {s: self._portfolio.position(s).qty for s in self._inst}
+        run = self._start_run()
         fills: list[Fill] = []
         done: set[int] = set()
-        for entry in self._walk_order():
+        for entry in self._walk_order(run):
             bar = step.bars.get(entry.order.symbol)
             if bar is None:
                 entry.age += 1
@@ -116,7 +129,7 @@ class BrokerSim:
                 entry.age += 1
                 continue
             done.add(id(entry))
-            fill, cash = self._settle(entry.order, ex, step.ts, cash, held)
+            fill = self._settle(entry.order, ex, step.ts, run)
             if fill is not None:
                 fills.append(fill)
         self._open = [e for e in self._open if id(e) not in done]
@@ -160,27 +173,58 @@ class BrokerSim:
         self._seen |= ids
         for o in orders:
             self._log.record_order(OrderRecord(ts, o, OrderStatus.NEW))
-        cash = self._portfolio.available_cash
-        held = {s: self._portfolio.position(s).qty for s in self._inst}
+        run = self._start_run()
         fills: list[Fill] = []
-        for o in [o for o in orders if o.side == Side.SELL] + [
-            o for o in orders if o.side == Side.BUY
-        ]:
+        for o in self._sorted(list(orders), run):
             bar = self._last_bar[o.symbol]
             s = self._slip(o, bar)
             base = bar.close
             price = base * (1 + s) if o.side == Side.BUY else base * (1 - s)
-            fill, cash = self._settle(o, _Exec(price, base, False), ts, cash, held)
+            fill = self._settle(o, _Exec(price, base, False), ts, run)
             if fill is not None:
                 fills.append(fill)
         return fills
 
     # -- internals ----------------------------------------------------------------
 
-    def _walk_order(self) -> list[_Open]:
-        return [e for e in self._open if e.order.side == Side.SELL] + [
-            e for e in self._open if e.order.side == Side.BUY
-        ]
+    def cancel_symbol(self, symbol: str, ts: datetime, reason: CancelReason) -> list[OrderAck]:
+        """Cancel the symbol's open orders at ts, in submission order."""
+        ts = ensure_utc(ts, "cancel_symbol.ts")
+        if symbol not in self._inst:
+            raise ExecutionError(f"cancel_symbol: unknown symbol {symbol!r}")
+        if self._last_ts is not None and ts < self._last_ts:
+            raise ExecutionError(f"cancel_symbol: ts {ts} is before last processed {self._last_ts}")
+        gone = [e for e in self._open if e.order.symbol == symbol]
+        self._open = [e for e in self._open if e.order.symbol != symbol]
+        acks: list[OrderAck] = []
+        for e in gone:
+            self._log.record_order(OrderRecord(ts, e.order, OrderStatus.CANCELED, reason))
+            acks.append(OrderAck(e.order.id, OrderStatus.CANCELED, reason))
+        return acks
+
+    def _start_run(self) -> _Run:
+        views = {s: self._portfolio.position(s) for s in self._inst}
+        return _Run(
+            self._portfolio.available_cash,
+            {s: v.qty for s, v in views.items()},
+            {s: v.posted_margin for s, v in views.items()},
+            {s: v.avg_entry for s, v in views.items()},
+        )
+
+    def _sorted(self, orders: list[Order], run: _Run) -> list[Order]:
+        """Orders that close against the start-of-step position first, then sells, then buys."""
+        closing = [o for o in orders if split_close(run.held[o.symbol], o.side, o.qty)[0] > 0]
+        ids = {id(o) for o in closing}
+        rest = [o for o in orders if id(o) not in ids]
+        return (
+            closing
+            + [o for o in rest if o.side == Side.SELL]
+            + [o for o in rest if o.side == Side.BUY]
+        )
+
+    def _walk_order(self, run: _Run) -> list[_Open]:
+        by_order = {id(e.order): e for e in self._open}
+        return [by_order[id(o)] for o in self._sorted([e.order for e in self._open], run)]
 
     def _cancelled(self, order: Order, reason: CancelReason) -> OrderAck:
         assert self._last_ts is not None
@@ -219,27 +263,20 @@ class BrokerSim:
         s = self._slip(order, bar)
         return _Exec(base * (1 + s) if buy else base * (1 - s), base, False)
 
-    def _settle(
-        self, order: Order, ex: _Exec, ts: datetime, cash: float, held: dict[str, float]
-    ) -> tuple[Fill | None, float]:
-        """Apply fill-time funds checks on the running budgets; log; return (fill, cash)."""
+    def _settle(self, order: Order, ex: _Exec, ts: datetime, run: _Run) -> Fill | None:
+        """Apply fill-time funds checks on the running budgets; log; return the fill."""
         inst = self._inst[order.symbol]
         qty = order.qty
         fee = self._fees.fee(inst, order.side, qty, ex.price, ex.is_maker)
-        if order.side == Side.SELL:
-            if qty > held[order.symbol] + QTY_REL_TOL * inst.qty_step:
-                self._reject(order, ts, "insufficient_holdings_at_fill")
-                return None, cash
-            held[order.symbol] -= qty
-            cash += qty * ex.price - fee
+        if inst.kind == InstrumentKind.PERP:
+            reason = self._settle_perp(order, inst, ex.price, fee, run)
         else:
-            cost = qty * ex.price + fee
-            if cost > cash + CASH_ABS_TOL:
-                self._reject(order, ts, "insufficient_cash_at_fill")
-                return None, cash
-            cash -= cost
+            reason = self._settle_spot(order, inst, ex.price, fee, run)
+        if reason is not None:
+            self._reject(order, ts, reason)
+            return None
         self._log.record_order(OrderRecord(ts, order, OrderStatus.FILLED))
-        fill = Fill(
+        return Fill(
             order.id,
             order.symbol,
             ts,
@@ -250,7 +287,56 @@ class BrokerSim:
             abs(ex.price - ex.base) * qty,
             ex.is_maker,
         )
-        return fill, cash
+
+    def _settle_spot(
+        self, order: Order, inst: Instrument, price: float, fee: float, run: _Run
+    ) -> RejectReason | None:
+        qty = order.qty
+        sym = order.symbol
+        if order.side == Side.SELL:
+            if qty > run.held[sym] + close_tolerance(run.held[sym], inst.qty_step):
+                return "insufficient_holdings_at_fill"
+            run.held[sym] -= qty
+            run.cash += qty * price - fee
+        else:
+            cost = qty * price + fee
+            if cost > run.cash + CASH_ABS_TOL:
+                return "insufficient_cash_at_fill"
+            run.cash -= cost
+        return None
+
+    def _settle_perp(
+        self, order: Order, inst: Instrument, price: float, fee: float, run: _Run
+    ) -> RejectReason | None:
+        sym = order.symbol
+        held = run.held[sym]
+        closing, opening = split_close(held, order.side, order.qty)
+        tol = close_tolerance(held, inst.qty_step)
+        if closing > 0 and opening <= tol:
+            opening = 0.0  # an oversell within tolerance is not a dust flip
+        if order.reduce_only and opening > 0:
+            return "reduce_only_increases"
+        posted, avg, new_held = run.posted[sym], run.avg[sym], held
+        avail = run.cash - fee
+        if closing > 0:
+            sgn = 1.0 if held > 0 else -1.0
+            avail += posted * (closing / abs(held)) + closing * sgn * (price - avg)
+            if abs(held) - closing <= tol:
+                new_held, avg, posted = 0.0, 0.0, 0.0
+            else:
+                posted *= 1 - closing / abs(held)
+                new_held = held - sgn * closing
+        if opening > 0:
+            delta = opening if order.side == Side.BUY else -opening
+            avg = (abs(new_held) * avg + opening * price) / (abs(new_held) + opening)
+            new_held += delta
+            posted += opening * price / self._portfolio.margin_leverage
+            avail -= opening * price / self._portfolio.margin_leverage
+            if avail < -CASH_ABS_TOL:
+                return "insufficient_margin_at_fill"
+        run.cash = avail
+        run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg
+        return None
 
     def _reject(self, order: Order, ts: datetime, reason: RejectReason) -> None:
         self._log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, reason))
