@@ -315,3 +315,52 @@ def test_funding_min_spacing_boundaries() -> None:
     assert validate_funding(pair(timedelta(minutes=30)), "x").ok
     assert validate_funding(pair(timedelta(hours=1)), "x").ok
     assert validate_funding(fund_ts([8.0 * i for i in range(9)]), "x").ok
+
+
+def spaced(spacings: list[float]) -> pl.DataFrame:
+    """Funding frame whose consecutive spacings are `spacings` hours."""
+    hours = [0.0]
+    for sp in spacings:
+        hours.append(hours[-1] + sp)
+    return fund_ts(hours)
+
+
+@pytest.mark.parametrize(
+    ("spacings", "idx", "missing"),
+    [
+        ([2, 2, 4, 2, 2], 2, 1),
+        ([4, 4, 8, 4, 4], 2, 1),
+        ([1, 1, 4, 1], 2, 3),
+        ([2, 3, 2], 1, 1),
+        ([8, 16, 8], 1, 1),
+        ([8, 24], 1, 2),
+        ([1, 1, 1, 2], 3, 1),
+        ([2, 1, 1, 1], 0, 1),
+        ([4, 8], 1, 1),
+    ],
+)
+def test_funding_inferred_gap(spacings: list[float], idx: int, missing: int) -> None:
+    df = spaced(spacings)
+    r = validate_funding(df, "x")
+    ts = df["ts"].to_list()
+    assert r.gaps == (Gap(ts[idx], ts[idx + 1], missing),)
+    assert len(r.gaps) == 1
+    assert r.ok
+
+
+@pytest.mark.parametrize("spacings", [[8, 8, 4, 4], [4, 4, 8, 8], [4, 5, 4], [8], [2, 2, 2, 2]])
+def test_funding_inferred_no_gap(spacings: list[float]) -> None:
+    assert validate_funding(spaced(spacings), "x").gaps == ()
+
+
+def test_funding_half_hour_spacing_no_gap() -> None:
+    r = validate_funding(spaced([0.5, 1, 0.5]), "x")
+    assert r.gaps == ()
+
+
+def test_funding_ms_jitter_no_gap() -> None:
+    ts = [T0 + timedelta(hours=8 * i) + timedelta(milliseconds=(-1) ** i * 10) for i in range(5)]
+    assert validate_funding(funding([{"ts": t} for t in ts]), "x").gaps == ()
+    short = T0 + timedelta(hours=8) - timedelta(seconds=0.01)
+    r = validate_funding(funding([{"ts": t} for t in (T0, short, T0 + timedelta(hours=16))]), "x")
+    assert r.gaps == ()

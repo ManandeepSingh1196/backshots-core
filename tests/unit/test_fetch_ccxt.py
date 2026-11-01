@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 
 import ccxt  # pyright: ignore[reportMissingTypeStubs]
@@ -13,6 +14,7 @@ import pytest
 import bt.data.fetch_ccxt as fc
 from bt.core.errors import DataError, TimezoneError
 from bt.core.types import Instrument, InstrumentKind
+from bt.data.catalog import Catalog
 from bt.data.fetch_ccxt import (
     fetch_instruments,
     fetch_recent_funding,
@@ -78,7 +80,7 @@ def test_perp_instrument_mapping() -> None:
     assert inst.price_tick == pytest.approx(0.1, abs=1e-12)
     assert inst.maker_fee == pytest.approx(0.0002, abs=1e-12)
     assert inst.taker_fee == pytest.approx(0.0005, abs=1e-12)
-    assert inst.max_leverage == 1.0
+    assert inst.max_leverage == pytest.approx(20.0, abs=1e-9)
     assert inst.maint_margin_rate == pytest.approx(0.025, abs=1e-12)
 
 
@@ -90,7 +92,7 @@ def test_perp_ignores_ccxt_leverage_limit() -> None:
         "leverage": {"max": 125},
     }
     (inst,) = fetch_instruments(FakeExchange([m]), "perp", ["BTCUSDT"])
-    assert inst.max_leverage == 1.0
+    assert inst.max_leverage == pytest.approx(20.0, abs=1e-9)
 
 
 def test_market_kind_selects_matching_market() -> None:
@@ -423,3 +425,48 @@ def test_pagination_that_does_not_advance_raises() -> None:
     with pytest.raises(DataError, match="advance"):
         fetch_recent_klines(fake, "spot", "1d", "BTCUSDT", D(1), D(30))
     assert len(fake.calls) == 2
+
+
+def _with_required(value: object) -> dict[str, object]:
+    m = perp_market()
+    m["info"] = {"maintMarginPercent": "2.5000", "requiredMarginPercent": value}
+    return m
+
+
+def test_perp_max_leverage_from_required_margin() -> None:
+    (a,) = fetch_instruments(FakeExchange([_with_required("5.0000")]), "perp", ["BTCUSDT"])
+    (b,) = fetch_instruments(FakeExchange([_with_required("10.0000")]), "perp", ["BTCUSDT"])
+    assert a.max_leverage == pytest.approx(20.0, abs=1e-9)
+    assert b.max_leverage == pytest.approx(10.0, abs=1e-9)
+    assert a.maint_margin_rate == pytest.approx(0.025, abs=1e-12)
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", None, "abc"])
+def test_perp_bad_required_margin(bad: object) -> None:
+    with pytest.raises(DataError, match="BTCUSDT"):
+        fetch_instruments(FakeExchange([_with_required(bad)]), "perp", ["BTCUSDT"])
+
+
+def test_perp_missing_required_margin() -> None:
+    m = perp_market()
+    m["info"] = {"maintMarginPercent": "2.5000"}
+    with pytest.raises(DataError, match=r"BTCUSDT.*requiredMarginPercent"):
+        fetch_instruments(FakeExchange([m]), "perp", ["BTCUSDT"])
+
+
+def test_spot_max_leverage_stays_one() -> None:
+    (inst,) = fetch_instruments(FakeExchange([spot_market()]), "spot", ["BTCUSDT"])
+    assert inst.max_leverage == 1.0
+
+
+def test_max_leverage_catalog_round_trip(tmp_path: Path) -> None:
+    (inst,) = fetch_instruments(FakeExchange([perp_market()]), "perp", ["BTCUSDT"])
+    cat = Catalog(tmp_path)
+    cat.write_instruments([inst], D(1))
+    got, _ = cat.read_instruments()
+    assert got[0].max_leverage == pytest.approx(20.0, abs=1e-9)
+
+
+def test_huge_int_is_data_error() -> None:
+    with pytest.raises(DataError, match="requiredMarginPercent"):
+        fetch_instruments(FakeExchange([_with_required(10**400)]), "perp", ["BTCUSDT"])
