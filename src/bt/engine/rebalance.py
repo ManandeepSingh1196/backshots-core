@@ -9,7 +9,8 @@ from typing import Final
 
 from bt.core.errors import EngineError, InvariantError, StrategyError
 from bt.core.events import SkippedOrder, SkipReason
-from bt.core.rounding import floor_to_step
+from bt.core.margin import close_credit, split_close
+from bt.core.rounding import close_tolerance, floor_to_step
 from bt.core.types import Instrument, InstrumentKind, Order, OrderType, Side
 from bt.execution.rules import QTY_REL_TOL
 from bt.strategy.context import Context
@@ -55,7 +56,18 @@ def _check_args(band: object, cap: object, buf: object) -> tuple[float, float, f
     return b, c, cb
 
 
-def _check_weights(weights: Mapping[str, float], symbols: Sequence[str]) -> dict[str, float]:
+def _check_leverage(margin_leverage: object) -> float:
+    ml = _real(margin_leverage)
+    if ml is None or ml < 1:
+        raise EngineError(
+            f"weights_to_orders: margin_leverage must be finite and >= 1, got {margin_leverage!r}"
+        )
+    return ml
+
+
+def _check_weights(
+    weights: Mapping[str, float], symbols: Sequence[str], *, allow_negative: bool = False
+) -> dict[str, float]:
     out: dict[str, float] = {}
     for sym in sorted(weights, key=str):
         if sym not in symbols:
@@ -66,7 +78,7 @@ def _check_weights(weights: Mapping[str, float], symbols: Sequence[str]) -> dict
                 f"weights_to_orders: weight for {sym!r} must be a finite real number, "
                 f"got {weights[sym]!r}"
             )
-        if w < 0:
+        if w < 0 and not allow_negative:
             raise StrategyError(f"weights_to_orders: negative weight for {sym!r} on spot: {w!r}")
         out[sym] = w
     return out
@@ -82,12 +94,14 @@ def _ref_price(ctx: Context, symbol: str) -> float:
     return ref
 
 
-def _filter(inst: Instrument, qty: float, ref: float) -> SkipReason | None:
+def _filter(
+    inst: Instrument, qty: float, ref: float, *, check_notional: bool = True
+) -> SkipReason | None:
     if qty == 0:
         return "zero_qty"
     if qty < inst.min_qty * (1 - QTY_REL_TOL):
         return "below_min_qty"
-    if qty * ref < inst.min_notional * (1 - QTY_REL_TOL):
+    if check_notional and qty * ref < inst.min_notional * (1 - QTY_REL_TOL):
         return "below_min_notional"
     return None
 
@@ -100,21 +114,31 @@ def weights_to_orders(
     *,
     open_orders: Sequence[Order] = (),
     cash_buffer: float = 0.0,
+    margin_leverage: float = 1.0,
 ) -> tuple[list[Order], list[SkippedOrder]]:
-    """Turn target weights into sorted market orders plus logged skips (spot only).
+    """Turn target weights into sorted market orders plus logged skips.
 
-    Invariants: output depends only on the argument values (never on mapping order); sells
-    precede buys and each side is sorted by symbol; buys are scaled to fit the cash budget
-    (cash + haircut sell proceeds - reserves of open buys); sells never exceed holdings
-    net of pending sells; every order passes the exchange minimums.
+    Invariants: output depends only on the argument values (never on mapping order); every
+    order passes the exchange minimums (exits on perps skip min_notional).
+    Spot: sells precede buys and each side is sorted by symbol; buys are scaled to fit the
+    cash budget (cash + haircut sell proceeds - reserves of open buys); sells never exceed
+    holdings net of pending sells; negative weights raise StrategyError.
+    Perps (INTERFACES 16.6): exits (reduce_only) and reduces come first, then grows, each
+    sorted by symbol; a flip exits first and opens on a later bar. Grows are scaled so
+    that, at ref prices, post-trade gross value is at most
+    max(max_gross_leverage * equity, gross value before trading), counting positions left
+    alone, and so that their margin fits the isolated-margin budget. margin_leverage is
+    ignored on spot.
     """
     band, max_gross_leverage, cash_buffer = _check_args(band, max_gross_leverage, cash_buffer)
+    margin_leverage = _check_leverage(margin_leverage)
     symbols = sorted(ctx.symbols())
     insts = {s: ctx.instrument(s) for s in symbols}
-    for s in symbols:
-        if insts[s].kind != InstrumentKind.SPOT:
-            raise EngineError(f"weights_to_orders: {s} is not spot (perps are M6)")
-    w_in = _check_weights(weights, symbols)
+    kinds = {i.kind for i in insts.values()}
+    if len(kinds) > 1:
+        raise EngineError("weights_to_orders: mixed spot and perp instruments")
+    perp = kinds == {InstrumentKind.PERP}
+    w_in = _check_weights(weights, symbols, allow_negative=perp)
     equity = float(ctx.equity)
     if not math.isfinite(equity):
         raise EngineError(f"weights_to_orders: equity must be finite, got {equity!r}")
@@ -134,6 +158,25 @@ def weights_to_orders(
         if o.symbol not in insts:
             raise EngineError(f"weights_to_orders: open order {o.id} for unknown {o.symbol!r}")
 
+    if perp:
+        return _perp_orders(
+            ctx, insts, symbols, w_in, equity, cash, band, max_gross_leverage,
+            open_orders, cash_buffer, margin_leverage,
+        )  # fmt: skip
+    return _spot_orders(ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer)
+
+
+def _spot_orders(
+    ctx: Context,
+    insts: Mapping[str, Instrument],
+    symbols: Sequence[str],
+    w_in: Mapping[str, float],
+    equity: float,
+    cash: float,
+    band: float,
+    open_orders: Sequence[Order],
+    cash_buffer: float,
+) -> tuple[list[Order], list[SkippedOrder]]:
     refs: dict[str, float] = {}
     sells: list[_Cand] = []
     buys: list[_Cand] = []
@@ -211,7 +254,7 @@ def _floor(value: float, inst: Instrument) -> float:
         raise StrategyError(f"weights_to_orders: cannot round {value!r}: {exc}") from exc
 
 
-def _order(ts: datetime, c: _Cand, qty: float) -> Order:
+def _order(ts: datetime, c: _Cand, qty: float, *, reduce_only: bool = False) -> Order:
     try:
         return Order(
             rebalance_order_id(c.symbol, ts),
@@ -219,6 +262,7 @@ def _order(ts: datetime, c: _Cand, qty: float) -> Order:
             c.side,
             float(qty),
             OrderType.MARKET,
+            reduce_only=reduce_only,
             tag=REBALANCE_TAG,
         )
     except InvariantError as exc:
@@ -230,3 +274,166 @@ def _skip(ts: datetime, c: _Cand, qty: float, reason: SkipReason) -> SkippedOrde
         return SkippedOrder(ts, c.symbol, c.side, float(qty), c.ref, reason)
     except InvariantError as exc:
         raise StrategyError(f"weights_to_orders: bad skip for {c.symbol}: {exc}") from exc
+
+
+@dataclass(slots=True)
+class _Run:
+    """Running signed position while open orders are walked in order."""
+
+    qty: float
+    posted: float
+    avg_entry: float
+
+
+def _order_price(o: Order, ref: float) -> float:
+    if o.type == OrderType.LIMIT and o.limit_price is not None:
+        return o.limit_price
+    if o.type == OrderType.STOP and o.stop_price is not None:
+        return o.stop_price
+    return ref
+
+
+def _credit(
+    run: _Run, side: Side, qty: float, ref: float, rate: float, buffer: float
+) -> tuple[float, float]:
+    """(closing qty, close_credit of the closing part) of an order against the running position."""
+    closing, _ = split_close(run.qty, side, qty)
+    if closing <= 0:
+        return closing, 0.0
+    return closing, close_credit(run.qty, run.avg_entry, run.posted, closing, ref, rate, buffer)
+
+
+def _advance(run: _Run, side: Side, qty: float, price: float, lev: float) -> None:
+    """Apply an order to the running position (closing part first, then opening)."""
+    closing, opening = split_close(run.qty, side, qty)
+    sign = 1.0 if side == Side.BUY else -1.0
+    if closing > 0:
+        if closing >= abs(run.qty):
+            run.qty, run.posted, run.avg_entry = 0.0, 0.0, 0.0
+        else:
+            run.posted *= 1 - closing / abs(run.qty)
+            run.qty += sign * closing
+    if opening > 0:
+        run.avg_entry = (abs(run.qty) * run.avg_entry + opening * price) / (abs(run.qty) + opening)
+        run.posted += opening * price / lev
+        run.qty += sign * opening
+
+
+def _perp_orders(
+    ctx: Context,
+    insts: Mapping[str, Instrument],
+    symbols: Sequence[str],
+    w_in: Mapping[str, float],
+    equity: float,
+    cash: float,
+    band: float,
+    cap: float,
+    open_orders: Sequence[Order],
+    cash_buffer: float,
+    lev: float,
+) -> tuple[list[Order], list[SkippedOrder]]:
+    """INTERFACES 16.6."""
+    refs: dict[str, float] = {}
+    x0s: dict[str, float] = {}
+    exits: list[tuple[_Cand, bool, bool]] = []  # (candidate, is_exit, reduce_only)
+    grows: list[tuple[_Cand, float]] = []  # (candidate, base)
+    alone = 0.0
+    for sym in symbols:
+        w = w_in.get(sym, 0.0)
+        held = float(ctx.position(sym).qty)
+        pend_buy = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.BUY)
+        pend_sell = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.SELL)
+        if w == 0 and held == 0 and pend_buy == 0 and pend_sell == 0:
+            continue
+        ref = _ref_price(ctx, sym)
+        refs[sym] = ref
+        inst = insts[sym]
+        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        x0 = held + pend_buy - pend_sell
+        x0s[sym] = x0
+        delta = w * equity - x0 * ref
+        if delta == 0 or abs(delta) < band * equity:
+            alone += abs(x0) * ref
+            continue
+        t = w * equity / ref
+        if x0 != 0 and (w == 0 or (t > 0) != (x0 > 0)):
+            side = Side.SELL if x0 > 0 else Side.BUY
+            # reduce_only only if the position itself covers the exit; pending orders can
+            # make x0 differ from held, and then the exit nets at fill as a plain order.
+            same_side_pending = pend_buy if x0 > 0 else pend_sell
+            covered = (
+                held * x0 > 0
+                and same_side_pending == 0
+                and abs(x0) <= abs(held) + close_tolerance(held, inst.qty_step)
+            )
+            exits.append((_Cand(sym, inst, side, abs(x0), ref, delta, rate), True, covered))
+        elif x0 != 0 and abs(t) < abs(x0):
+            side = Side.SELL if x0 > 0 else Side.BUY
+            qty = min(_floor(abs(delta) / ref, inst), abs(x0))
+            exits.append((_Cand(sym, inst, side, qty, ref, delta, rate), False, False))
+        else:
+            side = Side.BUY if w > 0 else Side.SELL
+            grows.append((_Cand(sym, inst, side, 0.0, ref, delta, rate), abs(x0) * ref))
+
+    orders: list[Order] = []
+    skipped: list[SkippedOrder] = []
+    kept = 0.0
+    kept_orders: list[tuple[_Cand, bool]] = []
+    for c, is_exit, reduce_only in exits:
+        reason = _filter(c.inst, c.qty, c.ref, check_notional=not reduce_only)
+        if reason is not None:
+            skipped.append(_skip(ctx.now, c, c.qty, reason))
+            alone += abs(x0s[c.symbol]) * c.ref
+            continue
+        orders.append(_order(ctx.now, c, c.qty, reduce_only=reduce_only))
+        kept_orders.append((c, is_exit))
+        if not is_exit:
+            kept += (abs(x0s[c.symbol]) - c.qty) * c.ref
+
+    if grows:
+        add_sum = math.fsum(abs(c.delta) for c, _ in grows)
+        room = max(0.0, cap * equity - alone - kept - math.fsum(b for _, b in grows))
+        k_g = min(1.0, room / add_sum)
+
+        runs: dict[str, _Run] = {}
+        free = cash
+        for sym in symbols:
+            pv = ctx.position(sym)
+            free -= float(pv.posted_margin)
+            runs[sym] = _Run(float(pv.qty), float(pv.posted_margin), float(pv.avg_entry))
+        credits: list[float] = []
+        reserves: list[float] = []
+        for o in open_orders:
+            inst = insts[o.symbol]
+            rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+            run = runs[o.symbol]
+            ref = refs[o.symbol]
+            closing, credit = _credit(run, o.side, o.qty, ref, rate, cash_buffer)
+            if o.type == OrderType.MARKET and closing > 0:
+                credits.append(credit)
+            opening = o.qty - closing
+            p = _order_price(o, ref)
+            if opening > 0:
+                reserves.append(opening * p * (1 / lev + rate) * (1 + cash_buffer))
+            _advance(run, o.side, o.qty, p, lev)
+        for c, is_exit in kept_orders:
+            # An exit closes against the actual position only; a reduce against the walked one.
+            pv = ctx.position(c.symbol)
+            run = (
+                _Run(float(pv.qty), float(pv.posted_margin), float(pv.avg_entry))
+                if is_exit
+                else runs[c.symbol]
+            )
+            _, credit = _credit(run, c.side, c.qty, c.ref, c.rate, cash_buffer)
+            credits.append(credit)
+        budget = max(0.0, free + math.fsum(credits) - math.fsum(reserves))
+        need = math.fsum(abs(c.delta) * (1 / lev + c.rate) * (1 + cash_buffer) for c, _ in grows)
+        k = min(k_g, min(1.0, budget / need))
+        for c, _ in grows:
+            qty = _floor(k * abs(c.delta) / c.ref, c.inst)
+            reason = _filter(c.inst, qty, c.ref)
+            if reason is not None:
+                skipped.append(_skip(ctx.now, c, qty, reason))
+            else:
+                orders.append(_order(ctx.now, c, qty))
+    return orders, skipped
