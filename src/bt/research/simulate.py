@@ -1,0 +1,303 @@
+"""In-memory spot simulation with stress scenarios (INTERFACES section 17.5)."""
+
+import math
+import multiprocessing
+import os
+from collections import deque
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, time, timedelta
+from functools import partial
+from pathlib import Path
+from typing import Final
+
+import polars as pl
+from pydantic import BaseModel
+
+from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics, buy_hold_curve
+from bt.analytics.metrics import compute_metrics
+from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
+from bt.core.events import EventLog
+from bt.core.types import Fill, Instrument
+from bt.data.catalog import Catalog
+from bt.data.feed import ParquetFeed
+from bt.data.validate import Timeframe
+from bt.engine.loop import EngineConfig, run_engine
+from bt.execution.broker_sim import BrokerSim
+from bt.execution.fees import VenueFees
+from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
+from bt.portfolio.portfolio import Portfolio
+from bt.research.splits import ResearchAccess, check_research_access
+from bt.runs.config import RunConfig, resolve_config
+from bt.runs.fingerprint import window_coverage
+from bt.runs.frames import equity_frame
+from bt.strategy.base import Intent, NoAction, Strategy
+from bt.strategy.context import Context
+from bt.strategy.registry import build_params, get_strategy
+
+
+@dataclass(frozen=True, slots=True)
+class StressScenario:
+    """One cost or timing stress on top of a config.
+
+    Invariants (checked when a scenario is used): fee_mult and slippage_mult are finite and
+    >= 0; extra_delay_bars is an int >= 0.
+    """
+
+    name: str
+    fee_mult: float = 1.0
+    taker_only: bool = False
+    slippage_mult: float = 1.0
+    extra_delay_bars: int = 0
+    volume_slippage: bool = False
+
+
+BASELINE: Final = StressScenario("baseline")
+
+
+@dataclass(frozen=True, slots=True)
+class SimResult:
+    """Outcome of one in-memory run.
+
+    Invariants: metrics is a plain dict; ts and both equity tuples have equal length; the
+    object is picklable.
+    """
+
+    config: RunConfig
+    scenario: str
+    metrics: Mapping[str, float]
+    ts: tuple[datetime, ...]
+    equity_pre_tax: tuple[float, ...]
+    equity_after_tax: tuple[float, ...]
+    liquidated: bool
+    killed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SimJob:
+    """One simulation request: a config, a scenario and the access level to check."""
+
+    config: RunConfig
+    scenario: StressScenario = BASELINE
+    access: ResearchAccess = "design"
+
+
+class DelayedStrategy(Strategy):
+    """Wraps a built strategy and emits each of its intents `bars` steps late.
+
+    Invariants: inner.on_bar runs on every bar with the unchanged Context, so the wrapper
+    adds no data access; NoAction is returned until the delay has passed; warmup_bars,
+    on_start and on_fill are forwarded; bars == 0 behaves as the inner strategy.
+    """
+
+    Params = BaseModel
+
+    def __init__(self, inner: Strategy, bars: int) -> None:
+        if isinstance(bars, bool) or not isinstance(bars, int) or bars < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError(f"DelayedStrategy: bars must be an int >= 0, got {bars!r}")
+        super().__init__(inner.params, inner.instruments)
+        self._inner = inner
+        self._bars = bars
+        self._pending: deque[Intent] = deque()
+
+    def warmup_bars(self) -> int:
+        return self._inner.warmup_bars()
+
+    def on_start(self, ctx: Context) -> None:
+        self._inner.on_start(ctx)
+
+    def on_fill(self, fill: Fill, ctx: Context) -> None:
+        self._inner.on_fill(fill, ctx)
+
+    def on_bar(self, ctx: Context) -> Intent:
+        intent = self._inner.on_bar(ctx)
+        if self._bars == 0:
+            return intent
+        self._pending.append(intent)
+        if len(self._pending) > self._bars:
+            return self._pending.popleft()
+        return NoAction()
+
+
+def _check_scenario(s: StressScenario) -> None:
+    for name, v in (("fee_mult", s.fee_mult), ("slippage_mult", s.slippage_mult)):
+        if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or v < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError(f"scenario {s.name!r}: {name} must be finite and >= 0, got {v!r}")
+    d = s.extra_delay_bars
+    if isinstance(d, bool) or not isinstance(d, int) or d < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigError(f"scenario {s.name!r}: extra_delay_bars must be an int >= 0, got {d!r}")
+
+
+def _scale_fees(inst: Instrument, s: StressScenario) -> Instrument:
+    maker = inst.taker_fee if s.taker_only else inst.maker_fee
+    return replace(inst, maker_fee=maker * s.fee_mult, taker_fee=inst.taker_fee * s.fee_mult)
+
+
+def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
+    all_insts, _ = catalog.read_instruments()
+    wanted = set(cfg.universe.symbols)
+    selected = [
+        i for i in all_insts if i.kind.value == cfg.universe.kind and i.venue_symbol in wanted
+    ]
+    missing = sorted(wanted - {i.venue_symbol for i in selected})
+    if missing:
+        raise DataError(f"symbols not in the instrument snapshot: {missing}")
+    return tuple(sorted(selected, key=lambda i: i.symbol))
+
+
+def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
+    all_insts, _ = catalog.read_instruments()
+    for i in all_insts:
+        usable = i.kind.value == "spot" and i.venue_symbol == BENCHMARK_SYMBOL
+        if usable and catalog.klines_path("spot", tf, BENCHMARK_SYMBOL).is_file():
+            return i
+    return None
+
+
+def _window(cfg: RunConfig) -> tuple[datetime, datetime]:
+    start = datetime.combine(cfg.run.start, time(0), UTC)
+    end = datetime.combine(cfg.run.end + timedelta(days=1), time(0), UTC)  # end is inclusive
+    return start, end
+
+
+def _bench_bars(catalog: Catalog, cfg: RunConfig, bench: Instrument | None) -> pl.DataFrame | None:
+    if bench is None:
+        return None
+    start, end = _window(cfg)
+    bars = catalog.read_klines("spot", cfg.run.timeframe, BENCHMARK_SYMBOL)
+    bars = bars.filter((pl.col("ts") >= start) & (pl.col("ts") < end))
+    return bars if bars.height > 0 else None
+
+
+def _bench_curve(
+    bars: pl.DataFrame, bench: Instrument, cfg: RunConfig, s: StressScenario, initial: float
+) -> list[float]:
+    try:
+        return buy_hold_curve(
+            bars["open"].to_list(),
+            bars["close"].to_list(),
+            _scale_fees(bench, s),
+            initial,
+            cfg.costs.slippage.bps * s.slippage_mult / 10_000,
+            cfg.run.close_at_end,
+        )
+    except InvariantError as exc:
+        raise DataError(f"benchmark {BENCHMARK_SYMBOL}: {exc}") from exc
+
+
+def simulate(
+    config: RunConfig,
+    *,
+    data_dir: Path = Path("data"),
+    access: ResearchAccess = "design",
+    scenario: StressScenario = BASELINE,
+) -> SimResult:
+    """Run one spot backtest in memory under `scenario`; writes nothing, reads no clock."""
+    check_research_access(config.run.start, config.run.end, access)
+    cfg = resolve_config(config)
+    if cfg.universe.kind == "perp":
+        raise ResearchError("simulate runs spot only; perps need the parked tickets T048-T050")
+    if cfg.costs.tax.model != "none":
+        raise ConfigError('india_vda tax arrives in M8; use tax = { model = "none" }')
+    _check_scenario(scenario)
+
+    catalog = Catalog(data_dir)
+    insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
+    market, tf = cfg.universe.kind, cfg.run.timeframe
+
+    strategy_cls = get_strategy(cfg.run.strategy)
+    strategy: Strategy = strategy_cls(build_params(strategy_cls, cfg.params), insts)
+    if scenario.extra_delay_bars > 0:
+        strategy = DelayedStrategy(strategy, scenario.extra_delay_bars)
+
+    start, end = _window(cfg)
+    feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=strategy.warmup_bars())
+
+    bps = cfg.costs.slippage.bps * scenario.slippage_mult
+    model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
+    initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
+    log = EventLog()
+    pf = Portfolio(initial, insts)
+    broker = BrokerSim(
+        insts, VenueFees(), model, pf.view(), log, ttl_bars=cfg.engine.order_ttl_bars
+    )
+    kill = cfg.engine.max_drawdown_kill
+    ecfg = EngineConfig(
+        cfg.run.close_at_end,
+        None if kill == "off" else kill,
+        cfg.engine.rebalance_band,
+        cfg.engine.global_max_leverage,
+        buy_buffer=bps / 10_000 + cfg.engine.gap_buffer,
+    )
+    result = run_engine(strategy, feed, broker, pf, log, ecfg)
+
+    metrics = compute_metrics(result, tf, initial, cfg.run.inr_per_usdt)
+    equity = equity_frame(result, tf)
+    bench = _benchmark_instrument(catalog, tf)
+    bars = _bench_bars(catalog, cfg, bench)
+    if bench is not None and bars is not None:
+        curve = _bench_curve(bars, bench, cfg, scenario, initial)
+        try:
+            metrics.update(
+                benchmark_metrics(
+                    equity["ts"].to_list(),
+                    equity["equity_after_tax"].to_list(),
+                    bars["ts"].to_list(),
+                    curve,
+                    tf,
+                )
+            )
+        except InvariantError as exc:
+            raise DataError(f"benchmark {BENCHMARK_SYMBOL}: {exc}") from exc
+    cov = window_coverage(catalog, insts, market, tf, start, end)
+    metrics["missing_bars"] = float(sum(c.missing for c in cov))
+
+    return SimResult(
+        config=cfg,
+        scenario=scenario.name,
+        metrics=dict(metrics),
+        ts=tuple(equity["ts"].to_list()),
+        equity_pre_tax=tuple(equity["equity_pre_tax"].to_list()),
+        equity_after_tax=tuple(equity["equity_after_tax"].to_list()),
+        liquidated=result.liquidated,
+        killed=result.killed_at is not None,
+    )
+
+
+def _run_job(data_dir: Path, job: SimJob) -> SimResult:
+    return simulate(job.config, data_dir=data_dir, access=job.access, scenario=job.scenario)
+
+
+def run_jobs(
+    jobs: Sequence[SimJob], *, data_dir: Path = Path("data"), workers: int = 1
+) -> list[SimResult]:
+    """Run jobs and return results in job order; workers > 1 uses a spawn process pool."""
+    cpus = os.cpu_count() or 1
+    if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= cpus:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigError(f"workers must be an int in [1, {cpus}], got {workers!r}")
+    worker = partial(_run_job, data_dir)
+    if workers == 1:
+        return [worker(j) for j in jobs]
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as executor:
+        return list(executor.map(worker, jobs))
+
+
+def benchmark_curve(
+    config: RunConfig,
+    *,
+    data_dir: Path = Path("data"),
+    access: ResearchAccess = "design",
+) -> tuple[list[datetime], list[float]] | None:
+    """Buy-and-hold BTCUSDT spot curve over the run window, or None without usable data."""
+    check_research_access(config.run.start, config.run.end, access)
+    cfg = resolve_config(config)
+    catalog = Catalog(data_dir)
+    bench = _benchmark_instrument(catalog, cfg.run.timeframe)
+    bars = _bench_bars(catalog, cfg, bench)
+    if bench is None or bars is None:
+        return None
+    initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
+    curve = _bench_curve(bars, bench, cfg, BASELINE, initial)
+    return bars["ts"].to_list(), curve
