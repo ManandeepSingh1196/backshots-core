@@ -66,6 +66,10 @@ class _Fake:
     def equity(self) -> float:
         return 0.0
 
+    @property
+    def margin_leverage(self) -> float:
+        return 1.0
+
     def position(self, symbol: str) -> PositionView:
         return PositionView(symbol, 0.0, 0.0, 0.0, 0.0)
 

@@ -6,7 +6,7 @@ from typing import Final, get_args
 
 from bt.core.errors import ExecutionError, InvariantError
 from bt.core.events import RejectReason
-from bt.core.rounding import floor_to_step
+from bt.core.rounding import QTY_REL_TOL, floor_to_step
 from bt.core.types import (
     Instrument,
     InstrumentKind,
@@ -18,7 +18,6 @@ from bt.core.types import (
     Side,
 )
 
-QTY_REL_TOL: Final = 1e-9
 CASH_ABS_TOL: Final = 1e-6
 _GRID_ABS_TOL: Final = 1e-6
 

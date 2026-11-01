@@ -152,6 +152,10 @@ class _ReservingView:
     def equity(self) -> float:
         return self._base.equity
 
+    @property
+    def margin_leverage(self) -> float:
+        return self._base.margin_leverage
+
     def position(self, symbol: str) -> PositionView:
         pv = self._base.position(symbol)
         reserved = self._sells.get(symbol, 0.0)
@@ -159,7 +163,14 @@ class _ReservingView:
             return pv
         qty = max(pv.qty - reserved, 0.0)
         mark = self._last_close[symbol]
-        return PositionView(symbol, qty, pv.avg_entry, qty * mark, qty * (mark - pv.avg_entry))
+        return PositionView(
+            symbol,
+            qty,
+            pv.avg_entry,
+            qty * mark,
+            qty * (mark - pv.avg_entry),
+            pv.posted_margin,
+        )
 
     def positions(self) -> Mapping[str, PositionView]:
         return self._base.positions()

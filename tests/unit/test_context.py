@@ -55,6 +55,7 @@ class FakePortfolio:
     cash = 1000.0
     available_cash = 1000.0
     equity = 1234.5
+    margin_leverage = 1.0
 
     def position(self, symbol: str) -> PositionView:
         return PositionView(symbol, 0.0, 0.0, 0.0, 0.0)
