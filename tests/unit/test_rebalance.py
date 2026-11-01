@@ -293,7 +293,9 @@ def test_bad_buffer(buf: float) -> None:
         run({"A": 0.5}, buf=buf)
 
 
-def test_perp_rejected() -> None:
+def test_mixed_kinds_rejected() -> None:
+    # Replaces the M2 test_perp_rejected: perps are now supported (T047), so only a mix of
+    # spot and perp instruments is an error (INTERFACES 16.6).
     ctx = FakeCtx(insts={"A": _inst("A", kind=InstrumentKind.PERP), "B": _inst("B")})
     with pytest.raises(EngineError):
         run({"B": 0.5}, ctx)
