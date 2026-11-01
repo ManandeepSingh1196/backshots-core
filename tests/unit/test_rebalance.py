@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import numpy as np
 import pytest
 
-from bt.core.errors import EngineError, StrategyError
+from bt.core.errors import EngineError, InvariantError, StrategyError
 from bt.core.events import SkippedOrder
 from bt.core.types import (
     FundingEvent,
@@ -608,3 +608,53 @@ def test_spot_ignores_margin_leverage() -> None:
             {"A": 0.5, "B": 0.3}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, margin_leverage=lev
         )
         assert out == out2 == base
+
+
+def _pending_ctx(held: float, cash: float = 1000.0) -> FakeCtx:
+    return pctx({"A": held} if held else {}, posted={"A": 50.0 * held}, cash=cash)
+
+
+def test_perp_exit_with_pending_buy_is_plain() -> None:
+    # held 3 + pending BUY 2 (x0 = 5): reduce_only would be rejected while the BUY fills.
+    ctx = _pending_ctx(3.0)
+    orders, _ = prun({}, ctx, open_orders=[mkt(Side.BUY, "A", 2.0)])
+    check(orders, [("A", Side.SELL, 5.0)])
+    assert not orders[0].reduce_only
+    # free 850 + credit 150 (closing 3 of actual held) - reserve 100 = 900; need 950
+    orders, _ = prun({"B": 1.9}, ctx, open_orders=[mkt(Side.BUY, "A", 2.0)])
+    check(orders, [("A", Side.SELL, 5.0), ("B", Side.BUY, 36.0)])
+
+
+def test_perp_exit_of_pending_open_on_flat_is_plain_no_credit() -> None:
+    ctx = _pending_ctx(0.0, cash=300.0)
+    pending = [mkt(Side.BUY, "A", 5.0)]
+    orders, _ = prun({}, ctx, open_orders=pending)
+    check(orders, [("A", Side.SELL, 5.0)])
+    assert not orders[0].reduce_only
+    # budget 300 - 250 reserve = 50, no phantom credit; need 1000 -> qty 2
+    orders, _ = prun({"B": 2.0}, ctx, open_orders=pending)
+    check(orders, [("A", Side.SELL, 5.0), ("B", Side.BUY, 2.0)])
+
+
+def test_perp_pending_sell_flips_x0_plain_buy_no_credit() -> None:
+    ctx = _pending_ctx(3.0)
+    pending = [mkt(Side.SELL, "A", 5.0)]
+    orders, _ = prun({}, ctx, open_orders=pending)
+    check(orders, [("A", Side.BUY, 2.0)])
+    assert not orders[0].reduce_only
+    # free 850 + credit 150 - reserve 100 = 900; the BUY closes nothing of actual held
+    orders, _ = prun({"B": 1.9}, ctx, open_orders=pending)
+    check(orders, [("A", Side.BUY, 2.0), ("B", Side.BUY, 36.0)])
+
+
+def test_perp_pending_sell_smaller_exit_is_reduce_only() -> None:
+    orders, _ = prun({}, _pending_ctx(3.0), open_orders=[mkt(Side.SELL, "A", 1.0)])
+    check(orders, [("A", Side.SELL, 2.0)])
+    assert orders[0].reduce_only
+
+
+def test_perp_credit_requires_entry_price() -> None:
+    ctx = pctx({"A": 3.0}, posted={"A": 150.0})
+    ctx.entry = {}
+    with pytest.raises(InvariantError):
+        prun({"B": 1.0}, ctx, open_orders=[mkt(Side.SELL, "A", 1.0)])

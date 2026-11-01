@@ -10,7 +10,7 @@ from typing import Final
 from bt.core.errors import EngineError, InvariantError, StrategyError
 from bt.core.events import SkippedOrder, SkipReason
 from bt.core.margin import close_credit, split_close
-from bt.core.rounding import floor_to_step
+from bt.core.rounding import close_tolerance, floor_to_step
 from bt.core.types import Instrument, InstrumentKind, Order, OrderType, Side
 from bt.execution.rules import QTY_REL_TOL
 from bt.strategy.context import Context
@@ -298,7 +298,7 @@ def _credit(
 ) -> tuple[float, float]:
     """(closing qty, close_credit of the closing part) of an order against the running position."""
     closing, _ = split_close(run.qty, side, qty)
-    if closing <= 0 or run.avg_entry <= 0:
+    if closing <= 0:
         return closing, 0.0
     return closing, close_credit(run.qty, run.avg_entry, run.posted, closing, ref, rate, buffer)
 
@@ -335,7 +335,7 @@ def _perp_orders(
     """INTERFACES 16.6."""
     refs: dict[str, float] = {}
     x0s: dict[str, float] = {}
-    exits: list[tuple[_Cand, bool]] = []  # (candidate, is_exit)
+    exits: list[tuple[_Cand, bool, bool]] = []  # (candidate, is_exit, reduce_only)
     grows: list[tuple[_Cand, float]] = []  # (candidate, base)
     alone = 0.0
     for sym in symbols:
@@ -358,11 +358,14 @@ def _perp_orders(
         t = w * equity / ref
         if x0 != 0 and (w == 0 or (t > 0) != (x0 > 0)):
             side = Side.SELL if x0 > 0 else Side.BUY
-            exits.append((_Cand(sym, inst, side, abs(x0), ref, delta, rate), True))
+            # reduce_only only if the position itself covers the exit; pending orders can
+            # make x0 differ from held, and then the exit nets at fill as a plain order.
+            covered = held * x0 > 0 and abs(x0) <= abs(held) + close_tolerance(held, inst.qty_step)
+            exits.append((_Cand(sym, inst, side, abs(x0), ref, delta, rate), True, covered))
         elif x0 != 0 and abs(t) < abs(x0):
             side = Side.SELL if x0 > 0 else Side.BUY
             qty = min(_floor(abs(delta) / ref, inst), abs(x0))
-            exits.append((_Cand(sym, inst, side, qty, ref, delta, rate), False))
+            exits.append((_Cand(sym, inst, side, qty, ref, delta, rate), False, False))
         else:
             side = Side.BUY if w > 0 else Side.SELL
             grows.append((_Cand(sym, inst, side, 0.0, ref, delta, rate), abs(x0) * ref))
@@ -370,15 +373,15 @@ def _perp_orders(
     orders: list[Order] = []
     skipped: list[SkippedOrder] = []
     kept = 0.0
-    kept_orders: list[_Cand] = []
-    for c, is_exit in exits:
+    kept_orders: list[tuple[_Cand, bool]] = []
+    for c, is_exit, reduce_only in exits:
         reason = _filter(c.inst, c.qty, c.ref, check_notional=not is_exit)
         if reason is not None:
             skipped.append(_skip(ctx.now, c, c.qty, reason))
             alone += abs(x0s[c.symbol]) * c.ref
             continue
-        orders.append(_order(ctx.now, c, c.qty, reduce_only=is_exit))
-        kept_orders.append(c)
+        orders.append(_order(ctx.now, c, c.qty, reduce_only=reduce_only))
+        kept_orders.append((c, is_exit))
         if not is_exit:
             kept += (abs(x0s[c.symbol]) - c.qty) * c.ref
 
@@ -408,8 +411,15 @@ def _perp_orders(
             if opening > 0:
                 reserves.append(opening * p * (1 / lev + rate) * (1 + cash_buffer))
             _advance(run, o.side, o.qty, p, lev)
-        for c in kept_orders:
-            _, credit = _credit(runs[c.symbol], c.side, c.qty, c.ref, c.rate, cash_buffer)
+        for c, is_exit in kept_orders:
+            # An exit closes against the actual position only; a reduce against the walked one.
+            pv = ctx.position(c.symbol)
+            run = (
+                _Run(float(pv.qty), float(pv.posted_margin), float(pv.avg_entry))
+                if is_exit
+                else runs[c.symbol]
+            )
+            _, credit = _credit(run, c.side, c.qty, c.ref, c.rate, cash_buffer)
             credits.append(credit)
         budget = max(0.0, free + math.fsum(credits) - math.fsum(reserves))
         need = math.fsum(abs(c.delta) * (1 / lev + c.rate) * (1 + cash_buffer) for c, _ in grows)
