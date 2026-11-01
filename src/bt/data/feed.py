@@ -51,7 +51,8 @@ class _Series:
 class ParquetFeed:
     """DataFeed over a catalog for one backtest window.
 
-    Invariants: everything is loaded at construction and rows with ts >= end are never kept;
+    Invariants: everything is loaded at construction; bars with ts >= end are never kept, and funding
+    events are kept only up to end (those past the last step go to trailing_funding());
     steps() can be iterated once; history() and funding_history() raise LookAheadError unless
     `end` is strictly before both the next undelivered step and the last delivered step plus one
     bar (no limit once exhausted), and return fresh copies, never views of feed storage; funding

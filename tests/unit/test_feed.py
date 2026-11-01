@@ -464,6 +464,14 @@ def test_trailing_funding_contents_and_history_cut(tmp_path: Path) -> None:
         assert max(e.ts for e in got) == D(3)
 
 
+def test_trailing_funding_drops_events_past_one_bar(tmp_path: Path) -> None:
+    stamps = [*eight_hourly(1, 3), D(4), D(4, 8), D(5)]
+    feed = perp_feed(tmp_path, stamps, 1, 6, skip=(4, 5, 6, 7))  # last step d3, end far later
+    list(feed.steps())
+    assert [e.ts for e in feed.trailing_funding()] == [D(3, 8), D(3, 16), D(4)]
+    assert max(e.ts for e in feed.funding_history(PERP, D(30), 100)) == D(3)
+
+
 def test_trailing_funding_guard(tmp_path: Path) -> None:
     feed = trailing_feed(tmp_path)
     with pytest.raises(LookAheadError):
