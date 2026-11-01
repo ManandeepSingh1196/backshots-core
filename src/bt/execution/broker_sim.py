@@ -185,8 +185,6 @@ class BrokerSim:
                 fills.append(fill)
         return fills
 
-    # -- internals ----------------------------------------------------------------
-
     def cancel_symbol(self, symbol: str, ts: datetime, reason: CancelReason) -> list[OrderAck]:
         """Cancel the symbol's open orders at ts, in submission order."""
         ts = ensure_utc(ts, "cancel_symbol.ts")
@@ -202,6 +200,8 @@ class BrokerSim:
             acks.append(OrderAck(e.order.id, OrderStatus.CANCELED, reason))
         return acks
 
+    # -- internals ----------------------------------------------------------------
+
     def _start_run(self) -> _Run:
         views = {s: self._portfolio.position(s) for s in self._inst}
         return _Run(
@@ -211,9 +211,15 @@ class BrokerSim:
             {s: v.avg_entry for s, v in views.items()},
         )
 
+    def _closes(self, order: Order, run: _Run) -> bool:
+        """True for a perp order that closes part of the start-of-step position (never on spot)."""
+        if self._inst[order.symbol].kind != InstrumentKind.PERP:
+            return False
+        return split_close(run.held[order.symbol], order.side, order.qty)[0] > 0
+
     def _sorted(self, orders: list[Order], run: _Run) -> list[Order]:
         """Orders that close against the start-of-step position first, then sells, then buys."""
-        closing = [o for o in orders if split_close(run.held[o.symbol], o.side, o.qty)[0] > 0]
+        closing = [o for o in orders if self._closes(o, run)]
         ids = {id(o) for o in closing}
         rest = [o for o in orders if id(o) not in ids]
         return (

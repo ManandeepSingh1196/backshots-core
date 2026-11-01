@@ -23,6 +23,7 @@ from bt.execution.broker import BacktestBroker, Broker
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
+from bt.portfolio.portfolio import Portfolio
 
 T0 = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -549,3 +550,130 @@ def test_spot_oversell_tolerance_at_fill() -> None:
     b2.submit([order("o", Side.SELL, 1.001)])
     assert b2.process(step(1, "AAAUSDT")) == []
     assert log.orders()[-1].reason == "insufficient_holdings_at_fill"
+
+
+def test_spot_zero_held_sell_keeps_submission_order() -> None:
+    b, log = mk(held={"AAAUSDT": 0.0, "BBBUSDT": 5.0})
+    b.submit([order("bad", Side.SELL, sym="AAAUSDT"), order("good", Side.SELL, sym="BBBUSDT")])
+    b.process(step(1, "AAAUSDT", "BBBUSDT"))
+    tail = [(r.order.id, r.status) for r in log.orders()][-2:]
+    assert tail == [("bad", OrderStatus.REJECTED), ("good", OrderStatus.FILLED)]
+
+
+def test_perp_reduce_only_dust_close_is_not_an_open() -> None:
+    held = 0.8999999999999999
+    b, log = mkp(0.0, {"PAUSDT": (held, 100.0, 45.0)})
+    b.submit([pord("c", "PAUSDT", Side.SELL, 0.9, reduce_only=True)])
+    assert len(b.process(pstep(1, PAUSDT=100.0))) == 1
+    assert _rejects(log) == {}
+
+
+# Running-state tests. Leverage 2. A probe BUY of PBUSDT (open 100, margin 50 per unit) that
+# runs after the main orders fits exactly when the running available cash is >= 50 * qty, so
+# the expected available (a multiple of 0.05) is checked to within one 0.001-qty step.
+
+
+def _probe_fits(
+    avail: float,
+    pos: Mapping[str, tuple[float, float, float]],
+    orders: list[Order],
+    opens: Mapping[str, float],
+    qty: float,
+) -> bool:
+    b, _ = mkp(avail, pos)
+    b.submit([*orders, pord("probe", "PBUSDT", Side.BUY, qty)])
+    fills = b.process(pstep(1, PBUSDT=100.0, **opens))
+    return "probe" in [f.order_id for f in fills]
+
+
+def _assert_avail(
+    expected: float,
+    avail: float,
+    pos: Mapping[str, tuple[float, float, float]],
+    orders: list[Order],
+    opens: Mapping[str, float],
+) -> None:
+    q = round(expected / 50, 3)
+    assert _probe_fits(avail, pos, orders, opens, q)
+    assert not _probe_fits(avail, pos, orders, opens, round(q + 0.001, 3))
+
+
+def test_perp_running_fee_and_margin() -> None:
+    # BUY 1 PF @100: margin 100/2 = 50, fee 1 * 100 * 0.0005 = 0.05. 1000 - 50 - 0.05 = 949.95.
+    _assert_avail(949.95, 1000.0, {}, [pord("m", "PFUSDT", Side.BUY, 1.0)], {"PFUSDT": 100.0})
+
+
+def test_perp_running_short_close_pnl() -> None:
+    # Short 2 @100, posted 100. BUY 2 @90: pnl 2 * (100 - 90) = +20, frees 100. 0 + 100 + 20 = 120.
+    _assert_avail(
+        120.0,
+        0.0,
+        {"PAUSDT": (-2.0, 100.0, 100.0)},
+        [pord("m", "PAUSDT", Side.BUY, 2.0)],
+        {"PAUSDT": 90.0},
+    )
+
+
+def test_perp_running_partial_closes_same_symbol() -> None:
+    # Long 4 @100, posted 200. SELL 1 @110: pnl +10, frees 200 * 1/4 = 50, avail 60,
+    # leaving held 3, posted 150. SELL 3 @110: pnl +30, frees 150. 60 + 30 + 150 = 240.
+    pos = {"PAUSDT": (4.0, 100.0, 200.0)}
+    one = [pord("m1", "PAUSDT", Side.SELL, 1.0)]
+    _assert_avail(60.0, 0.0, pos, one, {"PAUSDT": 110.0})
+    both = [*one, pord("m2", "PAUSDT", Side.SELL, 3.0)]
+    _assert_avail(240.0, 0.0, pos, both, {"PAUSDT": 110.0})
+
+
+def test_perp_running_flip_then_cover() -> None:
+    # Long 1 @100, posted 50, avail 100. SELL 3 @110: close 1 (pnl +10, frees 50),
+    # open 2 (margin 2 * 110 / 2 = 110): 100 + 10 + 50 - 110 = 50. Now short 2 @110, posted 110.
+    # (A SELL closes first, so the follow-up BUY runs after it.) BUY 2 @110: pnl 0, frees 110:
+    # 50 + 110 = 160. A stale avg of 100 would give pnl -20, a stale posted would differ.
+    pos = {"PAUSDT": (1.0, 100.0, 50.0)}
+    flip = [pord("m1", "PAUSDT", Side.SELL, 3.0)]
+    _assert_avail(50.0, 100.0, pos, flip, {"PAUSDT": 110.0})
+    cover = [*flip, pord("m2", "PAUSDT", Side.BUY, 2.0)]
+    _assert_avail(160.0, 100.0, pos, cover, {"PAUSDT": 110.0})
+
+
+def test_perp_running_open_then_partial_covers() -> None:
+    # Flat, avail 200. SELL 2 @110: margin 110, avail 90, short 2 posted 110.
+    # BUY 1 @110: pnl 0, frees 55 -> 145. BUY 1: frees 55 -> 200.
+    sell = [pord("m1", "PAUSDT", Side.SELL, 2.0)]
+    buy1 = [*sell, pord("m2", "PAUSDT", Side.BUY, 1.0)]
+    both = [*buy1, pord("m3", "PAUSDT", Side.BUY, 1.0)]
+    _assert_avail(90.0, 200.0, {}, sell, {"PAUSDT": 110.0})
+    _assert_avail(145.0, 200.0, {}, buy1, {"PAUSDT": 110.0})
+    _assert_avail(200.0, 200.0, {}, both, {"PAUSDT": 110.0})
+
+
+def _real_portfolio(seed_qty: float) -> tuple[Portfolio, BrokerSim]:
+    pf = Portfolio(1000.0, [PA, PB], margin_leverage=2.0)
+    pf.apply_fill(Fill("seed", "PAUSDT", _t(0), Side.BUY, seed_qty, 100.0, 0.0, 0.0, False))
+    b = BrokerSim([PA, PB], VenueFees(), FixedBps(0), pf, EventLog(), 3)
+    b.process(Step(_t(0), {}, []))
+    return pf, b
+
+
+def test_perp_two_orders_same_symbol_against_real_portfolio() -> None:
+    # Long 4 @100 (posted 200, avail 800). SELL 1 and SELL 3 @110: pnl 10 + 30 = 40.
+    pf, b = _real_portfolio(4.0)
+    b.submit([pord("s1", "PAUSDT", Side.SELL, 1.0), pord("s3", "PAUSDT", Side.SELL, 3.0)])
+    fills = b.process(pstep(1, PAUSDT=110.0))
+    assert [f.order_id for f in fills] == ["s1", "s3"]
+    for f in fills:
+        pf.apply_fill(f)
+    assert pf.position("PAUSDT").qty == pytest.approx(0.0, abs=1e-12)
+    assert pf.available_cash == pytest.approx(1040.0, abs=1e-9)
+
+
+def test_perp_flip_against_real_portfolio() -> None:
+    # Long 1 @100 (posted 50, avail 950). SELL 3 @110: pnl +10, open 2 -> margin 110.
+    # cash 1010, posted 110, avail 900.
+    pf, b = _real_portfolio(1.0)
+    b.submit([pord("f", "PAUSDT", Side.SELL, 3.0)])
+    (f,) = b.process(pstep(1, PAUSDT=110.0))
+    pf.apply_fill(f)
+    pos = pf.position("PAUSDT")
+    assert (pos.qty, pos.posted_margin) == (pytest.approx(-2.0), pytest.approx(110.0))
+    assert pf.available_cash == pytest.approx(900.0, abs=1e-9)
