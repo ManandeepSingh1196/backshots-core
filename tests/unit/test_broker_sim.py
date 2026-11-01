@@ -1,9 +1,10 @@
+import math
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from bt.core.errors import ExecutionError
+from bt.core.errors import ExecutionError, TimezoneError
 from bt.core.events import EventLog, OrderRecord
 from bt.core.types import (
     Bar,
@@ -359,3 +360,192 @@ def test_protocol_conformance() -> None:
     b2: Broker = BrokerSim([AAA], VenueFees(), FixedBps(10), FakeView(), EventLog())
     assert b is not None
     assert b2 is not None
+
+
+# -- perps ----------------------------------------------------------------------------
+
+
+def _perp(symbol: str, taker: float = 0.0, maker: float = 0.0) -> Instrument:
+    return Instrument(
+        symbol, symbol, InstrumentKind.PERP, "X", "USDT", 0.001, 0.001, 5.0, 0.01, maker, taker, 2.0
+    )
+
+
+PA = _perp("PAUSDT")
+PB = _perp("PBUSDT")
+PF = _perp("PFUSDT", taker=0.0005, maker=0.0002)
+
+
+class PerpView:
+    """Fixed perp portfolio: positions are (qty, avg_entry, posted_margin)."""
+
+    def __init__(self, avail: float, pos: Mapping[str, tuple[float, float, float]]) -> None:
+        self.avail = avail
+        self.pos = dict(pos)
+
+    @property
+    def ts(self) -> datetime | None:
+        return None
+
+    @property
+    def cash(self) -> float:
+        return self.avail
+
+    @property
+    def available_cash(self) -> float:
+        return self.avail
+
+    @property
+    def equity(self) -> float:
+        return self.avail
+
+    @property
+    def margin_leverage(self) -> float:
+        return 2.0
+
+    def position(self, symbol: str) -> PositionView:
+        q, avg, posted = self.pos.get(symbol, (0.0, 0.0, 0.0))
+        return PositionView(symbol, q, avg, 0.0, 0.0, posted)
+
+    def positions(self) -> Mapping[str, PositionView]:
+        return {s: self.position(s) for s in sorted(self.pos)}
+
+
+def mkp(
+    avail: float, pos: Mapping[str, tuple[float, float, float]], slip: float = 0.0, ttl: int = 3
+) -> tuple[BrokerSim, EventLog]:
+    log = EventLog()
+    b = BrokerSim([PA, PB, PF], VenueFees(), FixedBps(slip), PerpView(avail, pos), log, ttl)
+    b.process(Step(T0, {}, []))
+    return b, log
+
+
+def pord(oid: str, sym: str, side: Side, qty: float, *, reduce_only: bool = False) -> Order:
+    return Order(oid, sym, side, qty, reduce_only=reduce_only)
+
+
+def pstep(n: int, **opens: float) -> Step:
+    """Bars with the given open per symbol; high/low/close bracket it."""
+    bars = {
+        s: Bar(s, _t(n), o, o * 1.05, o * 0.95, o * 1.02, 10.0, 1000.0) for s, o in opens.items()
+    }
+    return Step(_t(n), bars, [])
+
+
+def _rejects(log: EventLog) -> dict[str, str]:
+    return {r.order.id: r.reason for r in log.orders() if r.status == OrderStatus.REJECTED}
+
+
+def test_perp_closing_orders_walk_first() -> None:
+    b, log = mkp(10.0, {"PAUSDT": (-2.0, 50.0, 50.0)})
+    b.submit([pord("openB", "PBUSDT", Side.SELL, 1.0), pord("closeA", "PAUSDT", Side.BUY, 2.0)])
+    fills = b.process(pstep(1, PAUSDT=50.0, PBUSDT=100.0))
+    assert [f.order_id for f in fills] == ["closeA", "openB"]
+    assert _rejects(log) == {}
+
+
+def test_perp_closing_frees_too_little() -> None:
+    b, log = mkp(10.0, {"PAUSDT": (-2.0, 50.0, 50.0)})
+    b.submit([pord("openB", "PBUSDT", Side.SELL, 1.4), pord("closeA", "PAUSDT", Side.BUY, 2.0)])
+    fills = b.process(pstep(1, PAUSDT=50.0, PBUSDT=100.0))
+    assert [f.order_id for f in fills] == ["closeA"]
+    assert _rejects(log) == {"openB": "insufficient_margin_at_fill"}
+
+
+def test_perp_gap_makes_open_unaffordable() -> None:
+    b, log = mkp(500.1, {})
+    b.submit([pord("long", "PAUSDT", Side.BUY, 10.0)])
+    assert b.process(pstep(1, PAUSDT=101.0)) == []
+    assert _rejects(log) == {"long": "insufficient_margin_at_fill"}
+    b2, _ = mkp(500.1, {})
+    b2.submit([pord("long", "PAUSDT", Side.BUY, 10.0)])
+    assert len(b2.process(pstep(1, PAUSDT=100.0))) == 1
+
+
+@pytest.mark.parametrize(("open_a", "fills_b"), [(90.0, False), (95.0, True)])
+def test_perp_loss_on_close_frees_less(open_a: float, fills_b: bool) -> None:
+    b, log = mkp(0.0, {"PAUSDT": (2.0, 100.0, 100.0)})
+    b.submit([pord("openB", "PBUSDT", Side.BUY, 1.7), pord("closeA", "PAUSDT", Side.SELL, 2.0)])
+    fills = b.process(pstep(1, PAUSDT=open_a, PBUSDT=100.0))
+    ids = [f.order_id for f in fills]
+    assert ids == (["closeA", "openB"] if fills_b else ["closeA"])
+    if not fills_b:
+        assert _rejects(log) == {"openB": "insufficient_margin_at_fill"}
+
+
+def test_perp_short_open_fee_and_slippage() -> None:
+    b, _ = mkp(1000.0, {}, slip=10)
+    b.submit([pord("s", "PFUSDT", Side.SELL, 1.0)])
+    (f,) = b.process(pstep(1, PFUSDT=100.0))
+    assert f.price == pytest.approx(99.9, abs=1e-9)
+    assert f.fee == pytest.approx(0.04995, abs=1e-9)
+    assert f.slippage_cost == pytest.approx(0.1, abs=1e-9)
+    assert not f.is_maker
+
+
+def test_perp_settle_at_close_short() -> None:
+    b, _ = mkp(0.0, {"PAUSDT": (-1.0, 100.0, 50.0)}, slip=10)
+    b.process(pstep(1, PAUSDT=100.0))
+    (f,) = b.settle_at_close(_t(1), [pord("c", "PAUSDT", Side.BUY, 1.0, reduce_only=True)])
+    assert f.price == pytest.approx(102.0 * 1.001, abs=1e-9)
+
+
+def test_perp_reduce_only_that_would_open_rejected_at_fill() -> None:
+    b, log = mkp(1000.0, {"PAUSDT": (-1.0, 100.0, 50.0)})
+    b.submit([pord("r", "PAUSDT", Side.BUY, 2.0, reduce_only=True)])
+    assert b.process(pstep(1, PAUSDT=100.0)) == []
+    assert _rejects(log) == {"r": "reduce_only_increases"}
+
+
+def test_perp_missing_bar_waits_and_expires() -> None:
+    b, log = mkp(1000.0, {})
+    b.submit([pord("o", "PAUSDT", Side.BUY, 1.0)])
+    for n in (1, 2, 3):
+        assert b.process(pstep(n, PBUSDT=100.0)) == []
+    assert _statuses(log)[-1] == ("o", _t(3), OrderStatus.CANCELED, "ttl_expired")
+
+
+def test_cancel_symbol() -> None:
+    b, log = mkp(1000.0, {})
+    b.submit(
+        [
+            pord("a1", "PAUSDT", Side.BUY, 1.0),
+            pord("b1", "PBUSDT", Side.BUY, 1.0),
+            pord("a2", "PAUSDT", Side.SELL, 1.0),
+        ]
+    )
+    b.process(pstep(1))
+    acks = b.cancel_symbol("PAUSDT", _t(2), "liquidation")
+    assert acks == [
+        OrderAck("a1", OrderStatus.CANCELED, "liquidation"),
+        OrderAck("a2", OrderStatus.CANCELED, "liquidation"),
+    ]
+    assert [o.id for o in b.open_orders()] == ["b1"]
+    canceled = [(r.order.id, r.ts, r.reason) for r in log.orders() if r.status.value == "canceled"]
+    assert canceled == [("a1", _t(2), "liquidation"), ("a2", _t(2), "liquidation")]
+    assert b.cancel_symbol("PAUSDT", _t(2), "liquidation") == []
+    (f,) = b.process(pstep(2, PBUSDT=100.0))
+    assert f.order_id == "b1"
+
+
+def test_cancel_symbol_errors() -> None:
+    b, _ = mkp(1000.0, {})
+    b.process(pstep(1))
+    with pytest.raises(ExecutionError):
+        b.cancel_symbol("NOPE", _t(2), "liquidation")
+    with pytest.raises(ExecutionError):
+        b.cancel_symbol("PAUSDT", _t(0), "liquidation")
+    with pytest.raises(TimezoneError):
+        b.cancel_symbol("PAUSDT", datetime(2024, 1, 3), "liquidation")  # noqa: DTZ001
+
+
+def test_spot_oversell_tolerance_at_fill() -> None:
+    held = 1e6
+    qty = math.nextafter(math.nextafter(held, math.inf), math.inf)
+    b, _ = mk(held={"AAAUSDT": held})
+    b.submit([order("o", Side.SELL, qty)])
+    assert len(b.process(step(1, "AAAUSDT"))) == 1
+    b2, log = mk(held={"AAAUSDT": 1.0})
+    b2.submit([order("o", Side.SELL, 1.001)])
+    assert b2.process(step(1, "AAAUSDT")) == []
+    assert log.orders()[-1].reason == "insufficient_holdings_at_fill"
