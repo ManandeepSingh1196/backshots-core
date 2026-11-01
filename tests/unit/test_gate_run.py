@@ -152,7 +152,11 @@ def install(mp: pytest.MonkeyPatch, s: Script) -> None:
     mp.setattr(gr, "run_jobs", s.jobs)
     # a benchmark that moves a little, on the same days as the fixed curve
     ts = daily(dt.date(2023, 7, 1), 60)
-    mp.setattr(gr, "benchmark_curve", lambda *a, **k: (list(ts), list(curve(60, 0.0005))))
+
+    def bench(*_: object, **__: object) -> tuple[list[dt.datetime], list[float]]:
+        return list(ts), list(curve(60, 0.0005))
+
+    mp.setattr(gr, "benchmark_curve", bench)
 
 
 def go(tmp: Path, c: RunConfig | None = None, **kw: object) -> gr.GateRun:
