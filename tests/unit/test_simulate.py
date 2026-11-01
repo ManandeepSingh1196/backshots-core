@@ -3,6 +3,7 @@
 import math
 import pickle
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from bt.analytics.metrics import BENCHMARK_KEYS
 from bt.core.errors import ConfigError, DataSplitError, LookAheadError, ResearchError
 from bt.core.events import EventLog
 from bt.core.types import Fill, Instrument, Order, Side
+from bt.data.catalog import Catalog
 from bt.data.feed import DataFeed
 from bt.engine.backtest import run_backtest
 from bt.engine.loop import EngineConfig, EngineResult
@@ -31,10 +33,17 @@ from bt.runs.config import RunConfig, load_config
 from bt.runs.reader import read_run
 from bt.strategy.base import Strategy
 from tests.golden.test_golden_run import golden_config
-from tests.golden.test_lookahead_canary import INST, TABLE, execute, mem, perturbed
+from tests.golden.test_lookahead_canary import CUTOFFS, INST, TABLE, execute, mem, perturbed
 from tests.support.canary import SneakyStrategy, TrendCanary
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
-from tests.support.make_golden_fixture import FIXTURE_DIR, day
+from tests.support.make_golden_fixture import (
+    AAA,
+    AAA_BARS,
+    FIXTURE_DIR,
+    INGESTED_AT,
+    day,
+    frame,
+)
 from tests.support.scripted import ScriptedStrategy
 
 REQUIRED_SPOT_KEYS = (
@@ -402,12 +411,13 @@ def test_canary_delay_sees_no_extra_data() -> None:
     execute(plain, mem())
     assert inner.snapshots == plain.snapshots
     # Hand value: buy 5 at d3 open 99 (decided d1), sell 5 at d6 open 107.811 (decided d4).
-    # The delay lands on the series' period-2 alternation, which is not look-ahead.
+    # The delay lands on the series' period-2 alternation and the inner strategy still
+    # holds a stale position view; neither is look-ahead.
     assert [f.price for f in res.fills] == pytest.approx([99.0, 107.811], abs=1e-9)
     assert res.equity[-1].equity == pytest.approx(1000 + 5 * (107.811 - 99.0), abs=1e-6)
 
 
-@pytest.mark.parametrize("k", [2, 3, 4])
+@pytest.mark.parametrize("k", CUTOFFS)
 def test_canary_delay_future_perturbation_invariance(k: int) -> None:
     cut = day(k)
     s1, r1 = delayed_trend(TABLE)
@@ -416,3 +426,38 @@ def test_canary_delay_future_perturbation_invariance(k: int) -> None:
     assert [o for o in r1.orders if o.ts <= cut] == [o for o in r2.orders if o.ts <= cut]
     assert [e for e in r1.equity if e.ts <= cut] == [e for e in r2.equity if e.ts <= cut]
     assert [s for s in s1.snapshots if s[0] <= cut] == [s for s in s2.snapshots if s[0] <= cut]
+
+
+def btc_catalog(root: Path) -> Path:
+    inst = replace(AAA, symbol="BTCUSDT", venue_symbol="BTCUSDT", base="BTC")
+    cat = Catalog(root)
+    cat.write_klines("spot", "1d", "BTCUSDT", frame(AAA_BARS), ("t",), {}, INGESTED_AT)
+    cat.write_instruments((inst,), INGESTED_AT)
+    return root
+
+
+def btc_config() -> RunConfig:
+    g = golden_config()
+    uni = g.universe.model_copy(update={"symbols": ("BTCUSDT",)})
+    return g.model_copy(update={"universe": uni, "params": {}})
+
+
+# Benchmark hand values: equity 1000, bars open 100,102,108,111,113 / close 100,108,110,112,114,
+# qty_step 0.001, alloc 0.995, fee f, slippage s.
+# Baseline f = s = 0.001: q_plan = floor(1000*0.995/(100*1.001)) = 9.940; fill price
+#   102*1.001 = 102.102; affordable = floor(1000/(102.102*1.001)) = 9.784, so q = 9.784;
+#   cash = 1000 - 9.784*102.102*1.001 = 0.035066032; final = cash + 9.784*114*0.999*0.999
+#   = 1113.181429408, return 0.113181429408.
+# Doubled f = s = 0.002: q_plan = 9.930; price 102.204; q = 9.764; cash = 0.084304288;
+#   final = 1108.732372672, return 0.108732372672.
+def test_benchmark_uses_instrument_fees_and_scenario_scaling(tmp_path: Path) -> None:
+    root = btc_catalog(tmp_path / "cat")
+    cfg = btc_config()
+    out = benchmark_curve(cfg, data_dir=root, access="validation")
+    assert out is not None
+    assert out[1][-1] == pytest.approx(1113.181429408, abs=1e-8)
+    base = simulate(cfg, data_dir=root, access="validation")
+    assert base.metrics["benchmark_total_return"] == pytest.approx(0.113181429408, abs=1e-10)
+    both = StressScenario("x2", fee_mult=2.0, slippage_mult=2.0)
+    res = simulate(cfg, data_dir=root, access="validation", scenario=both)
+    assert res.metrics["benchmark_total_return"] == pytest.approx(0.108732372672, abs=1e-10)
