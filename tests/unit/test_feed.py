@@ -511,13 +511,13 @@ def test_guard_limited_to_one_bar_after_gap(cat: Catalog, tmp_path: Path) -> Non
     next(it)
     next(it)
     edge = D(2) + timedelta(days=1) - timedelta(microseconds=1)
-    assert len(feed.history("AAAUSDT", edge, 10)) == 2
+    assert len(feed.history("AAAUSDT", edge, 10).ts) == 2
     with pytest.raises(LookAheadError):
         feed.history("AAAUSDT", D(3), 10)
     next(it)
-    assert len(feed.history("AAAUSDT", D(5), 10)) == 3  # last step: no limit
+    assert len(feed.history("AAAUSDT", D(5), 10).ts) == 3  # last step: no limit
     list(it)
-    assert len(feed.history("AAAUSDT", D(30), 10)) == 3
+    assert len(feed.history("AAAUSDT", D(30), 10).ts) == 3
 
 
 def test_guard_limited_funding_history_after_gap(tmp_path: Path) -> None:

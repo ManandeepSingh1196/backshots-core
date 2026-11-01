@@ -62,11 +62,11 @@ def test_guard_after_gap() -> None:
     it = feed.steps()
     next(it)
     next(it)
-    assert len(feed.history("A-PERP", D(3) - timedelta(microseconds=1), 10)) == 2
+    assert len(feed.history("A-PERP", D(3) - timedelta(microseconds=1), 10).ts) == 2
     assert feed.funding_history("A-PERP", D(3) - timedelta(microseconds=1), 10) == ()
     with pytest.raises(LookAheadError):
         feed.history("A-PERP", D(3), 10)
     with pytest.raises(LookAheadError):
         feed.funding_history("A-PERP", D(3), 10)
     list(it)
-    assert len(feed.history("A-PERP", D(30), 10)) == 3
+    assert len(feed.history("A-PERP", D(30), 10).ts) == 3
