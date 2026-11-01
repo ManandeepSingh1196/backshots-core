@@ -63,8 +63,8 @@ ENTRIES: dict[str, Entry] = {
     "run_gate": lambda c, d, a: _call(run_gate, c, GRID, prior_trials=1, **_kw(d, a)),
 }
 NO_DEFAULT_ACCESS = {"run_gate"}
-# take a RunConfig but never read market data: pure key lookups and the research-dir writer
-NO_DATA_ACCESS = {"grid_index", "research_hash", "write_research"}
+# take a RunConfig but never read market data: pure grid and key maths, and the research-dir writer
+NO_DATA_ACCESS = {"grid_index", "research_hash", "write_research", "expand_grid"}
 
 
 def cfg(start: str, end: str) -> RunConfig:
@@ -114,10 +114,11 @@ def test_default_access_is_design(name: str, tmp_path: Path, spies: list[str]) -
 def _is_public_entry(fn: ast.FunctionDef) -> bool:
     if fn.name.startswith("_"):
         return False
-    args = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
-    return "test_configs" in args or any(
-        a.arg == "config" and isinstance(a.annotation, ast.Name) and a.annotation.id == "RunConfig"
-        for a in fn.args.args
+    args = (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+    return any(
+        a.arg == "test_configs"
+        or (a.annotation is not None and "RunConfig" in ast.unparse(a.annotation))
+        for a in args
     )
 
 
