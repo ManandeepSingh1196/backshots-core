@@ -1,7 +1,7 @@
 """In-memory DataFeed with the same look-ahead guard as ParquetFeed (funding: perps only)."""
 
 from collections.abc import Iterator, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -13,13 +13,17 @@ from bt.strategy.context import BarHistory, HistoryView
 
 class MemoryFeed:
     """DataFeed over in-memory bars. steps() is one-shot; history()/funding_history() raise
-    LookAheadError unless `end` is strictly before the next undelivered step. No coverage check."""
+    LookAheadError unless `end` is strictly before the next undelivered step and the last delivered
+    step plus `bar_delta` (same guard as ParquetFeed). Events in (L, L + bar_delta] are held back
+    for trailing_funding(); later ones are dropped. No coverage check."""
 
     def __init__(
         self,
         instruments: Sequence[Instrument],
         bars: Sequence[Bar],
         funding: Sequence[FundingEvent] = (),
+        *,
+        bar_delta: timedelta = timedelta(days=1),
     ) -> None:
         self._instruments = tuple(sorted(instruments, key=lambda i: i.symbol))
         symbols = {i.symbol for i in self._instruments}
@@ -39,6 +43,17 @@ class MemoryFeed:
             for s in sorted(symbols)
         }
         step_ts = sorted({b.ts for lst in self._bars.values() for b in lst})
+        self._delta = bar_delta
+        trailing: list[FundingEvent] = []
+        if step_ts:
+            last = step_ts[-1]
+            trailing = [
+                e for evs in self._funding.values() for e in evs if last < e.ts <= last + bar_delta
+            ]
+            self._funding = {
+                s: tuple(e for e in evs if e.ts <= last) for s, evs in self._funding.items()
+            }
+        self._trailing = tuple(sorted(trailing, key=lambda e: (e.ts, e.symbol)))
         steps: list[Step] = []
         prev: datetime | None = None
         for ts in step_ts:
@@ -52,6 +67,8 @@ class MemoryFeed:
             prev = ts
         self._steps = tuple(steps)
         self._next_ts: datetime | None = step_ts[0] if step_ts else None
+        self._last_delivered: datetime | None = None
+        self._consumed = False
         self._started = False
 
     def instruments(self) -> Sequence[Instrument]:
@@ -66,7 +83,14 @@ class MemoryFeed:
     def _iterate(self) -> Iterator[Step]:
         for i, step in enumerate(self._steps):
             self._next_ts = self._steps[i + 1].ts if i + 1 < len(self._steps) else None
+            self._last_delivered = step.ts
             yield step
+        self._consumed = True
+
+    def trailing_funding(self) -> Sequence[FundingEvent]:
+        if not self._consumed:
+            raise LookAheadError("trailing_funding: steps() is not fully consumed")
+        return self._trailing
 
     def _check(self, kind: str, symbol: str, end: datetime, n: int) -> datetime:
         if symbol not in self._bars:
@@ -76,10 +100,13 @@ class MemoryFeed:
         if n < 0:
             raise DataError(f"{kind}: n must be >= 0, got {n}")
         end = ensure_utc(end, "end")
-        if self._next_ts is not None and end >= self._next_ts:
+        limit = self._next_ts
+        if limit is not None and self._last_delivered is not None:
+            limit = min(limit, self._last_delivered + self._delta)
+        if limit is not None and end >= limit:
             raise LookAheadError(
-                f"{kind}({symbol!r}): end {end.isoformat()} is not before the next "
-                f"undelivered step {self._next_ts.isoformat()}"
+                f"{kind}({symbol!r}): end {end.isoformat()} is not before the "
+                f"limit {limit.isoformat()}"
             )
         return end
 
