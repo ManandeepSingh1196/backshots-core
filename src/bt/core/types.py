@@ -267,13 +267,17 @@ class Position:
 
 @dataclass(frozen=True, slots=True)
 class PositionView:
-    """Read-only position snapshot handed to strategies. Invariant: all floats finite."""
+    """Read-only position snapshot handed to strategies.
+
+    Invariants: all floats finite; posted_margin >= 0 (always 0 on spot).
+    """
 
     symbol: str
     qty: float
     avg_entry: float
     market_value: float
     unrealized_pnl: float
+    posted_margin: float = 0.0
 
     def __post_init__(self) -> None:
         _finite(
@@ -282,7 +286,9 @@ class PositionView:
             avg_entry=self.avg_entry,
             market_value=self.market_value,
             unrealized_pnl=self.unrealized_pnl,
+            posted_margin=self.posted_margin,
         )
+        _require(self.posted_margin >= 0, "PositionView.posted_margin must be >= 0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +377,11 @@ class PortfolioView(Protocol):
     @property
     def equity(self) -> float:
         """Cash plus sum of qty * last mark."""
+        ...
+
+    @property
+    def margin_leverage(self) -> float:
+        """Leverage used to size posted margin; >= 1, and 1.0 on spot."""
         ...
 
     def position(self, symbol: str) -> PositionView:

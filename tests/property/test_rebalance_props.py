@@ -71,6 +71,7 @@ class View:
         self.cash = cash
         self.available_cash = cash
         self.equity = cash
+        self.margin_leverage = 1.0
         self.ts = None
         self._held = held
 

@@ -34,8 +34,11 @@ RejectReason = Literal[
     "insufficient_cash",
     "insufficient_holdings_at_fill",
     "insufficient_cash_at_fill",
+    "insufficient_margin",
+    "insufficient_margin_at_fill",
+    "unsupported_order_type",
 ]
-CancelReason = Literal["ttl_expired", "end_of_data", "kill_switch", "user"]
+CancelReason = Literal["ttl_expired", "end_of_data", "kill_switch", "user", "liquidation"]
 SkipReason = Literal["below_band", "zero_qty", "below_min_qty", "below_min_notional"]
 
 LogValue = str | int | float | bool | None
@@ -184,6 +187,70 @@ class LogRecord:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class FundingRecord:
+    """One funding event that met a non-flat position.
+
+    Invariants: ts and applied_ts are UTC; all floats finite; qty != 0; mark > 0.
+    """
+
+    ts: datetime
+    applied_ts: datetime
+    symbol: str
+    rate: float
+    qty: float
+    mark: float
+    amount: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "FundingRecord.ts"))
+        object.__setattr__(
+            self, "applied_ts", ensure_utc(self.applied_ts, "FundingRecord.applied_ts")
+        )
+        _finite("FundingRecord", rate=self.rate, qty=self.qty, mark=self.mark, amount=self.amount)
+        _require(self.qty != 0, f"FundingRecord {self.symbol}: qty must be != 0")
+        _require(self.mark > 0, f"FundingRecord {self.symbol}: mark must be > 0")
+
+
+LiquidationPass = Literal["open", "range"]
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidationRecord:
+    """One forced close of an isolated position.
+
+    Invariants: ts is UTC; all floats finite; qty != 0; fill_price >= 0; margin_lost >= 0;
+    phase is a LiquidationPass.
+    """
+
+    ts: datetime
+    symbol: str
+    qty: float
+    avg_entry: float
+    liquidation_price: float
+    trigger_price: float
+    fill_price: float
+    margin_lost: float
+    phase: LiquidationPass
+
+    def __post_init__(self) -> None:
+        owner = f"LiquidationRecord {self.symbol}"
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "LiquidationRecord.ts"))
+        _finite(
+            "LiquidationRecord",
+            qty=self.qty,
+            avg_entry=self.avg_entry,
+            liquidation_price=self.liquidation_price,
+            trigger_price=self.trigger_price,
+            fill_price=self.fill_price,
+            margin_lost=self.margin_lost,
+        )
+        _require(self.qty != 0, f"{owner}: qty must be != 0")
+        _require(self.fill_price >= 0, f"{owner}: fill_price must be >= 0")
+        _require(self.margin_lost >= 0, f"{owner}: margin_lost must be >= 0")
+        _require(self.phase in get_args(LiquidationPass), f"{owner}: bad phase {self.phase!r}")
+
+
 class EventLog:
     """Append-only in-memory record of one run (append order is event order; nothing is removed).
 
@@ -197,6 +264,8 @@ class EventLog:
         self._skipped: list[SkippedOrder] = []
         self._equity: list[EquitySnapshot] = []
         self._messages: list[LogRecord] = []
+        self._funding: list[FundingRecord] = []
+        self._liquidations: list[LiquidationRecord] = []
 
     def record_order(self, record: OrderRecord) -> None:
         self._orders.append(record)
@@ -213,6 +282,12 @@ class EventLog:
     def record_message(self, record: LogRecord) -> None:
         self._messages.append(record)
 
+    def record_funding(self, record: FundingRecord) -> None:
+        self._funding.append(record)
+
+    def record_liquidation(self, record: LiquidationRecord) -> None:
+        self._liquidations.append(record)
+
     def orders(self) -> tuple[OrderRecord, ...]:
         return tuple(self._orders)
 
@@ -227,3 +302,9 @@ class EventLog:
 
     def messages(self) -> tuple[LogRecord, ...]:
         return tuple(self._messages)
+
+    def funding(self) -> tuple[FundingRecord, ...]:
+        return tuple(self._funding)
+
+    def liquidations(self) -> tuple[LiquidationRecord, ...]:
+        return tuple(self._liquidations)

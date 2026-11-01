@@ -2,6 +2,7 @@
 
 import math
 from decimal import Decimal, InvalidOperation
+from typing import Final
 
 from bt.core.errors import InvariantError
 
@@ -35,3 +36,19 @@ def floor_to_step(value: float, step: float) -> float:
         return float((Decimal(repr(v)) // dstep) * dstep)
     except InvalidOperation as exc:
         raise InvariantError(f"floor_to_step: {v!r} is too large for step {s!r}") from exc
+
+
+QTY_REL_TOL: Final = 1e-9
+
+
+def close_tolerance(held: float, step: float) -> float:
+    """Quantity below which a remainder of held counts as fully closed.
+
+    min(QTY_REL_TOL * max(step, |held|) + ulp(held), step / 2). Shared by the portfolio,
+    validate_order and BrokerSim. held finite, step finite and > 0, neither a bool.
+    """
+    h = _coerce("held", held)
+    s = _coerce("step", step)
+    if s <= 0:
+        raise InvariantError(f"close_tolerance: step must be > 0, got {s!r}")
+    return min(QTY_REL_TOL * max(s, abs(h)) + math.ulp(h), 0.5 * s)
