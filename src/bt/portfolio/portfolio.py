@@ -34,7 +34,13 @@ class Portfolio:
     timestamps never go backwards; no state is shared between instances.
     """
 
-    def __init__(self, initial_cash: float, instruments: Sequence[Instrument]) -> None:
+    def __init__(
+        self,
+        initial_cash: float,
+        instruments: Sequence[Instrument],
+        *,
+        margin_leverage: float = 1.0,
+    ) -> None:
         if not math.isfinite(initial_cash) or initial_cash <= 0:
             raise PortfolioError(f"initial_cash must be finite and > 0, got {initial_cash!r}")
         if not instruments:
@@ -42,6 +48,15 @@ class Portfolio:
         symbols = [i.symbol for i in instruments]
         if len(set(symbols)) != len(symbols):
             raise PortfolioError(f"duplicate instrument symbols: {sorted(symbols)}")
+        if (
+            isinstance(margin_leverage, bool)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not math.isfinite(margin_leverage)
+            or margin_leverage < 1
+        ):
+            raise PortfolioError(
+                f"margin_leverage must be finite and >= 1, got {margin_leverage!r}"
+            )
+        self._margin_leverage = margin_leverage
         for inst in instruments:
             if inst.kind != InstrumentKind.SPOT:
                 raise PortfolioError(f"{inst.symbol}: only spot is supported; perps arrive in M6")
@@ -67,6 +82,10 @@ class Portfolio:
         return self._cash
 
     @property
+    def margin_leverage(self) -> float:
+        return self._margin_leverage
+
+    @property
     def available_cash(self) -> float:
         """Equals cash in M2 (spot, no margin)."""
         return self._cash
@@ -88,7 +107,12 @@ class Portfolio:
             return PositionView(symbol, 0.0, 0.0, 0.0, 0.0)
         mark = self._marks[symbol]
         return PositionView(
-            symbol, pos.qty, pos.avg_entry, pos.qty * mark, pos.qty * (mark - pos.avg_entry)
+            symbol,
+            pos.qty,
+            pos.avg_entry,
+            pos.qty * mark,
+            pos.qty * (mark - pos.avg_entry),
+            pos.posted_margin,
         )
 
     def positions(self) -> Mapping[str, PositionView]:
@@ -203,6 +227,10 @@ class _PortfolioViewProxy:
     @property
     def equity(self) -> float:
         return self._p.equity
+
+    @property
+    def margin_leverage(self) -> float:
+        return self._p.margin_leverage
 
     def position(self, symbol: str) -> PositionView:
         return self._p.position(symbol)
