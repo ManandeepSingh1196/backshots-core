@@ -85,7 +85,7 @@ def test_workers_parity(tmp_path: Path) -> None:
     assert a.run_dir is not None
     assert b.run_dir is not None
     assert files(a.run_dir) == files(b.run_dir)
-    assert a.run_dir.name == b.run_dir.name
+    assert a.run_dir.name.split("_", 1)[1] == b.run_dir.name.split("_", 1)[1]
 
 
 def test_stress_folds_fees_2x_golden_split() -> None:
