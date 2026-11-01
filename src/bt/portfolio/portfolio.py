@@ -1,4 +1,4 @@
-"""Spot portfolio: cash, positions, fees, mark-to-market and a read-only view."""
+"""Spot and isolated-margin perp portfolio: cash, positions, fees, funding, liquidation, view."""
 
 import math
 from collections.abc import Mapping, Sequence
@@ -7,9 +7,13 @@ from types import MappingProxyType
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import PortfolioError
-from bt.core.events import EquitySnapshot
+from bt.core.events import EquitySnapshot, FundingRecord, LiquidationPass, LiquidationRecord
+from bt.core.margin import bankruptcy_price, funding_amount, split_close
+from bt.core.margin import liquidation_price as _liquidation_price
+from bt.core.rounding import QTY_REL_TOL, close_tolerance
 from bt.core.types import (
     Fill,
+    FundingEvent,
     Instrument,
     InstrumentKind,
     PortfolioView,
@@ -18,20 +22,25 @@ from bt.core.types import (
     Side,
 )
 
-# Private copies of the bt.execution.rules tolerances (portfolio may import only bt.core).
-# T019 asserts they stay equal.
-_QTY_REL_TOL = 1e-9
+# Aliases for the shared tolerances; _CASH_ABS_TOL is a private copy of bt.execution.rules'
+# (portfolio may import only bt.core). T019 and test_tolerance_parity assert they stay equal.
+_QTY_REL_TOL = QTY_REL_TOL
 _CASH_ABS_TOL = 1e-6
 
 
 class Portfolio:
-    """Spot-only portfolio.
+    """Portfolio of one instrument kind: spot, or isolated-margin perps (long or short).
 
-    Invariants: no shorting (every qty >= 0); cash >= -1e-6 after any accepted fill;
-    equity == cash + sum(qty * last mark) summed in ascending symbol order;
-    equity - initial_cash == realized + unrealized - fees_paid (fees are never part of
-    avg_entry); apply_fill and mark are atomic (a PortfolioError leaves state unchanged);
-    timestamps never go backwards; no state is shared between instances.
+    Invariants: all instruments share one kind; a perp has margin_leverage * maint_margin_rate
+    < 1. Spot: no shorting (every qty >= 0); cash >= -1e-6 after any accepted fill;
+    equity == cash + sum(qty * last mark). Perp: cash is the wallet, available_cash == cash -
+    sum(posted_margin), posted_margin >= 0 per position (0 when flat), and
+    equity == cash + sum(qty * (mark - avg_entry)). Sums run in ascending symbol order.
+    On both kinds equity - initial_cash == realized + unrealized - fees_paid - funding_paid
+    (funding_paid is 0 on spot; liquidation losses are inside realized; fees are never part
+    of avg_entry or posted_margin). apply_fill, mark, apply_funding and liquidate are atomic
+    (a PortfolioError leaves state unchanged); fill/mark/liquidation timestamps never go
+    backwards; funding has its own clock; no state is shared between instances.
     """
 
     def __init__(
@@ -57,9 +66,20 @@ class Portfolio:
                 f"margin_leverage must be finite and >= 1, got {margin_leverage!r}"
             )
         self._margin_leverage = margin_leverage
-        for inst in instruments:
-            if inst.kind != InstrumentKind.SPOT:
-                raise PortfolioError(f"{inst.symbol}: only spot is supported; perps arrive in M6")
+        kinds = {i.kind for i in instruments}
+        if len(kinds) != 1:
+            raise PortfolioError(
+                f"all instruments must share one kind, got {sorted(k.value for k in kinds)}"
+            )
+        self._perp = InstrumentKind.PERP in kinds
+        if self._perp:
+            for inst in instruments:
+                if margin_leverage * inst.maint_margin_rate >= 1:
+                    raise PortfolioError(
+                        f"{inst.symbol}: margin_leverage * maint_margin_rate must be < 1, got "
+                        f"{margin_leverage!r} * {inst.maint_margin_rate!r}"
+                    )
+        self._mmr: dict[str, float] = {i.symbol: i.maint_margin_rate for i in instruments}
         self._initial_cash = initial_cash
         self._steps: dict[str, float] = {i.symbol: i.qty_step for i in instruments}
         self._order: tuple[str, ...] = tuple(sorted(symbols))
@@ -67,7 +87,9 @@ class Portfolio:
         self._marks: dict[str, float] = {}
         self._cash = initial_cash
         self._ts: datetime | None = None
-        self._last_event_ts: datetime | None = None  # latest accepted fill or mark
+        self._last_event_ts: datetime | None = None  # latest accepted fill, mark or liquidation
+        self._last_funding_ts: datetime | None = None  # latest accepted funding event
+        self._funding_paid = 0.0
         self._fees_paid = 0.0
         self._slippage_paid = 0.0
         self._realized = 0.0
@@ -87,16 +109,21 @@ class Portfolio:
 
     @property
     def available_cash(self) -> float:
-        """Equals cash in M2 (spot, no margin)."""
-        return self._cash
+        """Spot: cash. Perp: wallet cash minus the margin posted on open positions."""
+        if not self._perp:
+            return self._cash
+        return self._cash - sum(self._pos[s].posted_margin for s in self._order)
 
     @property
     def equity(self) -> float:
         total = self._cash
         for s in self._order:
-            q = self._pos[s].qty
-            if q != 0.0:
-                total += q * self._marks[s]
+            pos = self._pos[s]
+            if pos.qty != 0.0:
+                if self._perp:
+                    total += pos.qty * (self._marks[s] - pos.avg_entry)
+                else:
+                    total += pos.qty * self._marks[s]
         return total
 
     def position(self, symbol: str) -> PositionView:
@@ -130,6 +157,9 @@ class Portfolio:
                 f"{self._last_event_ts.isoformat()}"
             )
         step = self._steps[fill.symbol]
+        if self._perp:
+            self._apply_perp_fill(fill, pos, step)
+            return
         notional = fill.qty * fill.price
         if fill.side == Side.BUY:
             new_cash = self._cash - (notional + fill.fee)
@@ -144,7 +174,7 @@ class Portfolio:
         else:
             new_qty = pos.qty - fill.qty
             # Capped at half a step so a whole-step oversell is never forgiven.
-            tol = min(_QTY_REL_TOL * max(step, abs(pos.qty)) + math.ulp(pos.qty), 0.5 * step)
+            tol = close_tolerance(pos.qty, step)
             if new_qty < -tol:
                 raise PortfolioError(
                     f"fill {fill.order_id}: sell {fill.qty!r} exceeds holding {pos.qty!r}"
@@ -166,6 +196,137 @@ class Portfolio:
         self._fees_paid += fill.fee
         self._slippage_paid += fill.slippage_cost
         self._marks.setdefault(fill.symbol, fill.price)
+
+    def _apply_perp_fill(self, fill: Fill, pos: Position, step: float) -> None:
+        held = pos.qty
+        closing, opening = split_close(held, fill.side, fill.qty)
+        tol = close_tolerance(held, step)
+        if closing > 0 and opening <= tol:
+            opening = 0.0  # an oversell within tolerance is not a dust flip
+        abs_held = abs(held)
+        sgn = 1.0 if held > 0 else -1.0
+        pnl = 0.0
+        posted = pos.posted_margin
+        new_qty = held
+        new_avg = pos.avg_entry
+        if closing > 0:
+            pnl = closing * sgn * (fill.price - pos.avg_entry)
+            if abs_held - closing <= tol:
+                new_qty, new_avg, posted = 0.0, 0.0, 0.0
+            else:
+                posted = posted * (1 - closing / abs_held)
+                new_qty = held - sgn * closing
+        if opening > 0:
+            delta = opening if fill.side == Side.BUY else -opening
+            old_abs = abs(new_qty)
+            new_avg = (old_abs * new_avg + opening * fill.price) / (old_abs + opening)
+            new_qty = new_qty + delta
+            posted += opening * fill.price / self._margin_leverage
+        new_cash = self._cash + pnl - fill.fee
+        if opening > 0:
+            if new_cash < -_CASH_ABS_TOL:
+                raise PortfolioError(f"fill {fill.order_id}: would leave wallet cash {new_cash!r}")
+            others = sum(self._pos[s].posted_margin for s in self._order if s != fill.symbol)
+            avail = new_cash - others - posted
+            if avail < -_CASH_ABS_TOL:
+                raise PortfolioError(
+                    f"fill {fill.order_id}: insufficient margin, available would be {avail!r}"
+                )
+        # All checks passed: mutate.
+        self._cash = new_cash
+        pos.qty = new_qty
+        pos.avg_entry = new_avg
+        pos.posted_margin = posted
+        pos.realized_pnl += pnl
+        self._realized += pnl
+        self._last_event_ts = fill.ts
+        self._fees_paid += fill.fee
+        self._slippage_paid += fill.slippage_cost
+        self._marks.setdefault(fill.symbol, fill.price)
+
+    def apply_funding(self, event: FundingEvent, applied_ts: datetime) -> FundingRecord | None:
+        """Apply one funding event; None when the position is flat.
+
+        Paid funding also erodes posted margin (floored at 0); received funding does not add.
+        Uses its own clock, so it never blocks later fills or marks.
+        """
+        applied_ts = ensure_utc(applied_ts, "applied_ts")
+        pos = self._pos.get(event.symbol)
+        if pos is None:
+            raise PortfolioError(f"funding: unknown symbol {event.symbol!r}")
+        if not self._perp:
+            raise PortfolioError(f"funding: {event.symbol} is not a perp")
+        if self._last_funding_ts is not None and event.ts < self._last_funding_ts:
+            raise PortfolioError(
+                f"funding ts {event.ts.isoformat()} before last funding "
+                f"{self._last_funding_ts.isoformat()}"
+            )
+        if pos.qty == 0.0:
+            self._last_funding_ts = event.ts
+            return None
+        mark = self._marks[event.symbol]
+        amount = funding_amount(pos.qty, mark, event.rate)
+        record = FundingRecord(
+            event.ts, applied_ts, event.symbol, event.rate, pos.qty, mark, amount
+        )
+        self._cash += amount
+        self._funding_paid -= amount
+        if amount < 0:
+            pos.posted_margin = max(pos.posted_margin + amount, 0.0)
+        self._last_funding_ts = event.ts
+        return record
+
+    def liquidation_price(self, symbol: str) -> float | None:
+        """Liquidation price of an open perp position; None when flat or spot."""
+        pos = self._pos.get(symbol)
+        if pos is None:
+            raise PortfolioError(f"unknown symbol {symbol!r}")
+        if not self._perp or pos.qty == 0.0:
+            return None
+        return _liquidation_price(pos.qty, pos.avg_entry, pos.posted_margin, self._mmr[symbol])
+
+    def liquidate(
+        self, symbol: str, ts: datetime, trigger_price: float, phase: LiquidationPass
+    ) -> LiquidationRecord:
+        """Close a perp position at its bankruptcy price, losing exactly its posted margin."""
+        ts = ensure_utc(ts, "liquidation ts")
+        pos = self._pos.get(symbol)
+        if pos is None:
+            raise PortfolioError(f"liquidate: unknown symbol {symbol!r}")
+        if not self._perp or pos.qty == 0.0:
+            raise PortfolioError(f"liquidate: {symbol} has no open perp position")
+        if not math.isfinite(trigger_price) or trigger_price <= 0:
+            raise PortfolioError(f"liquidate: bad trigger price {trigger_price!r}")
+        if self._last_event_ts is not None and ts < self._last_event_ts:
+            raise PortfolioError(
+                f"liquidate ts {ts.isoformat()} before last event {self._last_event_ts.isoformat()}"
+            )
+        liq = _liquidation_price(pos.qty, pos.avg_entry, pos.posted_margin, self._mmr[symbol])
+        crossed = trigger_price <= liq if pos.qty > 0 else trigger_price >= liq
+        if not crossed:
+            raise PortfolioError(
+                f"liquidate {symbol}: trigger {trigger_price!r} does not cross {liq!r}"
+            )
+        record = LiquidationRecord(
+            ts,
+            symbol,
+            pos.qty,
+            pos.avg_entry,
+            liq,
+            trigger_price,
+            bankruptcy_price(pos.qty, pos.avg_entry, pos.posted_margin),
+            pos.posted_margin,
+            phase,
+        )
+        lost = pos.posted_margin
+        self._realized -= lost
+        pos.realized_pnl -= lost
+        self._cash -= lost
+        pos.qty = 0.0
+        pos.avg_entry = 0.0
+        pos.posted_margin = 0.0
+        self._last_event_ts = ts
+        return record
 
     def mark(self, ts: datetime, prices: Mapping[str, float]) -> None:
         """Mark to market; symbols missing from prices keep their previous mark."""
@@ -197,6 +358,7 @@ class Portfolio:
             realized_pnl=self._realized,
             fees_paid=self._fees_paid,
             slippage_paid=self._slippage_paid,
+            funding_paid=self._funding_paid,
         )
 
     def view(self) -> PortfolioView:
