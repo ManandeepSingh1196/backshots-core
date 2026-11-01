@@ -360,7 +360,12 @@ def _perp_orders(
             side = Side.SELL if x0 > 0 else Side.BUY
             # reduce_only only if the position itself covers the exit; pending orders can
             # make x0 differ from held, and then the exit nets at fill as a plain order.
-            covered = held * x0 > 0 and abs(x0) <= abs(held) + close_tolerance(held, inst.qty_step)
+            same_side_pending = pend_buy if x0 > 0 else pend_sell
+            covered = (
+                held * x0 > 0
+                and same_side_pending == 0
+                and abs(x0) <= abs(held) + close_tolerance(held, inst.qty_step)
+            )
             exits.append((_Cand(sym, inst, side, abs(x0), ref, delta, rate), True, covered))
         elif x0 != 0 and abs(t) < abs(x0):
             side = Side.SELL if x0 > 0 else Side.BUY
@@ -375,7 +380,7 @@ def _perp_orders(
     kept = 0.0
     kept_orders: list[tuple[_Cand, bool]] = []
     for c, is_exit, reduce_only in exits:
-        reason = _filter(c.inst, c.qty, c.ref, check_notional=not is_exit)
+        reason = _filter(c.inst, c.qty, c.ref, check_notional=not reduce_only)
         if reason is not None:
             skipped.append(_skip(ctx.now, c, c.qty, reason))
             alone += abs(x0s[c.symbol]) * c.ref

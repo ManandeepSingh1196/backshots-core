@@ -658,3 +658,20 @@ def test_perp_credit_requires_entry_price() -> None:
     ctx.entry = {}
     with pytest.raises(InvariantError):
         prun({"B": 1.0}, ctx, open_orders=[mkt(Side.SELL, "A", 1.0)])
+
+
+def test_perp_same_side_pending_makes_exit_plain() -> None:
+    # held 3, SELL 3 and BUY 1 pending (x0 = 1): at fill SELL 3 flattens, so reduce_only SELL 1
+    # would be rejected and BUY 1 would leave a long 1.
+    pending = [mkt(Side.SELL, "A", 3.0, "x1"), mkt(Side.BUY, "A", 1.0, "x2")]
+    orders, _ = prun({}, _pending_ctx(3.0), open_orders=pending)
+    check(orders, [("A", Side.SELL, 1.0)])
+    assert not orders[0].reduce_only
+
+
+def test_perp_plain_exit_keeps_min_notional() -> None:
+    # held 0.02 + pending BUY 0.02 (x0 = 0.04, notional 4): a plain dust exit is skipped.
+    ctx = pctx({"A": 0.02}, posted={"A": 1.0})
+    orders, skipped = prun({}, ctx, band=0.0, open_orders=[mkt(Side.BUY, "A", 0.02)])
+    assert orders == []
+    assert [k.reason for k in skipped] == ["below_min_notional"]
