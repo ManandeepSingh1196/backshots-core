@@ -61,7 +61,8 @@ def check_window(start: date, end: date, access: DataAccess) -> None:
 
 def check_research_access(start: date, end: date, access: ResearchAccess) -> None:
     """check_window, and DataSplitError on the literal "holdout" whatever the window."""
-    if access == "holdout":
+    literal: str = access  # the type excludes "holdout"; callers may still pass it
+    if literal == "holdout":
         raise DataSplitError("research entry points never run on the holdout set")
     check_window(start, end, access)
 
