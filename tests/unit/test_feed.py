@@ -336,8 +336,10 @@ def test_funding_at_or_after_end_not_kept(perp_cat: Catalog) -> None:
     feed = ParquetFeed(perp_cat, [AAA_PERP], "1d", D(2), D(4))
     list(feed.steps())
     got = feed.funding_history("AAAUSDT-PERP", datetime(2030, 1, 1, tzinfo=UTC), 100)
-    assert max(e.ts for e in got) == D(3, 16)
-    assert len(got) == 9  # 01-01T00:00 .. 01-03T16:00
+    # last step is D(3): D(3,8) and D(3,16) are inside its bar, so they are trailing
+    assert max(e.ts for e in got) == D(3)
+    assert len(got) == 7  # 01-01T00:00 .. 01-03T00:00
+    assert [e.ts for e in feed.trailing_funding()] == [D(3, 8), D(3, 16), D(4)]
 
 
 def test_funding_before_start_not_delivered_in_steps(perp_cat: Catalog) -> None:
