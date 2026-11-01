@@ -336,8 +336,10 @@ def test_funding_at_or_after_end_not_kept(perp_cat: Catalog) -> None:
     feed = ParquetFeed(perp_cat, [AAA_PERP], "1d", D(2), D(4))
     list(feed.steps())
     got = feed.funding_history("AAAUSDT-PERP", datetime(2030, 1, 1, tzinfo=UTC), 100)
-    assert max(e.ts for e in got) == D(3, 16)
-    assert len(got) == 9  # 01-01T00:00 .. 01-03T16:00
+    # last step is D(3): D(3,8) and D(3,16) are inside its bar, so they are trailing
+    assert max(e.ts for e in got) == D(3)
+    assert len(got) == 7  # 01-01T00:00 .. 01-03T00:00
+    assert [e.ts for e in feed.trailing_funding()] == [D(3, 8), D(3, 16), D(4)]
 
 
 def test_funding_before_start_not_delivered_in_steps(perp_cat: Catalog) -> None:
@@ -363,3 +365,175 @@ def test_deterministic(perp_cat: Catalog) -> None:
 def test_satisfies_protocol(cat: Catalog) -> None:
     f: DataFeed = make(cat)
     assert len(f.instruments()) == 2
+
+
+# --- T044: funding minute floor, trailing_funding, tightened guard ---
+
+PERP = "AAAUSDT-PERP"
+BBB_PERP = inst("BBBUSDT", InstrumentKind.PERP)
+
+
+def fdf(stamps: list[datetime], rate: float = 0.0001) -> pl.DataFrame:
+    n = len(stamps)
+    return pl.DataFrame(
+        {"ts": stamps, "rate": [rate] * n, "mark_price": [None] * n},
+        schema=dict(FUNDING_SCHEMA),
+    )
+
+
+def eight_hourly(first_day: int, last_day: int) -> list[datetime]:
+    out: list[datetime] = []
+    for d in range(first_day, last_day + 1):
+        out.extend(D(d, h) for h in (0, 8, 16))
+    return out
+
+
+def perp_feed(
+    tmp_path: Path, stamps: list[datetime], start: int, end: int, skip: tuple[int, ...] = ()
+) -> ParquetFeed:
+    c = Catalog(tmp_path)
+    put(c, "perp", "AAAUSDT", klines(100.0, range(1, 8), skip=skip))
+    c.write_funding("AAAUSDT", fdf(stamps), (), {}, T0)
+    return ParquetFeed(c, [AAA_PERP], "1d", D(start), D(end))
+
+
+def test_funding_floored_to_minute_lands_in_its_step(tmp_path: Path) -> None:
+    raw = D(2) + timedelta(milliseconds=1)
+    feed = perp_feed(tmp_path, [D(1), raw, D(2, 8)], 1, 4)
+    steps = list(feed.steps())
+    assert [e.ts for e in steps[0].funding] == [D(1)]
+    assert [e.ts for e in steps[1].funding] == [D(2)]
+    assert [e.ts for e in steps[2].funding] == [D(2, 8)]
+    assert Catalog(tmp_path).read_funding("AAAUSDT")["ts"].to_list()[1] == raw  # file untouched
+
+
+def test_funding_floor_keeps_late_second_in_same_step(tmp_path: Path) -> None:
+    raw = D(1, 7) + timedelta(minutes=59, seconds=59, milliseconds=999)
+    feed = perp_feed(tmp_path, [raw], 1, 4)
+    got = list(feed.steps())[1].funding  # (d1, d2] holds it
+    assert [e.ts for e in got] == [D(1, 7) + timedelta(minutes=59)]
+
+
+def test_funding_floor_collision_is_data_error(tmp_path: Path) -> None:
+    # the validator rejects such a file, so write it behind the catalog's back
+    c = Catalog(tmp_path)
+    put(c, "perp", "AAAUSDT", klines(100.0, range(1, 8)))
+    path = c.funding_path("AAAUSDT")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fdf([D(1), D(1, 8), D(1, 8) + timedelta(seconds=30)]).write_parquet(path)
+    with pytest.raises(DataError, match="same minute"):
+        ParquetFeed(c, [AAA_PERP], "1d", D(1), D(4))
+
+
+def test_funding_window_exact_per_step(tmp_path: Path) -> None:
+    feed = perp_feed(tmp_path, eight_hourly(1, 4), 1, 4)
+    steps = list(feed.steps())
+    assert [e.ts for e in steps[0].funding] == [D(1)]
+    assert [e.ts for e in steps[1].funding] == [D(1, 8), D(1, 16), D(2)]
+
+
+def test_funding_4h_bars(tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    bar_ts = [D(1) + timedelta(hours=4 * i) for i in range(6)]
+    df = (
+        klines(100.0, range(1, 7))
+        .head(6)
+        .with_columns(pl.Series("ts", bar_ts, dtype=pl.Datetime("us", "UTC")))
+    )
+    c.write_klines("perp", "4h", "AAAUSDT", df, (), {}, T0)
+    c.write_funding("AAAUSDT", fdf([D(1), D(1, 8), D(1, 10), D(1, 16)]), (), {}, T0)
+    feed = ParquetFeed(c, [AAA_PERP], "4h", D(1), D(2))
+    by_ts = {s.ts: [e.ts for e in s.funding] for s in feed.steps()}
+    assert by_ts[D(1, 8)] == [D(1, 8)]
+    assert by_ts[D(1, 12)] == [D(1, 10)]
+    assert by_ts[D(1, 4)] == []
+
+
+def trailing_feed(tmp_path: Path) -> ParquetFeed:
+    stamps = [*eight_hourly(1, 3), D(4), D(4, 8)]
+    return perp_feed(tmp_path, stamps, 1, 4)  # last step d3, end = d4
+
+
+def test_trailing_funding_contents_and_history_cut(tmp_path: Path) -> None:
+    feed = trailing_feed(tmp_path)
+    list(feed.steps())
+    assert [e.ts for e in feed.trailing_funding()] == [D(3, 8), D(3, 16), D(4)]
+    assert feed.trailing_funding() == feed.trailing_funding()
+    for end in (D(3), D(4), D(5), datetime(2030, 1, 1, tzinfo=UTC)):
+        got = feed.funding_history(PERP, end, 100)
+        assert max(e.ts for e in got) == D(3)
+
+
+def test_trailing_funding_drops_events_past_one_bar(tmp_path: Path) -> None:
+    stamps = [*eight_hourly(1, 3), D(4), D(4, 8), D(5)]
+    feed = perp_feed(tmp_path, stamps, 1, 6, skip=(4, 5, 6, 7))  # last step d3, end far later
+    list(feed.steps())
+    assert [e.ts for e in feed.trailing_funding()] == [D(3, 8), D(3, 16), D(4)]
+    assert max(e.ts for e in feed.funding_history(PERP, D(30), 100)) == D(3)
+
+
+def test_trailing_funding_guard(tmp_path: Path) -> None:
+    feed = trailing_feed(tmp_path)
+    with pytest.raises(LookAheadError):
+        feed.trailing_funding()
+    it = feed.steps()
+    with pytest.raises(LookAheadError):
+        feed.trailing_funding()
+    for step in it:
+        if step.ts == D(3):
+            with pytest.raises(LookAheadError):  # last step held, iterator not finished
+                feed.trailing_funding()
+    assert len(feed.trailing_funding()) == 3
+
+
+def test_trailing_funding_two_symbols_ordered(tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    for v in ("AAAUSDT", "BBBUSDT"):
+        put(c, "perp", v, klines(100.0, range(1, 7)))
+    c.write_funding("AAAUSDT", fdf([D(1), D(3, 8), D(3, 16)]), (), {}, T0)
+    c.write_funding("BBBUSDT", fdf([D(1), D(3, 8), D(3, 12)]), (), {}, T0)
+    feed = ParquetFeed(c, [AAA_PERP, BBB_PERP], "1d", D(1), D(4))
+    list(feed.steps())
+    got = [(e.ts, e.symbol) for e in feed.trailing_funding()]
+    assert got == sorted(got)
+    assert len(got) == 4
+    assert got[0] == (D(3, 8), "AAAUSDT-PERP")
+    assert got[1] == (D(3, 8), "BBBUSDT-PERP")
+
+
+def test_spot_trailing_funding_empty(cat: Catalog) -> None:
+    feed = make(cat)
+    with pytest.raises(LookAheadError):
+        feed.trailing_funding()
+    list(feed.steps())
+    assert feed.trailing_funding() == ()
+
+
+def test_guard_limited_to_one_bar_after_gap(cat: Catalog, tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    put(c, "spot", "AAAUSDT", klines(100.0, range(1, 7), skip=(3, 4)))
+    feed = ParquetFeed(c, [AAA], "1d", D(1), D(6))
+    it = feed.steps()
+    with pytest.raises(LookAheadError):
+        feed.history("AAAUSDT", D(1), 10)
+    next(it)
+    next(it)
+    edge = D(2) + timedelta(days=1) - timedelta(microseconds=1)
+    assert len(feed.history("AAAUSDT", edge, 10).ts) == 2
+    with pytest.raises(LookAheadError):
+        feed.history("AAAUSDT", D(3), 10)
+    next(it)
+    assert len(feed.history("AAAUSDT", D(5), 10).ts) == 3  # last step: no limit
+    list(it)
+    assert len(feed.history("AAAUSDT", D(30), 10).ts) == 3
+
+
+def test_guard_limited_funding_history_after_gap(tmp_path: Path) -> None:
+    feed = perp_feed(tmp_path, eight_hourly(1, 6), 1, 6, skip=(3, 4))
+    it = feed.steps()
+    next(it)
+    next(it)
+    edge = D(3) - timedelta(microseconds=1)
+    assert feed.funding_history(PERP, edge, 100)
+    with pytest.raises(LookAheadError):
+        feed.funding_history(PERP, D(3), 10)

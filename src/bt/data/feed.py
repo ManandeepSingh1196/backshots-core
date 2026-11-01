@@ -29,6 +29,10 @@ class DataFeed(Protocol):
 
     def funding_history(self, symbol: str, end: datetime, n: int) -> Sequence[FundingEvent]: ...
 
+    def trailing_funding(self) -> Sequence[FundingEvent]:
+        """Events inside the last bar, (L, L + delta]; LookAheadError until steps() is consumed."""
+        ...
+
 
 class _Series:
     """One symbol's kept bars as read-only numpy columns (window plus warmup)."""
@@ -47,10 +51,13 @@ class _Series:
 class ParquetFeed:
     """DataFeed over a catalog for one backtest window.
 
-    Invariants: everything is loaded at construction and rows with ts >= end are never kept;
+    Invariants: everything is loaded at construction; bars with ts >= end are never kept, and funding
+    events are kept only up to end (those past the last step go to trailing_funding());
     steps() can be iterated once; history() and funding_history() raise LookAheadError unless
-    `end` is strictly before the next undelivered step (no limit once exhausted), and return
-    fresh copies, never views of feed storage; the step sequence is deterministic.
+    `end` is strictly before both the next undelivered step and the last delivered step plus one
+    bar (no limit once exhausted), and return fresh copies, never views of feed storage; funding
+    ts are floored to the minute; trailing_funding() raises LookAheadError until steps() has been
+    fully consumed; the step sequence is deterministic.
     """
 
     def __init__(
@@ -82,17 +89,14 @@ class ParquetFeed:
         self._series: dict[str, _Series] = {}
         self._funding: dict[str, tuple[FundingEvent, ...]] = {}
         self._funding_ts: dict[str, np.ndarray] = {}
+        raw_funding: dict[str, tuple[FundingEvent, ...]] = {}
         window_bars: dict[str, dict[datetime, Bar]] = {}
         for inst in self._instruments:
             df = catalog.read_klines(inst.kind.value, timeframe, inst.venue_symbol)
             kept, window = self._load_bars(inst, df, start, end, warmup_bars)
             self._series[inst.symbol] = _Series(kept)
             window_bars[inst.symbol] = window
-            events = self._load_funding(catalog, inst, end)
-            self._funding[inst.symbol] = events
-            self._funding_ts[inst.symbol] = np.array(
-                [ev.ts.replace(tzinfo=None) for ev in events], dtype="datetime64[us]"
-            )
+            raw_funding[inst.symbol] = self._load_funding(catalog, inst, end)
 
         step_ts = sorted({ts for bars in window_bars.values() for ts in bars})
         for sym, bars in window_bars.items():
@@ -106,8 +110,24 @@ class ParquetFeed:
                         f"{ts.isoformat()}"
                     )
 
+        # Events after the last step but within one bar are trailing: they never reach
+        # funding_history() (L = last step ts); later ones are dropped.
+        last = step_ts[-1]
+        horizon = last + TIMEFRAME_DELTA[timeframe]
+        trailing: list[FundingEvent] = []
+        for sym, events in raw_funding.items():
+            kept = tuple(ev for ev in events if ev.ts <= last)
+            trailing.extend(ev for ev in events if last < ev.ts <= horizon)
+            self._funding[sym] = kept
+            self._funding_ts[sym] = np.array(
+                [ev.ts.replace(tzinfo=None) for ev in kept], dtype="datetime64[us]"
+            )
+        self._trailing = tuple(sorted(trailing, key=lambda e: (e.ts, e.symbol)))
+        self._delta = TIMEFRAME_DELTA[timeframe]
         self._steps = self._build_steps(step_ts, window_bars, start)
         self._next_ts: datetime | None = step_ts[0]  # None means +infinity (exhausted)
+        self._last_delivered: datetime | None = None
+        self._consumed = False
         self._started = False
 
     @staticmethod
@@ -150,8 +170,8 @@ class ParquetFeed:
         df = catalog.read_funding(inst.venue_symbol)
         events: list[FundingEvent] = []
         for ts, rate in zip(df["ts"].to_list(), df["rate"].to_list(), strict=True):
-            ts = ensure_utc(ts, "funding ts")
-            if ts >= end:
+            ts = ensure_utc(ts, "funding ts").replace(second=0, microsecond=0)
+            if ts > end:  # end itself is read: it may be the trailing event at L + delta
                 continue
             try:
                 events.append(FundingEvent(inst.symbol, ts, rate))
@@ -159,6 +179,12 @@ class ParquetFeed:
                 raise DataError(
                     f"bad funding event for {inst.symbol} at {ts.isoformat()}: {exc}"
                 ) from exc
+        events.sort(key=lambda e: e.ts)
+        for a, b in zip(events, events[1:], strict=False):
+            if a.ts == b.ts:
+                raise DataError(
+                    f"{inst.symbol}: two funding events floor to the same minute {a.ts.isoformat()}"
+                )
         return tuple(events)
 
     def _build_steps(
@@ -172,7 +198,6 @@ class ParquetFeed:
         prev: datetime | None = None
         for ts in step_ts:
             chunk: list[FundingEvent] = []
-            # Events after the last step ts are never delivered: a known M6 timing question.
             while cursor < len(all_events) and all_events[cursor].ts <= ts:
                 ev = all_events[cursor]
                 cursor += 1
@@ -195,7 +220,14 @@ class ParquetFeed:
     def _iterate(self) -> Iterator[Step]:
         for i, step in enumerate(self._steps):
             self._next_ts = self._steps[i + 1].ts if i + 1 < len(self._steps) else None
+            self._last_delivered = step.ts
             yield step
+        self._consumed = True
+
+    def trailing_funding(self) -> Sequence[FundingEvent]:
+        if not self._consumed:
+            raise LookAheadError("trailing_funding: steps() is not fully consumed")
+        return self._trailing
 
     def _check(self, kind: str, symbol: str, end: datetime, n: int) -> datetime:
         if not isinstance(symbol, str) or symbol not in self._series:  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -206,10 +238,12 @@ class ParquetFeed:
             raise DataError(f"{kind}: n must be >= 0, got {n}")
         end = ensure_utc(end, "end")
         limit = self._next_ts
+        if limit is not None and self._last_delivered is not None:
+            limit = min(limit, self._last_delivered + self._delta)
         if limit is not None and end >= limit:
             raise LookAheadError(
-                f"{kind}({symbol!r}): end {end.isoformat()} is not before the next "
-                f"undelivered step {limit.isoformat()}"
+                f"{kind}({symbol!r}): end {end.isoformat()} is not before the "
+                f"limit {limit.isoformat()}"
             )
         return end
 
