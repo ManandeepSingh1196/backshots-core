@@ -10,6 +10,7 @@ import pytest
 import bt.research.stress as stress_mod
 from bt.analytics.metrics import curve_stats
 from bt.research.curves import stitch_curves
+from bt.research.report import render_stress
 from bt.research.simulate import BASELINE, SimJob, SimResult, simulate
 from bt.research.store import VOLATILE_FILES
 from bt.research.stress import SCENARIOS, get_scenario, run_stress, stress_folds
@@ -41,6 +42,7 @@ def test_run_stress_golden(tmp_path: Path) -> None:
     r = run_stress(golden_config(), data_dir=FIXTURE_DIR, access=ACCESS, research_dir=tmp_path)
     assert r.run_dir is not None
     assert r.run_dir.is_dir()
+    assert (r.run_dir / "report.txt").read_text() == render_stress(replace(r, run_dir=None))
     by = {x.scenario: x for x in r.results}
     assert [x.scenario for x in r.results] == ["baseline", *(s.name for s in SCENARIOS)]
     base = by["baseline"].metrics

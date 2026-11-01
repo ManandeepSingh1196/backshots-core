@@ -9,6 +9,7 @@ from pydantic import JsonValue
 
 from bt.data.catalog import Catalog
 from bt.research.grid import MAX_RUNS, ParamGrid, expand_grid
+from bt.research.report import render_sweep
 from bt.research.simulate import (
     SimJob,
     SimResult,
@@ -17,7 +18,7 @@ from bt.research.simulate import (
     run_jobs,
 )
 from bt.research.splits import ResearchAccess, check_research_access
-from bt.research.store import research_hash, write_research
+from bt.research.store import write_research
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import canonical_json, data_fingerprint
 
@@ -89,7 +90,6 @@ def run_sweep(
     draft = SweepResult(None, access, grid, results, fp.sha256)
 
     key = _key(grid, access)
-    hash8 = research_hash(_KIND, base, key, fp.sha256)[:8]
     summary: JsonValue = {
         "kind": _KIND,
         "access": access,
@@ -106,6 +106,6 @@ def run_sweep(
         started_at,
         frames={"results": _results_frame(results)},
         summary=summary,
-        report=f"{_KIND} {hash8}\n",
+        report=render_sweep(draft),
     )
     return replace(draft, run_dir=path)
