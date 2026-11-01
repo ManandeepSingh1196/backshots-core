@@ -16,6 +16,7 @@ from bt.core.errors import ResearchError
 from bt.data.catalog import Catalog
 from bt.research.curves import stitch_curves
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, expand_grid
+from bt.research.report import render_walkforward
 from bt.research.simulate import (
     SimJob,
     SimResult,
@@ -25,7 +26,7 @@ from bt.research.simulate import (
     run_jobs,
 )
 from bt.research.splits import Fold, ResearchAccess, check_research_access, walk_forward_folds
-from bt.research.store import research_hash, write_research
+from bt.research.store import write_research
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import canonical_json, data_fingerprint
 
@@ -221,7 +222,6 @@ def run_walkforward(
     )
 
     key = _key(grid, access, train_months, test_months)
-    hash8 = research_hash(_KIND, base, key, fp.sha256)[:8]
     summary: JsonValue = {
         "kind": _KIND,
         "access": access,
@@ -246,6 +246,6 @@ def run_walkforward(
         started_at,
         frames={"walkforward": _frame(fold_results)},
         summary=summary,
-        report=f"{_KIND} {hash8}\n",
+        report=render_walkforward(draft),
     )
     return replace(draft, run_dir=path)

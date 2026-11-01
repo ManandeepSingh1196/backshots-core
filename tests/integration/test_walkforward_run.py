@@ -3,6 +3,7 @@
 import datetime as dt
 import math
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -10,6 +11,7 @@ import polars as pl
 from bt.analytics.metrics import curve_stats
 from bt.research.curves import stitch_curves
 from bt.research.grid import ParamGrid
+from bt.research.report import render_walkforward
 from bt.research.simulate import simulate
 from bt.research.splits import walk_forward_folds
 from bt.research.store import VOLATILE_FILES
@@ -87,6 +89,7 @@ def test_folds_runs_and_selection(tmp_path: Path) -> None:
 def test_stitched_and_parquet(tmp_path: Path) -> None:
     r = go(tmp_path)
     assert r.run_dir is not None
+    assert (r.run_dir / "report.txt").read_text() == render_walkforward(replace(r, run_dir=None))
     ts, pre = stitch_curves([(f.test.ts, f.test.equity_pre_tax) for f in r.folds])
     assert list(r.ts) == ts
     assert list(r.equity_pre_tax) == pre

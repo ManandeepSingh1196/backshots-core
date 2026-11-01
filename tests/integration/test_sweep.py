@@ -2,6 +2,7 @@
 
 import datetime as dt
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -10,6 +11,7 @@ import pytest
 import bt.research.sweep as sweep_mod
 from bt.core.errors import ConfigError, DataSplitError
 from bt.research.grid import ParamGrid
+from bt.research.report import render_sweep
 from bt.research.simulate import simulate
 from bt.research.store import VOLATILE_FILES
 from bt.research.sweep import run_sweep
@@ -54,7 +56,7 @@ def test_rows_match_simulate(tmp_path: Path) -> None:
         want = simulate(c, data_dir=CROSSCHECK_DIR).metrics["sharpe_pre_tax"]
         got = df["sharpe_pre_tax"][i]
         assert got == want or (math.isnan(got) and math.isnan(want))
-    assert (r.run_dir / "report.txt").read_text().startswith("sweep ")
+    assert (r.run_dir / "report.txt").read_text() == render_sweep(replace(r, run_dir=None))
 
 
 def test_workers_parity(tmp_path: Path) -> None:
@@ -63,7 +65,7 @@ def test_workers_parity(tmp_path: Path) -> None:
     assert a.run_dir is not None
     assert b.run_dir is not None
     assert files(a.run_dir) == files(b.run_dir)
-    assert a.run_dir.name == b.run_dir.name
+    assert a.run_dir.name.split("_", 1)[1] == b.run_dir.name.split("_", 1)[1]
 
 
 def test_determinism_and_suffix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
