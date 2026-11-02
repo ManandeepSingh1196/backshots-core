@@ -236,12 +236,14 @@ def test_gate_tax_none_is_pending_not_a_pass() -> None:
     assert all("PENDING" in ln for ln in items[1:])
 
 
-def test_gate_prints_thresholds_unconfirmed_line() -> None:
+def test_gate_prints_thresholds_unconfirmed_line_when_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(report_mod, "GATE_THRESHOLDS_CONFIRMED", False)
     assert "Thresholds are unconfirmed" in render_gate(gate_run())
 
 
-def test_gate_thresholds_line_absent_when_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(report_mod, "GATE_THRESHOLDS_CONFIRMED", True)
+def test_gate_thresholds_line_absent_by_default() -> None:
     assert "Thresholds are unconfirmed" not in render_gate(gate_run())
 
 

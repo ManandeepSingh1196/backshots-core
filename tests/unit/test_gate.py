@@ -266,4 +266,4 @@ def test_default_thresholds() -> None:
     t = GATE_THRESHOLDS
     assert t == GateThresholds(0.8, 0.35, 0.4, 0.5, 0.30, 3, 4)
     assert math.isclose(t.stability_tolerance, 0.30, abs_tol=1e-12)
-    assert GATE_THRESHOLDS_CONFIRMED is False
+    assert GATE_THRESHOLDS_CONFIRMED is True
