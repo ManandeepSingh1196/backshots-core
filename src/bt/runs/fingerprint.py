@@ -2,17 +2,19 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime
+from pathlib import Path
 
+import polars as pl
 from pydantic import JsonValue
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import DataError, InvariantError
-from bt.core.types import Instrument
-from bt.data.catalog import Catalog
-from bt.data.validate import Market, Timeframe
+from bt.core.types import Instrument, InstrumentKind
+from bt.data.catalog import Catalog, ManifestEntry
+from bt.data.validate import FUNDING_INTERVAL, Market, Timeframe, validate_funding
 
 
 def canonical_json(value: JsonValue) -> str:
@@ -84,30 +86,40 @@ def _file_payload(f: FileFingerprint) -> JsonValue:
     }
 
 
+def _verified_file(
+    catalog: Catalog, manifest: Mapping[str, ManifestEntry], path: Path
+) -> FileFingerprint:
+    key = path.relative_to(catalog.root).as_posix()
+    entry = manifest.get(key)
+    if entry is None:
+        raise DataError(f"{key} not in manifest")
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise DataError(f"cannot read {key}: {exc}") from exc
+    if digest != entry.sha256:
+        raise DataError(f"{key} changed since ingest")
+    return FileFingerprint(key, digest, entry.rows, entry.first_ts, entry.last_ts)
+
+
 def data_fingerprint(
     catalog: Catalog,
     instruments: Sequence[Instrument],
     market: Market,
     timeframe: Timeframe,
 ) -> DataFingerprint:
-    """Hash the klines file of every instrument against the manifest and fingerprint the set."""
+    """Hash the klines file of every instrument, and the funding file of every perp, against the
+    manifest and fingerprint the set. The kline path comes from each instrument's own kind;
+    `market` is kept for signature stability."""
     insts = _check_instruments(instruments)
     manifest = catalog.manifest()
     files: list[FileFingerprint] = []
     for inst in insts:
-        path = catalog.klines_path(market, timeframe, inst.venue_symbol)
-        key = path.relative_to(catalog.root).as_posix()
-        entry = manifest.get(key)
-        if entry is None:
-            raise DataError(f"{key} not in manifest")
-        try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise DataError(f"cannot read {key}: {exc}") from exc
-        if digest != entry.sha256:
-            raise DataError(f"{key} changed since ingest")
-        files.append(FileFingerprint(key, digest, entry.rows, entry.first_ts, entry.last_ts))
-        # M6: add funding_path(...) for perps
+        paths = [catalog.klines_path(inst.kind.value, timeframe, inst.venue_symbol)]
+        if inst.kind == InstrumentKind.PERP:
+            paths.append(catalog.funding_path(inst.venue_symbol))
+        for path in paths:
+            files.append(_verified_file(catalog, manifest, path))
     files.sort(key=lambda f: f.path)
     payload: JsonValue = {
         "files": [_file_payload(f) for f in files],
@@ -148,3 +160,36 @@ def window_coverage(
         )
         for sym, ts in sorted(kept.items())
     )
+
+
+def _funding_gap_count(df: pl.DataFrame, start: datetime, end: datetime) -> int:
+    """Missing funding events of one symbol inside [start, end): inner gaps, head and tail."""
+    ts = df["ts"].dt.truncate("1m")
+    window = df.with_columns(ts.alias("ts")).filter((pl.col("ts") >= start) & (pl.col("ts") < end))
+    if window.height == 0:
+        return (end - start) // FUNDING_INTERVAL
+    events = [ensure_utc(t, "funding ts") for t in window["ts"].to_list()]
+    inner = sum(g.missing for g in validate_funding(window, "funding").gaps)
+    head = (events[0] - start) // FUNDING_INTERVAL
+    tail = max((end - events[-1]) // FUNDING_INTERVAL - 1, 0)
+    return inner + head + tail
+
+
+def funding_gaps(
+    catalog: Catalog, instruments: Sequence[Instrument], start: datetime, end: datetime
+) -> tuple[tuple[str, int], ...]:
+    """(symbol, missing funding events) for each perp with at least one, sorted by symbol.
+
+    Counts the gaps inside [start, end) plus a head and a tail estimate at 8h; spot gives ()."""
+    start = ensure_utc(start, "start")
+    end = ensure_utc(end, "end")
+    if start >= end:
+        raise DataError(f"start {start.isoformat()} must be before end {end.isoformat()}")
+    out: list[tuple[str, int]] = []
+    for inst in _check_instruments(instruments):
+        if inst.kind != InstrumentKind.PERP:
+            continue
+        n = _funding_gap_count(catalog.read_funding(inst.venue_symbol), start, end)
+        if n > 0:
+            out.append((inst.symbol, n))
+    return tuple(out)
