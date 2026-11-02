@@ -288,6 +288,7 @@ _EXPECTED_KEYS = (
     | {"n_fills", "n_buys", "n_sells", "win_rate", "avg_trade_pnl_usdt"}
     | {"n_orders", "n_rejected", "n_canceled", "n_skipped"}
     | {"killed", "liquidated"}
+    | {"n_liquidations", "liquidation_loss_usdt", "liquidation_loss_inr", "missing_funding"}
     | {
         "benchmark_total_return",
         "benchmark_cagr",
