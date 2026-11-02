@@ -6,8 +6,14 @@ from datetime import UTC, datetime, timedelta
 import polars as pl
 import pytest
 
-from bt.core.events import LogRecord, SkippedOrder
-from bt.core.types import Side
+from bt.core.events import (
+    FundingRecord,
+    LiquidationPass,
+    LiquidationRecord,
+    LogRecord,
+    SkippedOrder,
+)
+from bt.core.types import Fill, Side
 from bt.engine.loop import EngineResult
 from bt.runs.frames import (
     EQUITY_SCHEMA,
@@ -119,3 +125,85 @@ def test_messages_frame(result: EngineResult) -> None:
     assert df["ts"].to_list() == [ts]
     assert dict(df.schema) == dict(MESSAGES_SCHEMA)
     assert isinstance(df, pl.DataFrame)
+
+
+# ---- perps (T049): funding and liquidation rows, wallet-cash fill flows ----
+
+T = datetime(2024, 1, 5, tzinfo=UTC)
+
+
+def _perp(
+    fills: tuple[Fill, ...] = (),
+    funding: tuple[FundingRecord, ...] = (),
+    liqs: tuple[LiquidationRecord, ...] = (),
+) -> EngineResult:
+    return EngineResult((), fills, (), (), (), (), None, bool(liqs), funding, liqs, perp=True)
+
+
+def _fund(qty: float, amount: float, ts: datetime = T, sym: str = "AAA-PERP") -> FundingRecord:
+    return FundingRecord(ts, ts, sym, 0.0001, qty, 105.0, amount)
+
+
+def _lq(phase: LiquidationPass, ts: datetime = T, sym: str = "AAA-PERP") -> LiquidationRecord:
+    return LiquidationRecord(ts, sym, 10.0, 100.0, 51.0, 50.0, 50.15, 499.5, phase)
+
+
+def test_trades_frame_funding_rows() -> None:
+    df = trades_frame(_perp(funding=(_fund(10.0, -0.105), _fund(-5.0, 0.0525, sym="B-PERP"))))
+    long_row, short_row = df.to_dicts()
+    assert long_row["event"] == "funding"
+    assert long_row["side"] == "buy"
+    assert long_row["qty"] == pytest.approx(10.0, abs=1e-12)
+    assert long_row["price"] == pytest.approx(105.0, abs=1e-12)
+    assert long_row["notional"] == pytest.approx(1050.0, abs=1e-9)
+    assert long_row["fee"] == 0.0
+    assert long_row["cash_flow"] == pytest.approx(-0.105, abs=1e-12)
+    assert long_row["order_id"] is None
+    assert long_row["tag"] == "funding"
+    assert -long_row["cash_flow"] / long_row["notional"] == pytest.approx(0.0001, abs=1e-12)
+    assert short_row["side"] == "sell"
+    assert short_row["cash_flow"] == pytest.approx(0.0525, abs=1e-12)
+    assert short_row["cash_flow"] / short_row["notional"] == pytest.approx(0.0001, abs=1e-12)
+
+
+def test_trades_frame_perp_fill_cash_flows() -> None:
+    fills = (
+        Fill("o1", "AAA-PERP", T, Side.BUY, 10.0, 100.1, 0.5005, 0.0, False),
+        Fill(
+            "o2", "AAA-PERP", T + timedelta(days=1), Side.SELL, 10.0, 102.897, 0.514485, 0.0, False
+        ),
+    )
+    flows = trades_frame(_perp(fills))["cash_flow"].to_list()
+    assert flows == pytest.approx([-0.5005, 27.455515], abs=1e-9)
+
+
+def test_trades_frame_liquidation_row() -> None:
+    row = trades_frame(_perp(liqs=(_lq("range"),))).to_dicts()[0]
+    assert row["event"] == "liquidation"
+    assert row["side"] == "sell"
+    assert row["qty"] == pytest.approx(10.0, abs=1e-12)
+    assert row["price"] == pytest.approx(50.15, abs=1e-12)
+    assert row["notional"] == pytest.approx(501.5, abs=1e-9)
+    assert row["cash_flow"] == pytest.approx(-499.5, abs=1e-9)
+    assert row["order_id"] is None
+    assert row["tag"] == "liquidation"
+
+
+def test_trades_frame_row_order_within_one_ts() -> None:
+    fill = Fill("o1", "CCC-PERP", T, Side.BUY, 1.0, 10.0, 0.0, 0.0, False)
+    df = trades_frame(
+        _perp(
+            (fill,),
+            (_fund(10.0, -0.105, sym="AAA-PERP"),),
+            (_lq("range", sym="DDD-PERP"), _lq("open", sym="BBB-PERP")),
+        )
+    )
+    assert df["event"].to_list() == ["funding", "liquidation", "fill", "liquidation"]
+    assert df["symbol"].to_list() == ["AAA-PERP", "BBB-PERP", "CCC-PERP", "DDD-PERP"]
+
+
+def test_trades_frame_trailing_funding_after_last_fill() -> None:
+    fill = Fill("o1", "AAA-PERP", T, Side.BUY, 1.0, 10.0, 0.1, 0.0, False)
+    df = trades_frame(_perp((fill,), (_fund(1.0, -0.001, ts=T + timedelta(hours=8)),)))
+    assert df["event"].to_list() == ["fill", "funding"]
+    assert df["cash_flow"].sum() == pytest.approx(-0.101, abs=1e-12)
