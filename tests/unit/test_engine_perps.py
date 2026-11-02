@@ -16,6 +16,7 @@ from bt.core.events import EventLog, LiquidationRecord
 from bt.core.margin import liquidation_price
 from bt.core.types import (
     Bar,
+    Fill,
     FundingEvent,
     Instrument,
     InstrumentKind,
@@ -536,3 +537,122 @@ def test_perp_flag_and_spot_result_defaults() -> None:
     assert not r.result.liquidated
     assert r.result.funding == ()
     assert r.result.liquidations == ()
+
+
+# -- kill switch robustness ------------------------------------------------------------------
+
+KILL40 = replace(CFG, max_drawdown_kill=0.4)
+
+
+def lapse_bars(sym: str, other: str, o: float, h: float, lo: float, c: float) -> list[Bar]:
+    """`sym` has d1, d2 (crash bar) and d6; `other` has every day, so d3-d5 are steps."""
+    bars = [flat(sym, 1), bar(sym, 2, o, h, lo, c), flat(sym, 6, c)]
+    return bars + [flat(other, i) for i in range(1, 7)]
+
+
+def lapsed_kill_ids(r: Run) -> list[tuple[str, datetime, OrderStatus, str]]:
+    return [
+        (x.order.id, x.ts, x.status, x.reason)
+        for x in r.result.orders
+        if x.order.id.startswith("bt-kill")
+    ]
+
+
+def test_lapsed_kill_order_is_resubmitted_on_perps() -> None:
+    bars = lapse_bars(PS, QS, 100, 100, 55, 55)
+    r = run(bars, LONG, insts=(P, Q), config=KILL40)
+    assert r.result.killed_at == d(2)
+    assert lapsed_kill_ids(r) == [
+        ("bt-kill-PUSDT-202401020000", d(2), OrderStatus.NEW, ""),
+        ("bt-kill-PUSDT-202401020000", d(5), OrderStatus.CANCELED, "ttl_expired"),
+        ("bt-kill-PUSDT-202401050000", d(5), OrderStatus.NEW, ""),
+        ("bt-kill-PUSDT-202401050000", d(6), OrderStatus.FILLED, ""),
+    ]
+    close = r.result.fills[-1]
+    assert close.ts == d(6)
+    assert close.price == pytest.approx(54.945, abs=TOL)
+    assert r.result.final_positions == ()
+    # 1000 - .5005 - 10 * (54.945 - 100.1) - 10 * 54.945 * .0005
+    assert equities(r)[-1] == pytest.approx(547.674775, abs=TOL)
+
+
+def spot_inst(name: str) -> Instrument:
+    return Instrument(
+        name + "USDT",
+        name + "USDT",
+        InstrumentKind.SPOT,
+        name,
+        "USDT",
+        0.001,
+        0.001,
+        5.0,
+        0.01,
+        0.0,
+        0.0,
+    )
+
+
+def test_lapsed_kill_order_is_resubmitted_on_spot() -> None:
+    a, b = spot_inst("A"), spot_inst("B")
+    bars = lapse_bars(a.symbol, b.symbol, 100, 100, 50, 50)
+    log = EventLog()
+    pf = Portfolio(1000.0, (a, b))
+    broker = BrokerSim((a, b), VenueFees(), FixedBps(10), pf.view(), log)
+    buy = Order("b1", a.symbol, Side.BUY, 5.0)
+
+    def hook(ctx: Context) -> Intent | None:
+        return Orders([buy]) if ctx.now == d(1) else None
+
+    cfg = replace(CFG, max_drawdown_kill=0.2)
+    res = run_engine(Hooked((a, b), hook), MemoryFeed((a, b), bars), broker, pf, log, cfg)
+    assert res.killed_at == d(2)
+    kills = [(x.order.id, x.ts, x.status, x.reason) for x in res.orders if x.order.tag]
+    assert kills == [
+        ("bt-kill-AUSDT-202401020000", d(2), OrderStatus.NEW, ""),
+        ("bt-kill-AUSDT-202401020000", d(5), OrderStatus.CANCELED, "ttl_expired"),
+        ("bt-kill-AUSDT-202401050000", d(5), OrderStatus.NEW, ""),
+        ("bt-kill-AUSDT-202401050000", d(6), OrderStatus.FILLED, ""),
+    ]
+    assert res.fills[-1].price == pytest.approx(49.95, abs=TOL)
+    assert res.final_positions == ()
+    # 1000 - 5 * 100.1 + 5 * 49.95
+    assert res.equity[-1].equity == pytest.approx(749.25, abs=TOL)
+
+
+def test_perp_kill_closes_dust_below_min_qty() -> None:
+    dust = replace(P, min_qty=0.01)
+    log = EventLog()
+    pf = Portfolio(1.0, (dust,), margin_leverage=2.0)
+    pf.apply_fill(
+        Fill("pre", PS, d(1) - timedelta(days=1), Side.BUY, 0.005, 100.0, 0.0, 0.0, False)
+    )
+    broker = BrokerSim((dust,), VenueFees(), FixedBps(10), pf.view(), log)
+    bars = [bar(PS, 1, 100, 100, 80, 80), flat(PS, 2, 80)]
+    cfg = replace(CFG, max_drawdown_kill=0.05)
+    res = run_engine(Hooked((dust,), None), MemoryFeed((dust,), bars), broker, pf, log, cfg)
+    assert res.killed_at == d(1)
+    (fill,) = res.fills
+    assert (fill.ts, fill.side) == (d(2), Side.SELL)
+    assert fill.qty == pytest.approx(0.005, abs=1e-12)
+    assert fill.price == pytest.approx(79.92, abs=TOL)
+    assert not any(x.status == OrderStatus.REJECTED for x in res.orders)
+    assert res.final_positions == ()
+    # 1 + .005 * (79.92 - 100) - .005 * 79.92 * .0005
+    assert res.equity[-1].equity == pytest.approx(0.8994002, abs=TOL)
+
+
+def test_credit_sale_uses_the_snapshot_taken_at_reserve() -> None:
+    pf = Portfolio(1000.0, (P,), margin_leverage=2.0)
+    view = bt_loop._ReservingView(pf.view(), {PS: P}, {PS: 100.0})  # pyright: ignore[reportPrivateUsage]
+    opener = Order("buy5", PS, Side.BUY, 5.0)
+    flipper = Order("sell8", PS, Side.SELL, 8.0)
+    view.reserve(opener)
+    view.reserve(flipper)
+    before = view.available_cash
+    view.credit_sale(opener, 0.001)  # opens only: closes nothing, so no credit
+    assert view.available_cash == pytest.approx(before, abs=TOL)
+    view.credit_sale(flipper, 0.001)  # closes the 5 the opener adds
+    # posted 250 + 5 * (99.9 - 100) - 5 * 99.9 * .0005
+    assert view.available_cash - before == pytest.approx(249.25025, abs=TOL)
+    with pytest.raises(EngineError):
+        view.credit_sale(Order("never", PS, Side.SELL, 1.0), 0.001)
