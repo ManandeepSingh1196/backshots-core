@@ -112,6 +112,13 @@ def _header(
         f"  tax={cost.tax.model}",
         width,
     )
+    if config.universe.kind == "perp":
+        maint = _pct(metrics.get("maint_margin_rate", math.nan), 1)
+        out += _wrap(
+            f"Perps: isolated {config.engine.perp_leverage:g}x, maint {maint}, "
+            "liquidation at bar extremes of trade prices",
+            width,
+        )
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
     return out
@@ -230,7 +237,15 @@ def _warnings(
 ) -> list[str]:
     msgs: list[str] = []
     if m["liquidated"] == 1.0:
-        msgs.append("liquidation occurred; the run counts as failed.")
+        n_liq = m.get("n_liquidations", 0.0)
+        if n_liq > 0:
+            msgs.append(
+                f"liquidation occurred ({_count(n_liq)} position(s), "
+                f"{_usdt(m['liquidation_loss_usdt'])} USDT of margin lost); "
+                "the run counts as failed."
+            )
+        else:
+            msgs.append("liquidation occurred; the run counts as failed.")
     if meta.killed_at is not None:
         msgs.append(
             f"drawdown kill switch fired at {_stamp(meta.killed_at)}; positions were flattened."
@@ -247,6 +262,11 @@ def _warnings(
                 f"{cov.symbol} has {cov.missing} missing bar(s) in the window; "
                 "its orders wait and its mark carries forward."
             )
+    gaps = m.get("missing_funding", 0.0)
+    if gaps > 0:
+        msgs.append(
+            f"{_count(gaps)} funding event(s) missing from the data; funding costs are understated."
+        )
     run = config.run
     first_ok = _midnight(run.start)
     last_ok = _midnight(run.end) + _DAY - TIMEFRAME_DELTA[run.timeframe]

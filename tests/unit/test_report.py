@@ -341,3 +341,58 @@ def test_nan_renders_na() -> None:
     cells = [c.strip() for c in row.split("|")]
     assert cells[1] == "2.00"
     assert cells[2] == "n/a"
+
+
+def make_perp_config() -> RunConfig:
+    cfg = make_config().model_dump(mode="json")
+    cfg["universe"]["kind"] = "perp"
+    return RunConfig.model_validate(cfg)
+
+
+def perp_metrics() -> dict[str, float]:
+    m = make_metrics()
+    m.update(
+        {
+            "liquidated": 1.0,
+            "n_liquidations": 2.0,
+            "liquidation_loss_usdt": 499.5,
+            "liquidation_loss_inr": 42457.5,
+            "missing_funding": 3.0,
+            "maint_margin_rate": 0.025,
+        }
+    )
+    return m
+
+
+def test_perp_header_and_warnings() -> None:
+    text = render(perp_metrics(), config=make_perp_config())
+    assert (
+        "Perps: isolated 2x, maint 2.5%, liquidation at bar extremes of trade prices"
+        in text.splitlines()
+    )
+    w = warning_lines(text)
+    assert w[0] == (
+        "WARNING: liquidation occurred (2 position(s), 499.50 USDT of margin lost); "
+        "the run counts as failed."
+    )
+    assert any(ln.startswith("WARNING: 3 funding event(s) missing") for ln in w)
+
+
+def test_perp_header_absent_on_spot_and_spot_text_unchanged() -> None:
+    text = render()
+    assert "Perps:" not in text
+    m = make_metrics()
+    m.update({"n_liquidations": 0.0, "liquidation_loss_usdt": 0.0, "missing_funding": 0.0})
+    assert render(m) == text
+    assert not any("funding event" in ln for ln in warning_lines(text))
+
+
+@pytest.mark.parametrize("width", [80, 100])
+def test_perp_line_rules(width: int) -> None:
+    text = render(
+        perp_metrics(), make_meta(killed_at=D1, git_dirty=True), make_perp_config(), None, width
+    )
+    assert "\x1b" not in text
+    for ln in text.splitlines():
+        assert len(ln) <= width
+        assert ln == ln.rstrip()
