@@ -15,6 +15,7 @@ from bt.engine.backtest import run_backtest
 from bt.runs.config import load_config
 from bt.runs.reader import RunData, read_run
 from bt.runs.writer import RUN_FILES
+from bt.strategy.registry import get_strategy
 from tests.support.make_perp_fixture import (
     BARS,
     FIXTURE_DIR,
@@ -25,7 +26,7 @@ from tests.support.make_perp_fixture import (
     kline_frame,
     rates,
 )
-from tests.support.target_weights import TestWeights  # noqa: F401  (registers test_weights)
+from tests.support.target_weights import TestWeights
 
 TOL = 1e-6
 
@@ -108,6 +109,10 @@ def g4(tmp_path_factory: pytest.TempPathFactory) -> RunData:
 def g5(tmp_path_factory: pytest.TempPathFactory) -> RunData:
     p = tmp_path_factory.mktemp("g5")
     return read_run(go(p, "DDD", "[{DDDUSDT-PERP = 1.0}, {DDDUSDT-PERP = 1.0}, {}]")[0])
+
+
+def test_strategy_registered() -> None:
+    assert get_strategy("test_weights") is TestWeights
 
 
 def test_fixture_matches_literals() -> None:
