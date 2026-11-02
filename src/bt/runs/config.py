@@ -167,7 +167,8 @@ class CostsSection(BaseModel):
 
 
 class EngineSection(BaseModel):
-    """Engine knobs. Invariants: frozen; max_drawdown_kill is in (0, 1] or the string "off"."""
+    """Engine knobs. Invariants: frozen; max_drawdown_kill is in (0, 1] or the string "off";
+    perp_leverage is in [1, 2]."""
 
     model_config = _MODEL
 
@@ -176,6 +177,7 @@ class EngineSection(BaseModel):
     global_max_leverage: Annotated[_Num, Field(ge=1)] = 2.0
     max_drawdown_kill: float | Literal["off"] = 0.40
     gap_buffer: Annotated[_Num, Field(ge=0, lt=1)] = 0.005
+    perp_leverage: Annotated[_Num, Field(ge=1, le=2)] = 2.0
 
     @field_validator("max_drawdown_kill", mode="before")
     @classmethod
