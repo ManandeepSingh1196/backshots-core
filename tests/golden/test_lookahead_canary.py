@@ -259,29 +259,33 @@ def test_perp_funding_read_at_now_has_no_later_event(tmp_path: Path) -> None:
         assert len(closes) == k + 1
 
 
-def perturbed_catalog(root: Path) -> Catalog:
-    """AAA with d4 and d5 bars replaced and every funding event from d3 00:00 on changed."""
-    bars = (*PERP_BARS["AAA"][:3], (108.0, 160.0, 90.0, 95.0), (95.0, 99.0, 70.0, 71.0))
+def perturbed_catalog(root: Path, k: int) -> Catalog:
+    """AAA with bars k+1..5 scaled by 1.3 and every funding event after day k (floored to the
+    minute, as the feed sees it) rewritten."""
+    base = PERP_BARS["AAA"]
+    scaled = tuple((1.3 * o, 1.3 * h, 1.3 * lo, 1.3 * c) for o, h, lo, c in base[k:])
+    bars = (*base[:k], *scaled)
     cat = Catalog(root)
     ts = datetime(2024, 2, 1, tzinfo=day(1).tzinfo)
     cat.write_klines("perp", "1d", "AAAUSDT", kline_frame(bars), (), {}, ts)
     f = funding_frame("AAA")
-    late = f["ts"] >= day(3)
+    late = f["ts"] >= day(k) + timedelta(minutes=1)
     f = f.with_columns(rate=f["rate"].zip_with(~late, -3.0 * f["rate"] - 0.0002))
     cat.write_funding("AAAUSDT", f, (), {}, ts)
     return cat
 
 
-def test_perp_future_perturbation_invariance(tmp_path: Path) -> None:
-    cut = day(2)
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+def test_perp_future_perturbation_invariance(tmp_path: Path, k: int) -> None:
+    cut = day(k)
     a, b = (FundingProbe(Strategy.Params(), [PERP_FREE]) for _ in range(2))
     cat_a = perp_catalog(tmp_path / "a", PERP_BARS["AAA"])
-    cat_b = perturbed_catalog(tmp_path / "b")
+    cat_b = perturbed_catalog(tmp_path / "b", k)
     r1 = execute_perp(a, perp_parquet_feed(cat_a))
     r2 = execute_perp(b, perp_parquet_feed(cat_b))
     assert r1.equity[-1] != r2.equity[-1]  # the futures really differ
     assert [o for o in r1.orders if o.ts <= cut] == [o for o in r2.orders if o.ts <= cut]
     assert [e for e in r1.equity if e.ts <= cut] == [e for e in r2.equity if e.ts <= cut]
     seen_a = [r for r in a.reads if r[0] <= cut]
-    assert len(seen_a) == 2
+    assert len(seen_a) == k
     assert seen_a == [r for r in b.reads if r[0] <= cut]
