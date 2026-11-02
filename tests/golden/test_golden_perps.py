@@ -14,7 +14,7 @@ import pytest
 from bt.engine.backtest import run_backtest
 from bt.runs.config import load_config
 from bt.runs.reader import RunData, read_run
-from bt.runs.writer import RUN_FILES
+from bt.runs.writer import DETERMINISTIC_FILES, RUN_FILES
 from bt.strategy.registry import get_strategy
 from tests.support.make_perp_fixture import (
     BARS,
@@ -61,6 +61,7 @@ def config_text(sym: str, targets: str) -> str:
 
 
 def go(tmp_path: Path, sym: str, targets: str, data_dir: Path = FIXTURE_DIR) -> tuple[Path, bool]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cfg = tmp_path / f"{sym}.toml"
     cfg.write_text(config_text(sym, targets))
     res = run_backtest(load_config(cfg), data_dir=data_dir, runs_dir=tmp_path / "runs")
@@ -278,3 +279,15 @@ def test_fills_strictly_after_decision_bar(
 def test_all_run_files_written(g1: tuple[RunData, bool]) -> None:
     for name in RUN_FILES:
         assert (g1[0].run_dir / name).is_file(), name
+
+
+@pytest.mark.parametrize(
+    ("sym", "targets"),
+    [("AAA", "[{AAAUSDT-PERP = 1.0}]"), ("BBB", "[{BBBUSDT-PERP = 1.0}]")],
+)
+def test_determinism_byte_identical(tmp_path: Path, sym: str, targets: str) -> None:
+    a, _ = go(tmp_path / "one", sym, targets)
+    b, _ = go(tmp_path / "two", sym, targets)
+    assert a != b
+    for name in DETERMINISTIC_FILES:
+        assert (a / name).read_bytes() == (b / name).read_bytes(), name
