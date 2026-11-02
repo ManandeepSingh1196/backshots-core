@@ -1,0 +1,101 @@
+{
+  "files": {
+    "binance/perp/funding/AAAUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T08:00:00+00:00",
+      "path": "binance/perp/funding/AAAUSDT.parquet",
+      "rows": 17,
+      "sha256": "4b0685735607419dd9f8d65d150f25064e4fc0e8717f3cfb82101d9b6f26b4dd",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/funding/BBBUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T08:00:00+00:00",
+      "path": "binance/perp/funding/BBBUSDT.parquet",
+      "rows": 17,
+      "sha256": "7b9a79344f4fdb5d2b421e7acaefd7f9d21ee187157a0ab1befcf6f9bf34e480",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/funding/CCCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T08:00:00+00:00",
+      "path": "binance/perp/funding/CCCUSDT.parquet",
+      "rows": 17,
+      "sha256": "9dcc3f131ac2cdaae2373cd992545a51337b3fb056a14f000434714af1b40a96",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/funding/DDDUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T08:00:00+00:00",
+      "path": "binance/perp/funding/DDDUSDT.parquet",
+      "rows": 17,
+      "sha256": "9dcc3f131ac2cdaae2373cd992545a51337b3fb056a14f000434714af1b40a96",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/AAAUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-05T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/AAAUSDT.parquet",
+      "rows": 5,
+      "sha256": "8fecd1d48688e93f6e85c95b1f0d009fae3fa6f13beb22ee5ee6ee09b9304b22",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/BBBUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-05T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/BBBUSDT.parquet",
+      "rows": 5,
+      "sha256": "38c113094304b04cb61aea0fb4dd87b09cf5819cb5e1d1f31128a2a5048e6eec",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/CCCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-05T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/CCCUSDT.parquet",
+      "rows": 5,
+      "sha256": "e8502b3017364235c9c34fec2a76e924b77b448dda6ec3e6790bf14822e40c00",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/DDDUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-05T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/DDDUSDT.parquet",
+      "rows": 5,
+      "sha256": "3fc46f930e0ea99580dadb95035243f6684c5bcab44a78283e9ae0445977dc2e",
+      "sources": [
+        "golden"
+      ]
+    }
+  },
+  "version": 1
+}
