@@ -92,7 +92,7 @@ def run_cmd(
     if holdout:
         console.print(HOLDOUT_WARNING, style="red", markup=False, soft_wrap=True)
     try:
-        result = run_backtest(cfg, data_dir=data_dir, runs_dir=runs_dir)
+        result = run_backtest(cfg, data_dir=data_dir, runs_dir=runs_dir, allow_holdout=holdout)
         data = read_run(result.run_dir)
     except ConfigError as e:
         raise _fail(console, e, _EXIT_USAGE) from e

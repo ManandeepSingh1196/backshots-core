@@ -12,6 +12,8 @@ from typing import Final
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
+from bt.core.margin import split_close
+from bt.core.rounding import QTY_REL_TOL
 from bt.core.types import OrderStatus, Side
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineResult
@@ -179,22 +181,84 @@ def yearly_returns(ts: Sequence[datetime], equity: Sequence[float]) -> list[tupl
     return out
 
 
-def _trade_stats(result: EngineResult) -> tuple[int, int, list[float]]:
+@dataclass(frozen=True, slots=True)
+class TradeReplay:
+    """Chronological replay of a run's fills and liquidations.
+
+    Invariants: `fill_realized[i]` is the realised PnL of the closing part of `result.fills[i]`
+    (0 when it only opens); `pnls` holds one entry per closing fill and per liquidation, in
+    replay order; n_buys and n_sells count fills by side.
+    """
+
+    n_buys: int
+    n_sells: int
+    pnls: tuple[float, ...]
+    fill_realized: tuple[float, ...]
+
+
+def _replay_order(result: EngineResult) -> list[tuple[int, int]]:
+    """(kind, index) of fills (kind 0) and liquidations (kind 1), stably sorted by (ts, rank):
+    liquidation at the open 1, fill 2, liquidation in the range 3."""
+    rows: list[tuple[datetime, int, int, int]] = []
+    for i, f in enumerate(result.fills):
+        rows.append((f.ts, 2, 0, i))
+    for i, liq in enumerate(result.liquidations):
+        rows.append((liq.ts, 1 if liq.phase == "open" else 3, 1, i))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return [(r[2], r[3]) for r in rows]
+
+
+def trade_replay(result: EngineResult) -> TradeReplay:
+    """Replay fills and liquidations in the section 16.8 row order, sign-aware per symbol.
+
+    A fill's closing part realises (price - avg) * closing * sign(held); a flip counts one PnL
+    and opens the rest at the fill price. A liquidation adds one PnL of -margin_lost and resets
+    that symbol to flat."""
     qty: dict[str, float] = {}
     avg: dict[str, float] = {}
-    n_buys = 0
+    n_buys = n_sells = 0
     pnls: list[float] = []
-    for f in result.fills:
-        q = qty.get(f.symbol, 0.0)
+    realized = [0.0] * len(result.fills)
+    for kind, i in _replay_order(result):
+        if kind == 1:
+            liq = result.liquidations[i]
+            pnls.append(-liq.margin_lost)
+            qty[liq.symbol] = 0.0
+            avg[liq.symbol] = 0.0
+            continue
+        f = result.fills[i]
+        held = qty.get(f.symbol, 0.0)
+        entry = avg.get(f.symbol, 0.0)
         if f.side == Side.BUY:
             n_buys += 1
-            avg[f.symbol] = (q * avg.get(f.symbol, 0.0) + f.qty * f.price) / (q + f.qty)
-            qty[f.symbol] = q + f.qty
         else:
-            # A SELL with no prior position (avg=0) cannot happen on spot.
-            pnls.append((f.price - avg.get(f.symbol, 0.0)) * f.qty)
-            qty[f.symbol] = max(q - f.qty, 0.0)
-    return n_buys, len(pnls), pnls
+            n_sells += 1
+        closing, opening = split_close(held, f.side, f.qty)
+        if opening <= QTY_REL_TOL * max(abs(held), f.qty) + math.ulp(held):
+            opening = 0.0  # float dust from rounding is not a new position
+        remaining = held
+        if closing > 0:
+            sign = 1.0 if held > 0 else -1.0
+            realized[i] = (f.price - entry) * closing * sign
+            pnls.append(realized[i])
+            remaining = held - sign * closing
+            if abs(remaining) <= QTY_REL_TOL * max(abs(held), f.qty) + math.ulp(held):
+                remaining = 0.0
+        if opening > 0:
+            new_sign = 1.0 if f.side == Side.BUY else -1.0
+            total = abs(remaining) + opening
+            entry = (abs(remaining) * entry + opening * f.price) / total
+            remaining += new_sign * opening
+        if remaining == 0.0:
+            entry = 0.0
+        qty[f.symbol] = remaining
+        avg[f.symbol] = entry
+    return TradeReplay(n_buys, n_sells, tuple(pnls), tuple(realized))
+
+
+def _trade_stats(result: EngineResult) -> tuple[int, int, list[float]]:
+    rep = trade_replay(result)
+    return rep.n_buys, rep.n_sells, list(rep.pnls)
 
 
 def compute_metrics(
@@ -251,7 +315,7 @@ def compute_metrics(
     m["n_fills"] = float(len(result.fills))
     m["n_buys"] = float(n_buys)
     m["n_sells"] = float(n_sells)
-    m["win_rate"] = float(sum(p > 0 for p in pnls) / n_sells) if pnls else _NAN
+    m["win_rate"] = float(sum(p > 0 for p in pnls) / len(pnls)) if pnls else _NAN
     m["avg_trade_pnl_usdt"] = float(_mean(pnls)) if pnls else _NAN
 
     m["n_orders"] = float(len({r.order.id for r in result.orders}))
@@ -260,6 +324,11 @@ def compute_metrics(
     m["n_skipped"] = float(len(result.skipped))
     m["killed"] = 1.0 if result.killed_at else 0.0
     m["liquidated"] = float(result.liquidated)
+    lost = math.fsum(liq.margin_lost for liq in result.liquidations)
+    m["n_liquidations"] = float(len(result.liquidations))
+    m["liquidation_loss_usdt"] = float(lost)
+    m["liquidation_loss_inr"] = float(lost * inr_per_usdt)
+    m["missing_funding"] = 0.0  # run_backtest overwrites it from the funding data
 
     for key in BENCHMARK_KEYS:  # M4: run_backtest overwrites via analytics/benchmark.py
         m[key] = _NAN

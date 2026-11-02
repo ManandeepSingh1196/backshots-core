@@ -3,17 +3,20 @@
 Every frame has exactly its `*_SCHEMA` columns, in order, even when empty. Timestamps are
 `Datetime("us", "UTC")`; enums are written as their string value.
 
+Row order in `trades_frame`: stable by (ts, rank), see its docstring.
+
 Row order in `orders_frame`: log order (OrderRecord) first, then skipped orders. Within one
 step, engine rejections precede broker NEW records, so row order is NOT intent order.
 """
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 
 import polars as pl
 
-from bt.analytics.metrics import drawdown_series
+from bt.analytics.metrics import drawdown_series, trade_replay
 from bt.core.types import Side
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
@@ -108,31 +111,88 @@ def equity_frame(result: EngineResult, timeframe: Timeframe) -> pl.DataFrame:
     return _frame(cols, EQUITY_SCHEMA)
 
 
+def _liq_rank(phase: str) -> int:
+    return 1 if phase == "open" else 3
+
+
 def trades_frame(result: EngineResult) -> pl.DataFrame:
-    """One row per fill, in order; cash_flow is signed (BUY pays notional + fee)."""
+    """One row per fill, funding payment and liquidation, stably sorted by (ts, rank).
+
+    Rank: funding 0, open-phase liquidation 1, fill 2, range-phase liquidation 3. On spot
+    cash_flow is signed (BUY pays notional + fee); on perps it is the change in wallet cash:
+    a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost."""
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
-    notional = [f.qty * f.price for f in fills]
-    cash_flow = [
-        -(n + f.fee) if f.side == Side.BUY else n - f.fee
-        for f, n in zip(fills, notional, strict=True)
-    ]
-    cols: Mapping[str, Sequence[object]] = {
-        "event": ["fill" for _ in fills],
-        "ts": [f.ts for f in fills],
-        "symbol": [f.symbol for f in fills],
-        "order_id": [f.order_id for f in fills],
-        "side": [f.side.value for f in fills],
-        "qty": [f.qty for f in fills],
-        "price": [f.price for f in fills],
-        "notional": notional,
-        "fee": [f.fee for f in fills],
-        "slippage_cost": [f.slippage_cost for f in fills],
-        "is_maker": [f.is_maker for f in fills],
-        "cash_flow": cash_flow,
-        "tag": [tags.get(f.order_id, "") for f in fills],
-    }
+    realized = trade_replay(result).fill_realized if result.perp else ()
+    rows: list[tuple[datetime, int, dict[str, object]]] = []
+    for fr in result.funding:
+        n = abs(fr.qty) * fr.mark
+        rows.append(
+            (
+                fr.ts,
+                0,
+                _row("funding", fr.ts, fr.symbol, None, Side.BUY if fr.qty > 0 else Side.SELL)
+                | {"qty": abs(fr.qty), "price": fr.mark, "notional": n, "cash_flow": fr.amount}
+                | {"tag": "funding"},
+            )
+        )
+    for liq in result.liquidations:
+        n = abs(liq.qty) * liq.fill_price
+        rows.append(
+            (
+                liq.ts,
+                _liq_rank(liq.phase),
+                _row(
+                    "liquidation",
+                    liq.ts,
+                    liq.symbol,
+                    None,
+                    Side.SELL if liq.qty > 0 else Side.BUY,
+                )
+                | {"qty": abs(liq.qty), "price": liq.fill_price, "notional": n}
+                | {"cash_flow": -liq.margin_lost, "tag": "liquidation"},
+            )
+        )
+    for i, f in enumerate(fills):
+        n = f.qty * f.price
+        if result.perp:
+            flow = realized[i] - f.fee
+        else:
+            flow = -(n + f.fee) if f.side == Side.BUY else n - f.fee
+        rows.append(
+            (
+                f.ts,
+                2,
+                _row("fill", f.ts, f.symbol, f.order_id, f.side)
+                | {"qty": f.qty, "price": f.price, "notional": n, "fee": f.fee}
+                | {"slippage_cost": f.slippage_cost, "is_maker": f.is_maker}
+                | {"cash_flow": flow, "tag": tags.get(f.order_id, "")},
+            )
+        )
+    rows.sort(key=lambda r: (r[0], r[1]))
+    cols: Mapping[str, Sequence[object]] = {k: [r[2][k] for r in rows] for k in TRADES_SCHEMA}
     return _frame(cols, TRADES_SCHEMA)
+
+
+def _row(
+    event: str, ts: datetime, symbol: str, order_id: str | None, side: Side
+) -> dict[str, object]:
+    """A trades row with the non-fill defaults (zero fee and slippage, taker, no tag)."""
+    return {
+        "event": event,
+        "ts": ts,
+        "symbol": symbol,
+        "order_id": order_id,
+        "side": side.value,
+        "qty": 0.0,
+        "price": 0.0,
+        "notional": 0.0,
+        "fee": 0.0,
+        "slippage_cost": 0.0,
+        "is_maker": False,
+        "cash_flow": 0.0,
+        "tag": "",
+    }
 
 
 def orders_frame(result: EngineResult) -> pl.DataFrame:

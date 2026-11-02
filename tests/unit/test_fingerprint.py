@@ -4,18 +4,21 @@ import json
 import pickle
 import shutil
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 from bt.core.errors import DataError, InvariantError
-from bt.core.types import Instrument
+from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog
 from bt.data.feed import ParquetFeed
+from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 from bt.runs.fingerprint import (
     canonical_json,
     data_fingerprint,
+    funding_gaps,
     window_coverage,
 )
 
@@ -158,3 +161,166 @@ def test_pickle_roundtrip() -> None:
     cov = window_coverage(cat, [a, b], "spot", "1d", D(1), D(6))
     for x in (fp, fp.files[0], cov[0]):
         assert pickle.loads(pickle.dumps(x)) == x
+
+
+SPOT_SHA = "05fd098994d2151989d7e5c60ad8092230671d3102db0ba484a04c81451f33d0"  # before T049
+T0 = datetime(2024, 3, 10, tzinfo=UTC)
+
+
+def test_spot_sha256_unchanged_on_golden_m2(root: Path) -> None:
+    cat = Catalog(root)
+    assert data_fingerprint(cat, insts(cat), "spot", "1d").sha256 == SPOT_SHA
+
+
+def _perp(venue: str) -> Instrument:
+    return Instrument(
+        f"{venue}-PERP",
+        venue,
+        InstrumentKind.PERP,
+        venue[:3],
+        "USDT",
+        0.0,
+        0.001,
+        0.0,
+        0.01,
+        0.0004,
+        0.0002,
+        20.0,
+        0.025,
+    )
+
+
+def _bars(days: int) -> pl.DataFrame:
+    n = days
+    return pl.DataFrame(
+        {
+            "ts": [D(1 + i) for i in range(n)],
+            "open": [100.0] * n,
+            "high": [101.0] * n,
+            "low": [99.0] * n,
+            "close": [100.0] * n,
+            "volume": [10.0] * n,
+            "quote_volume": [1000.0] * n,
+            "trades": [5] * n,
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+
+
+def _funding(times: list[datetime]) -> pl.DataFrame:
+    n = len(times)
+    return pl.DataFrame(
+        {"ts": times, "rate": [0.0001] * n, "mark_price": [100.0] * n},
+        schema=dict(FUNDING_SCHEMA),
+    )
+
+
+def _every8h(first: datetime, n: int, skip: tuple[int, ...] = ()) -> list[datetime]:
+    return [first + timedelta(hours=8 * i) for i in range(n) if i not in skip]
+
+
+@pytest.fixture
+def perp_cat(tmp_path: Path) -> Catalog:
+    cat = Catalog(tmp_path / "perp")
+    aaa, bbb = _perp("AAAUSDT"), _perp("BBBUSDT")
+    cat.write_klines("perp", "1d", "AAAUSDT", _bars(5), (), {}, T0)
+    cat.write_klines("perp", "1d", "BBBUSDT", _bars(5), (), {}, T0)
+    cat.write_funding("AAAUSDT", _funding(_every8h(D(1), 15, skip=(6,))), (), {}, T0)
+    cat.write_funding("BBBUSDT", _funding(_every8h(D(1), 15)), (), {}, T0)
+    cat.write_instruments([aaa, bbb], T0)
+    return cat
+
+
+def test_perp_fingerprint_covers_klines_and_funding(perp_cat: Catalog) -> None:
+    a, b = insts(perp_cat)
+    fp = data_fingerprint(perp_cat, [a, b], "perp", "1d")
+    assert [f.path for f in fp.files] == [
+        "binance/perp/funding/AAAUSDT.parquet",
+        "binance/perp/funding/BBBUSDT.parquet",
+        "binance/perp/klines/1d/AAAUSDT.parquet",
+        "binance/perp/klines/1d/BBBUSDT.parquet",
+    ]
+
+
+def test_perp_funding_edit_raises(perp_cat: Catalog) -> None:
+    a, b = insts(perp_cat)
+    path = perp_cat.funding_path("AAAUSDT")
+    path.write_bytes(path.read_bytes() + b"x")
+    with pytest.raises(DataError, match="funding/AAAUSDT"):
+        data_fingerprint(perp_cat, [a, b], "perp", "1d")
+
+
+def test_spot_benchmark_on_perp_run_hashes_spot_path(perp_cat: Catalog) -> None:
+    a, _ = insts(perp_cat)
+    btc = Instrument(
+        "BTCUSDT",
+        "BTCUSDT",
+        InstrumentKind.SPOT,
+        "BTC",
+        "USDT",
+        0.0,
+        0.001,
+        0.0,
+        0.01,
+        0.001,
+        0.001,
+        1.0,
+    )
+    perp_cat.write_klines("spot", "1d", "BTCUSDT", _bars(5), (), {}, T0)
+    fp = data_fingerprint(perp_cat, [a, btc], "perp", "1d")
+    paths = [f.path for f in fp.files]
+    assert "binance/spot/klines/1d/BTCUSDT.parquet" in paths
+    assert "binance/perp/klines/1d/BTCUSDT.parquet" not in paths
+    assert "binance/perp/klines/1d/AAAUSDT.parquet" in paths
+
+
+def test_funding_gaps_inner_and_spot(perp_cat: Catalog, root: Path) -> None:
+    a, b = insts(perp_cat)
+    out = funding_gaps(perp_cat, [a, b], D(1), D(6))
+    assert out == (("AAAUSDT-PERP", 1),)
+    spot_cat = Catalog(root)
+    assert funding_gaps(spot_cat, insts(spot_cat), D(1), D(6)) == ()
+
+
+def _single(tmp_path: Path, times: list[datetime]) -> tuple[Catalog, Instrument]:
+    cat = Catalog(tmp_path / "one")
+    cat.write_funding("AAAUSDT", _funding(times), (), {}, T0)
+    return cat, _perp("AAAUSDT")
+
+
+def test_funding_gaps_head(tmp_path: Path) -> None:
+    cat, a = _single(
+        tmp_path,
+        _every8h(
+            D(
+                1,
+            )
+            + timedelta(hours=16),
+            6,
+        ),
+    )
+    assert funding_gaps(cat, [a], D(1), D(3)) == (("AAAUSDT-PERP", 2),)
+
+
+def test_funding_gaps_tail(tmp_path: Path) -> None:
+    # window of 2 days: events end at end - 24h -> tail 3 - 1 = 2
+    cat, a = _single(tmp_path, _every8h(D(1), 4))  # last event D(2)
+    assert funding_gaps(cat, [a], D(1), D(3)) == (("AAAUSDT-PERP", 2),)
+    # last event at end - 8h -> tail 0
+    cat2, a2 = _single(tmp_path / "x", _every8h(D(1), 6))  # last event D(2) + 16h
+    assert funding_gaps(cat2, [a2], D(1), D(3)) == ()
+
+
+def test_funding_gaps_no_events_in_window(tmp_path: Path) -> None:
+    cat, a = _single(tmp_path, _every8h(D(10), 4))
+    assert funding_gaps(cat, [a], D(1), D(2)) == (("AAAUSDT-PERP", 3),)
+
+
+def test_funding_gaps_invalid_data_raises(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "bad")
+    times = _every8h(D(1), 4)
+    path = cat.funding_path("AAAUSDT")
+    path.parent.mkdir(parents=True)
+    _funding([times[0], times[2], times[1], times[3]]).write_parquet(path)
+    with pytest.raises(DataError, match="funding data invalid"):
+        funding_gaps(cat, [_perp("AAAUSDT")], D(1), D(3))

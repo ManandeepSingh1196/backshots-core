@@ -4,16 +4,26 @@ import math
 import pickle
 import socket
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 import bt.engine.backtest as bt_backtest
-from bt.core.errors import ConfigError, DataError, EngineError, PortfolioError, StrategyError
+from bt.core.errors import (
+    BtError,
+    ConfigError,
+    DataError,
+    DataSplitError,
+    PortfolioError,
+    StrategyError,
+)
 from bt.core.events import EventLog
-from bt.core.types import Instrument
+from bt.core.types import Instrument, InstrumentKind
+from bt.data.catalog import Catalog
 from bt.data.feed import DataFeed
+from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 from bt.engine.backtest import RunResult, run_backtest
 from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.broker import BacktestBroker
@@ -84,7 +94,6 @@ def test_warmup_feeds_history_before_start(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("c", "exc", "match"),
     [
-        (cfg(kind="perp"), EngineError, "perps"),
         (cfg(costs={"tax": {"model": "india_vda"}}), ConfigError, "india_vda"),
         (cfg(symbols=("AAAUSDT", "CCCUSDT")), DataError, "CCCUSDT"),
         (cfg(strategy="no_such_strategy"), StrategyError, "no_such_strategy"),
@@ -340,3 +349,158 @@ def test_benchmark_deterministic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     a = run_backtest(cfg(), data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
     b = run_backtest(cfg(), data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
     assert (a.run_dir / "metrics.json").read_bytes() == (b.run_dir / "metrics.json").read_bytes()
+
+
+# ---- perps and the holdout guard (T049) ----
+
+T_INGEST = datetime(2024, 2, 1, tzinfo=UTC)
+AAA_CLOSES = (100.0, 108.0, 110.0, 112.0, 114.0)
+AAA_OPENS = (100.0, 102.0, 108.0, 111.0, 113.0)
+
+
+def _perp_inst(max_leverage: float = 20.0, mmr: float = 0.025) -> Instrument:
+    return Instrument(
+        "AAAUSDT-PERP",
+        "AAAUSDT",
+        InstrumentKind.PERP,
+        "AAA",
+        "USDT",
+        0.0,
+        0.001,
+        0.0,
+        0.01,
+        0.0004,
+        0.0002,
+        max_leverage,
+        mmr,
+    )
+
+
+def _perp_catalog(root: Path, inst: Instrument | None = None) -> Path:
+    cat = Catalog(root)
+    n = len(AAA_CLOSES)
+    bars = pl.DataFrame(
+        {
+            "ts": [datetime(2024, 1, 1 + i, tzinfo=UTC) for i in range(n)],
+            "open": list(AAA_OPENS),
+            "high": [max(o, c) + 3.0 for o, c in zip(AAA_OPENS, AAA_CLOSES, strict=True)],
+            "low": [min(o, c) - 3.0 for o, c in zip(AAA_OPENS, AAA_CLOSES, strict=True)],
+            "close": list(AAA_CLOSES),
+            "volume": [10.0] * n,
+            "quote_volume": [1000.0] * n,
+            "trades": [1] * n,
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    cat.write_klines("perp", "1d", "AAAUSDT", bars, (), {}, T_INGEST)
+    times = [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(hours=8 * i) for i in range(15)]
+    fund = pl.DataFrame(
+        {"ts": times, "rate": [0.0001] * 15, "mark_price": [100.0] * 15},
+        schema=dict(FUNDING_SCHEMA),
+    )
+    cat.write_funding("AAAUSDT", fund, (), {}, T_INGEST)
+    cat.write_instruments([inst or _perp_inst()], T_INGEST)
+    return root
+
+
+def perp_cfg(engine: dict[str, object] | None = None) -> RunConfig:
+    return cfg(kind="perp", engine=engine, params={"buys": {"AAAUSDT-PERP": 5.0}})
+
+
+def test_perp_run_funding_hand_computed(tmp_path: Path) -> None:
+    from bt.runs.reader import read_run
+
+    root = _perp_catalog(tmp_path / "data")
+    res = run_backtest(perp_cfg(), data_dir=root, runs_dir=tmp_path / "runs")
+    data = read_run(res.run_dir)
+    # BUY 5 fills at the day-2 open. Events from day 2 08:00 to day 5 16:00 are paid on the
+    # last mark: 3 @ 108 (day-2 close), 3 @ 110, 3 @ 112, then the 2 trailing events @ 114.
+    rows = data.trades.filter(data.trades["event"] == "funding")
+    assert rows.height == 11
+    expected = 5.0 * 0.0001 * (3 * 108 + 3 * 110 + 3 * 112 + 2 * 114)
+    assert rows["cash_flow"].sum() == pytest.approx(-expected, abs=1e-9)
+    assert data.metrics["cost_funding_usdt"] == pytest.approx(expected, abs=1e-9)
+    assert data.metrics["missing_funding"] == pytest.approx(0.0, abs=1e-12)
+    assert res.liquidated is False
+    assert "Perps: isolated 2x, maint 2.5%, liquidation at bar extremes of trade prices" in (
+        data.report
+    )
+
+
+@pytest.mark.parametrize(
+    ("inst", "match"),
+    [
+        (_perp_inst(max_leverage=1.0), "bt data instruments"),
+        (_perp_inst(mmr=0.5), "maint"),
+        (_perp_inst(mmr=0.0), "bt data instruments"),
+    ],
+)
+def test_perp_margin_gates(tmp_path: Path, inst: Instrument, match: str) -> None:
+    root = _perp_catalog(tmp_path / "data", inst)
+    with pytest.raises(ConfigError, match=match) as ei:
+        run_backtest(perp_cfg(), data_dir=root, runs_dir=tmp_path / "runs")
+    assert "AAAUSDT-PERP" in str(ei.value)
+    assert visible(tmp_path / "runs") == []
+
+
+def test_perp_leverage_reaches_portfolio_only_on_perps(tmp_path: Path, spy: _Spy) -> None:
+    root = _perp_catalog(tmp_path / "data")
+    run_backtest(perp_cfg({"perp_leverage": 1.5}), data_dir=root, runs_dir=tmp_path / "r1")
+    assert spy.pf is not None
+    assert spy.pf.margin_leverage == pytest.approx(1.5, abs=1e-12)
+    c = cfg(engine={"perp_leverage": 1.5})
+    run_backtest(c, data_dir=FIXTURE_DIR, runs_dir=tmp_path / "r2")
+    assert spy.pf is not None
+    assert spy.pf.margin_leverage == pytest.approx(1.0, abs=1e-12)
+
+
+def test_holdout_end_raises_before_any_io(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    c = cfg(run={"end": "2026-01-01"})
+    with pytest.raises(DataSplitError):
+        run_backtest(c, data_dir=tmp_path / "missing", runs_dir=runs)
+    assert not runs.exists()
+
+
+@pytest.mark.parametrize(("end", "allow"), [("2025-12-31", False), ("2026-01-01", True)])
+def test_holdout_guard_passes(tmp_path: Path, end: str, allow: bool) -> None:
+    c = cfg(run={"end": end})
+    with pytest.raises(BtError) as ei:
+        run_backtest(
+            c, data_dir=tmp_path / "missing", runs_dir=tmp_path / "runs", allow_holdout=allow
+        )
+    assert not isinstance(ei.value, DataSplitError)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_cli_passes_holdout_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool
+) -> None:
+    from typer.testing import CliRunner
+
+    import bt.cli.run as cli_run
+    from bt.cli.main import app
+
+    seen: list[bool] = []
+
+    def fake(config: RunConfig, **kwargs: object) -> RunResult:
+        seen.append(bool(kwargs["allow_holdout"]))
+        raise ConfigError("stop here")
+
+    monkeypatch.setattr(cli_run, "run_backtest", fake)
+    args = [
+        "run",
+        "test_buy_once",
+        "--set",
+        "run.start=2025-01-01",
+        "--set",
+        "run.end=2026-01-02" if flag else "run.end=2025-06-01",
+        "--set",
+        "universe.symbols=['AAAUSDT']",
+        "--runs-dir",
+        str(tmp_path / "runs"),
+        "--data-dir",
+        str(tmp_path / "data"),
+    ]
+    CliRunner().invoke(app, [*args, "--holdout"] if flag else args)
+    assert seen == [flag]

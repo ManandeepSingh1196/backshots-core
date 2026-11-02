@@ -10,13 +10,14 @@ from bt.analytics.metrics import (
     BENCHMARK_KEYS,
     PERIODS_PER_YEAR,
     CurveStats,
+    _trade_stats,  # pyright: ignore[reportPrivateUsage]
     compute_metrics,
     curve_stats,
     drawdown_series,
     yearly_returns,
 )
 from bt.core.errors import InvariantError
-from bt.core.events import EquitySnapshot, OrderRecord, SkippedOrder
+from bt.core.events import EquitySnapshot, LiquidationRecord, OrderRecord, SkippedOrder
 from bt.core.types import Fill, Order, OrderStatus, Side
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineResult
@@ -287,6 +288,7 @@ _EXPECTED_KEYS = (
     | {"n_fills", "n_buys", "n_sells", "win_rate", "avg_trade_pnl_usdt"}
     | {"n_orders", "n_rejected", "n_canceled", "n_skipped"}
     | {"killed", "liquidated"}
+    | {"n_liquidations", "liquidation_loss_usdt", "liquidation_loss_inr", "missing_funding"}
     | {
         "benchmark_total_return",
         "benchmark_cagr",
@@ -325,3 +327,118 @@ def test_purity_and_pickle() -> None:
 def test_timeframe_type_is_literal() -> None:
     tf: Timeframe = "4h"
     assert tf in PERIODS_PER_YEAR
+
+
+# ---- perps (T049): sign-aware replay, funding and liquidation metrics ----
+
+
+def _pfill(oid: str, day: int, side: Side, qty: float, price: float, sym: str = "AAA-PERP") -> Fill:
+    return Fill(oid, sym, D1 + timedelta(days=day), side, qty, price, 0.0, 0.0, False)
+
+
+def _liq(
+    day: int, qty: float, lost: float, phase: str = "range", sym: str = "AAA-PERP"
+) -> LiquidationRecord:
+    return LiquidationRecord(
+        D1 + timedelta(days=day),
+        sym,
+        qty,
+        100.0,
+        50.0,
+        49.0,
+        100.0 - lost / abs(qty) * (1 if qty > 0 else -1),
+        lost,
+        "open" if phase == "open" else "range",
+    )
+
+
+def _perp_result(
+    fills: tuple[Fill, ...],
+    liqs: tuple[LiquidationRecord, ...] = (),
+    funding_paid: float = 0.0,
+) -> EngineResult:
+    snaps = tuple(
+        EquitySnapshot(
+            ts=D1 + timedelta(days=i),
+            equity=1000.0,
+            cash=1000.0,
+            gross_exposure=0.0,
+            net_exposure=0.0,
+            realized_pnl=0.0,
+            fees_paid=0.0,
+            slippage_paid=0.0,
+            funding_paid=funding_paid if i == 3 else 0.0,
+        )
+        for i in range(4)
+    )
+    return EngineResult(
+        snaps, fills, (), (), (), (), None, bool(liqs), liquidations=liqs, perp=True
+    )
+
+
+def test_trade_stats_short_round_trip() -> None:
+    r = _perp_result((_pfill("a", 0, Side.SELL, 5.0, 99.9), _pfill("b", 1, Side.BUY, 5.0, 103.103)))
+    n_buys, n_sells, pnls = _trade_stats(r)
+    assert (n_buys, n_sells) == (1, 1)
+    assert pnls == pytest.approx([-16.015], abs=1e-9)
+
+
+def test_trade_stats_flip() -> None:
+    r = _perp_result(
+        (
+            _pfill("a", 0, Side.BUY, 1.0, 100.0),
+            _pfill("b", 1, Side.SELL, 3.0, 110.0),
+            _pfill("c", 2, Side.BUY, 2.0, 105.0),
+        )
+    )
+    _, _, pnls = _trade_stats(r)
+    # flip: +10 on the long, then the short 2 @ 110 is covered @ 105: +10
+    assert pnls == pytest.approx([10.0, 10.0], abs=1e-9)
+
+
+def test_reentry_after_liquidation_resets_average() -> None:
+    r = _perp_result(
+        (
+            _pfill("a", 0, Side.BUY, 10.0, 100.0),
+            _pfill("b", 2, Side.BUY, 5.0, 60.0),
+            _pfill("c", 3, Side.SELL, 5.0, 70.0),
+        ),
+        (_liq(1, 10.0, 500.0),),
+    )
+    _, _, pnls = _trade_stats(r)
+    assert pnls == pytest.approx([-500.0, 50.0], abs=1e-9)
+    m = compute_metrics(r, "1d", 1000.0, 85.0)
+    assert m["win_rate"] == pytest.approx(0.5, abs=1e-12)
+
+
+def test_liquidation_without_sell() -> None:
+    r = _perp_result((_pfill("a", 0, Side.BUY, 10.0, 100.0),), (_liq(1, 10.0, 499.5),))
+    n_buys, n_sells, pnls = _trade_stats(r)
+    assert (n_buys, n_sells, len(pnls)) == (1, 0, 1)
+    m = compute_metrics(r, "1d", 1000.0, 85.0)
+    assert m["win_rate"] == pytest.approx(0.0, abs=1e-12)
+    assert m["n_liquidations"] == 1.0
+    assert m["liquidation_loss_usdt"] == pytest.approx(499.5, abs=1e-9)
+    assert m["liquidation_loss_inr"] == pytest.approx(42457.5, abs=1e-6)
+    assert m["cost_total_usdt"] == pytest.approx(0.0, abs=1e-12)  # a loss, not a cost
+    assert m["missing_funding"] == 0.0
+
+
+def test_funding_cost_net_and_negative() -> None:
+    m = compute_metrics(_perp_result((), funding_paid=1.368), "1d", 1000.0, 85.0)
+    assert m["cost_funding_usdt"] == pytest.approx(1.368, abs=1e-12)
+    assert m["cost_funding_frac"] == pytest.approx(0.001368, abs=1e-12)
+    assert m["cost_total_usdt"] == pytest.approx(1.368, abs=1e-12)
+    m2 = compute_metrics(_perp_result((), funding_paid=-0.684), "1d", 1000.0, 85.0)
+    assert m2["cost_funding_usdt"] == pytest.approx(-0.684, abs=1e-12)
+    assert m2["cost_total_usdt"] == pytest.approx(-0.684, abs=1e-12)
+
+
+def test_liquidation_orders_in_replay_by_phase() -> None:
+    # open-phase liquidation precedes a same-ts fill; a range-phase one follows it
+    fills = (_pfill("a", 0, Side.BUY, 10.0, 100.0), _pfill("b", 1, Side.BUY, 5.0, 60.0))
+    r = _perp_result(fills, (_liq(1, 10.0, 500.0, "open"),))
+    assert _trade_stats(r)[2] == pytest.approx([-500.0], abs=1e-9)
+    r2 = _perp_result(fills, (_liq(1, 10.0, 500.0, "range"),))
+    # range liquidation after the day-1 BUY: the replay is flat afterwards either way
+    assert _trade_stats(r2)[2] == pytest.approx([-500.0], abs=1e-9)

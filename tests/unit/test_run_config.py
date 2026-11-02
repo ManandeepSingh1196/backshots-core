@@ -239,6 +239,10 @@ def _bad(tmp_path: Path, text: str, overrides: list[str] | None = None) -> None:
         ["engine.gap_buffer=true"],
         ["engine.gap_buffer=nan"],
         ["engine.gap_buffer_x=0.1"],
+        ["engine.perp_leverage=0.5"],
+        ["engine.perp_leverage=2.01"],
+        ["engine.perp_leverage=true"],
+        ["engine.perp_leverage=nan"],
         ["params.d=2024-01-01"],
         ["params.x=nan"],
         ["params.x=[1,inf]"],
@@ -387,6 +391,7 @@ order_ttl_bars = 3
 global_max_leverage = 2.0
 max_drawdown_kill = 0.4
 gap_buffer = 0.005
+perp_leverage = 2.0
 """
 
 
@@ -425,3 +430,13 @@ def test_gap_buffer_default_and_round_trip(tmp_path: Path) -> None:
     back = RunConfig.model_validate(tomllib.loads(config_to_toml(c2)))
     assert back.engine.gap_buffer == pytest.approx(0.01, abs=1e-12)
     assert back == c2
+
+
+def test_perp_leverage_default_and_round_trip(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL)
+    assert c.engine.perp_leverage == pytest.approx(2.0, abs=1e-12)
+    for v in ("1.0", "2.0"):
+        c2 = _load(tmp_path, MINIMAL, [f"engine.perp_leverage={v}"])
+        assert c2.engine.perp_leverage == pytest.approx(float(v), abs=1e-12)
+        back = RunConfig.model_validate(tomllib.loads(config_to_toml(c2)))
+        assert back == c2
