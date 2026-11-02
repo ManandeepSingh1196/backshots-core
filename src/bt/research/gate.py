@@ -27,7 +27,7 @@ class GateThresholds:
 
 
 GATE_THRESHOLDS: Final = GateThresholds()
-GATE_THRESHOLDS_CONFIRMED: Final = False  # DESIGN §13 open question
+GATE_THRESHOLDS_CONFIRMED: Final = True  # user confirmed DESIGN §8 as written, 2026-11-02
 
 GATE_TAX_MODELS: Final[tuple[str, ...]] = ("india_vda",)
 
