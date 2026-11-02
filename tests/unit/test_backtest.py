@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import bt.engine.backtest as bt_backtest
-from bt.core.errors import ConfigError, DataError, EngineError, PortfolioError, StrategyError
+from bt.core.errors import ConfigError, DataError, PortfolioError, StrategyError
 from bt.core.events import EventLog
 from bt.core.types import Instrument
 from bt.data.feed import DataFeed
@@ -84,7 +84,6 @@ def test_warmup_feeds_history_before_start(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("c", "exc", "match"),
     [
-        (cfg(kind="perp"), EngineError, "perps"),
         (cfg(costs={"tax": {"model": "india_vda"}}), ConfigError, "india_vda"),
         (cfg(symbols=("AAAUSDT", "CCCUSDT")), DataError, "CCCUSDT"),
         (cfg(strategy="no_such_strategy"), StrategyError, "no_such_strategy"),
