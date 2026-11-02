@@ -195,8 +195,7 @@ class _ReservingView:
         p = self._price(order)
         run = self._run(order.symbol)
         closing, opening = split_close(run.qty, order.side, order.qty)
-        if closing > 0:
-            self._closes[order.id] = (closing, run.qty, run.avg_entry, run.posted)
+        self._closes[order.id] = (closing, run.qty, run.avg_entry, run.posted)
         lev = self._base.margin_leverage
         self._cash += opening * p / lev + order.qty * p * rate
         _advance(run, order.side, order.qty, p, lev)
@@ -210,9 +209,7 @@ class _ReservingView:
         if self._perp:
             snap = self._closes.get(order.id)
             if snap is None:
-                run = self._run(order.symbol)
-                closing, _ = split_close(run.qty, order.side, order.qty)
-                snap = (closing, run.qty, run.avg_entry, run.posted)
+                raise EngineError(f"credit_sale: order {order.id} was never reserved")
             closing, held, avg_entry, posted = snap
             if closing <= 0:
                 return
@@ -328,6 +325,62 @@ def _market_sells(
     return orders
 
 
+def _submit_kill(
+    ts: datetime,
+    portfolio: Portfolio,
+    broker: BacktestBroker,
+    log: EventLog,
+    inst_by_sym: Mapping[str, Instrument],
+    last_close: Mapping[str, float],
+    seen: set[str],
+    kill_ids: dict[str, str],
+    perp: bool,
+    only: set[str] | None,
+) -> None:
+    """Submit the close-out orders of the kill switch (for `only` symbols, when given).
+
+    Perp kill orders skip validation: a dust position below min_qty must still be closable,
+    and the broker's perp fill path has no size floor.
+    """
+    view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
+    accepted: list[Order] = []
+    for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", perp=perp):
+        if only is not None and order.symbol not in only:
+            continue
+        seen.add(order.id)
+        kill_ids[order.symbol] = order.id
+        if not perp:
+            ack = validate_order(order, inst_by_sym[order.symbol], last_close[order.symbol], view)
+            if ack.status == OrderStatus.REJECTED:
+                log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
+                continue
+        view.reserve(order)
+        accepted.append(order)
+    broker.submit(accepted)
+
+
+def _lapsed_kills(
+    portfolio: Portfolio, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
+) -> set[str]:
+    """Symbols still held, with no open order, whose last kill order expired (ttl_expired)."""
+    held = {sym for sym in portfolio.positions() if sym in kill_ids}
+    if not held:
+        return set()
+    held -= {o.symbol for o in broker.open_orders()}
+    if not held:
+        return set()
+    last: dict[str, OrderRecord] = {}
+    for rec in log.orders():
+        last[rec.order.id] = rec
+    return {
+        sym
+        for sym in held
+        if (r := last.get(kill_ids[sym])) is not None
+        and r.status == OrderStatus.CANCELED
+        and r.reason == "ttl_expired"
+    }
+
+
 def _liquidation_pass(
     step_bars: Mapping[str, Bar],
     ts: datetime,
@@ -379,6 +432,7 @@ def run_engine(
     inst_by_sym = {i.symbol: i for i in instruments}
     peak = portfolio.equity
     killed_at: datetime | None = None
+    kill_ids: dict[str, str] = {}
     seen: set[str] = set()
     last_close: dict[str, float] = {}
     ready = False
@@ -420,19 +474,25 @@ def run_engine(
                     )
                 )
                 broker.cancel_all("kill_switch")
-                view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
-                accepted: list[Order] = []
-                for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", perp=perp):
-                    seen.add(order.id)
-                    ack = validate_order(
-                        order, inst_by_sym[order.symbol], last_close[order.symbol], view
-                    )
-                    if ack.status == OrderStatus.REJECTED:
-                        log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
-                    else:
-                        view.reserve(order)
-                        accepted.append(order)
-                broker.submit(accepted)
+                _submit_kill(
+                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, perp, None
+                )
+        elif killed_at is not None:
+            # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
+            lapsed = _lapsed_kills(portfolio, broker, log, kill_ids)
+            if lapsed:
+                _submit_kill(
+                    ts,
+                    portfolio,
+                    broker,
+                    log,
+                    inst_by_sym,
+                    last_close,
+                    seen,
+                    kill_ids,
+                    perp,
+                    lapsed,
+                )
 
         if killed_at is None:
             if not started:
