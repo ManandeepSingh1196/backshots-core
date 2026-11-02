@@ -264,16 +264,59 @@ def test_g5_gap_through_at_open(g5: RunData) -> None:
     assert row["reduce_only"] is True
 
 
+# G3 with a re-entry after the liquidation: targets [1, 1, 1], d3 decides after the wipe-out.
+#   d3 close equity 498.9995, mark 60, flat. add = 498.9995; budget = 498.9995
+#   need = 498.9995 * (.5 + .0005) * 1.001 = 250.0 (rounded), so k = 1 and gross cap is slack.
+#   qty = floor(498.9995 / 60 / .001) * .001 = floor(8316.66) * .001 = 8.316
+#   d4 fill at 60 * 1.001 = 60.06, notional 499.45896, fee .24972948, cash 498.74977052
+#   d4 equity (mark 61) = 498.74977052 + 8.316 * (61 - 60.06) = 506.56681052
+#   d5 close-out at 61 * .999 = 60.939: pnl 8.316 * (60.939 - 60.06) = 7.309764,
+#   fee 8.316 * 60.939 * .0005 = .253384362
+#   final = 498.74977052 + 7.309764 - .253384362 = 505.80615016
+@pytest.fixture(scope="module")
+def g3_reentry(tmp_path_factory: pytest.TempPathFactory) -> RunData:
+    p = tmp_path_factory.mktemp("g3b")
+    return read_run(
+        go(p, "BBB", "[{BBBUSDT-PERP = 1.0}, {BBBUSDT-PERP = 1.0}, {BBBUSDT-PERP = 1.0}]")[0]
+    )
+
+
+def test_g3_reentry_after_liquidation(g3_reentry: RunData) -> None:
+    d = g3_reentry
+    assert d.equity["equity_after_tax"].to_list() == pytest.approx(
+        [1000.0, 998.4995, 498.9995, 506.56681052, 505.80615016], abs=TOL
+    )
+    fills = kind(d.trades, "fill")
+    assert fills.height == 3  # first entry, re-entry, close-out
+    assert kind(d.trades, "liquidation").height == 1
+    re_entry = fills.row(1, named=True)
+    assert re_entry["ts"] == day(4)
+    assert re_entry["qty"] == pytest.approx(8.316, abs=TOL)
+    assert re_entry["price"] == pytest.approx(60.06, abs=TOL)
+
+
 # Other checks.
 def test_fills_strictly_after_decision_bar(
-    g1: tuple[RunData, bool], g2: tuple[RunData, bool]
+    g1: tuple[RunData, bool],
+    g2: tuple[RunData, bool],
+    g3: tuple[RunData, bool, Path],
+    g4: RunData,
+    g5: RunData,
+    g3_reentry: RunData,
 ) -> None:
-    for d, _ in (g1, g2):
+    runs = [g1[0], g2[0], g3[0], g4, g5, g3_reentry]
+    checked = 0
+    for d in runs:
         submitted = d.orders.group_by("order_id").agg(pl.col("ts").min().alias("decided"))
         fills = kind(d.trades, "fill").join(submitted, on="order_id")
+        assert fills.height == kind(d.trades, "fill").height
         opening = fills.filter(pl.col("tag") != "close_at_end")
-        assert opening.height == 1
         assert (opening["ts"] > opening["decided"]).all()
+        checked += opening.height
+        # the close-out is engine-made at the last bar's close, not a strategy decision
+        closing = fills.filter(pl.col("tag") == "close_at_end")
+        assert (closing["ts"] == day(5)).all()
+    assert checked == 1 + 1 + 1 + 1 + 1 + 2
 
 
 def test_all_run_files_written(g1: tuple[RunData, bool]) -> None:
