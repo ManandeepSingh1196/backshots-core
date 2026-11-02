@@ -1,7 +1,7 @@
 """run_backtest: RunConfig -> components -> M2 engine -> run directory (DESIGN sections 3, 6, 9)."""
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -15,7 +15,7 @@ from bt.analytics.benchmark import (
 )
 from bt.analytics.metrics import compute_metrics
 from bt.analytics.report import render_report
-from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
+from bt.core.errors import ConfigError, DataError, InvariantError
 from bt.core.events import EventLog
 from bt.core.types import Instrument
 from bt.data.catalog import Catalog
@@ -26,8 +26,14 @@ from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.portfolio import Portfolio
+from bt.research.splits import check_window
 from bt.runs.config import RunConfig, resolve_config
-from bt.runs.fingerprint import canonical_json, data_fingerprint, window_coverage
+from bt.runs.fingerprint import (
+    canonical_json,
+    data_fingerprint,
+    funding_gaps,
+    window_coverage,
+)
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
 from bt.runs.meta import RunMeta, git_info, package_versions
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
@@ -70,18 +76,44 @@ def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
     return None
 
 
+def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
+    """ConfigError when perp_leverage does not fit an instrument (INTERFACES 16.1)."""
+    for i in insts:
+        if leverage > i.max_leverage:
+            raise ConfigError(
+                f"{i.symbol}: perp_leverage {leverage:g} exceeds max_leverage "
+                f"{i.max_leverage:g}; run `bt data instruments` to refresh the snapshot, "
+                "or lower engine.perp_leverage"
+            )
+        if leverage * i.maint_margin_rate >= 1.0:
+            raise ConfigError(
+                f"{i.symbol}: perp_leverage {leverage:g} x maint_margin_rate "
+                f"{i.maint_margin_rate:g} is >= 1; run `bt data instruments` to refresh "
+                "the snapshot, or lower engine.perp_leverage"
+            )
+
+
 def run_backtest(
-    config: RunConfig, *, data_dir: Path = Path("data"), runs_dir: Path = Path("runs")
+    config: RunConfig,
+    *,
+    data_dir: Path = Path("data"),
+    runs_dir: Path = Path("runs"),
+    allow_holdout: bool = False,
 ) -> RunResult:
-    """Run one backtest and write its run directory; BtErrors propagate, nothing is written then."""
+    """Run one backtest and write its run directory; BtErrors propagate, nothing is written then.
+
+    The window is checked against the data split before any data is read: it may not reach the
+    holdout set unless `allow_holdout` is True."""
     cfg = resolve_config(config)
-    if cfg.universe.kind == "perp":
-        raise EngineError("perps arrive in M6")
+    check_window(cfg.run.start, cfg.run.end, "holdout" if allow_holdout else "validation")
     if cfg.costs.tax.model != "none":
         raise ConfigError('india_vda tax arrives in M8; use tax = { model = "none" }')
 
     catalog = Catalog(data_dir)
     insts = _select_instruments(catalog, cfg)
+    perp = cfg.universe.kind == "perp"
+    if perp:
+        _check_perp_margin(insts, cfg.engine.perp_leverage)
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy)
@@ -102,7 +134,7 @@ def run_backtest(
 
     initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
     log = EventLog()
-    pf = Portfolio(initial, insts)
+    pf = Portfolio(initial, insts, margin_leverage=cfg.engine.perp_leverage if perp else 1.0)
     broker = BrokerSim(
         insts,
         VenueFees(),
@@ -152,6 +184,11 @@ def run_backtest(
                 raise DataError(f"benchmark {BENCHMARK_SYMBOL}: {exc}") from exc
     cov = window_coverage(catalog, insts, market, tf, start, end)
     metrics["missing_bars"] = float(sum(c.missing for c in cov))
+    if perp:
+        metrics["missing_funding"] = float(
+            sum(n for _, n in funding_gaps(catalog, insts, start, end))
+        )
+        metrics["maint_margin_rate"] = max(i.maint_margin_rate for i in insts)
 
     finished_at = _utcnow()
     # The repo root is the current directory; git state is provenance only, not part of the hash.
