@@ -362,9 +362,10 @@ def test_wiring_errors() -> None:
         go((AAA,), (AAA, BBB))
     with pytest.raises(EngineError):
         go((AAA,), (replace(AAA, min_notional=10.0),))
-    perp = replace(AAA, kind=InstrumentKind.PERP)
+    # M6: perps run now (see test_engine_perps.py); only a mix of kinds is a wiring error.
+    perp = replace(BBB, kind=InstrumentKind.PERP)
     with pytest.raises(EngineError):
-        go((perp,), (perp,))
+        go((AAA, perp), (AAA, perp))
     with pytest.raises(EngineError):
         run_engine(Hooked((AAA,), {}), MemoryFeed((AAA,), []), broker, pf, log, cfg)
     for bad in (0.0, 1.5, float("nan")):
