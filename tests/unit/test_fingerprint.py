@@ -314,3 +314,13 @@ def test_funding_gaps_tail(tmp_path: Path) -> None:
 def test_funding_gaps_no_events_in_window(tmp_path: Path) -> None:
     cat, a = _single(tmp_path, _every8h(D(10), 4))
     assert funding_gaps(cat, [a], D(1), D(2)) == (("AAAUSDT-PERP", 3),)
+
+
+def test_funding_gaps_invalid_data_raises(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "bad")
+    times = _every8h(D(1), 4)
+    path = cat.funding_path("AAAUSDT")
+    path.parent.mkdir(parents=True)
+    _funding([times[0], times[2], times[1], times[3]]).write_parquet(path)
+    with pytest.raises(DataError, match="funding data invalid"):
+        funding_gaps(cat, [_perp("AAAUSDT")], D(1), D(3))

@@ -429,7 +429,11 @@ def test_perp_run_funding_hand_computed(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("inst", "match"),
-    [(_perp_inst(max_leverage=1.0), "bt data instruments"), (_perp_inst(mmr=0.5), "maint")],
+    [
+        (_perp_inst(max_leverage=1.0), "bt data instruments"),
+        (_perp_inst(mmr=0.5), "maint"),
+        (_perp_inst(mmr=0.0), "bt data instruments"),
+    ],
 )
 def test_perp_margin_gates(tmp_path: Path, inst: Instrument, match: str) -> None:
     root = _perp_catalog(tmp_path / "data", inst)

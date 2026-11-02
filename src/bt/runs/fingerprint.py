@@ -169,7 +169,10 @@ def _funding_gap_count(df: pl.DataFrame, start: datetime, end: datetime) -> int:
     if window.height == 0:
         return (end - start) // FUNDING_INTERVAL
     events = [ensure_utc(t, "funding ts") for t in window["ts"].to_list()]
-    inner = sum(g.missing for g in validate_funding(window, "funding").gaps)
+    report = validate_funding(window, "funding")
+    if report.errors:
+        raise DataError("funding data invalid: " + "; ".join(report.errors))
+    inner = sum(g.missing for g in report.gaps)
     head = (events[0] - start) // FUNDING_INTERVAL
     tail = max((end - events[-1]) // FUNDING_INTERVAL - 1, 0)
     return inner + head + tail

@@ -85,6 +85,11 @@ def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
                 f"{i.max_leverage:g}; run `bt data instruments` to refresh the snapshot, "
                 "or lower engine.perp_leverage"
             )
+        if i.maint_margin_rate <= 0.0:
+            raise ConfigError(
+                f"{i.symbol}: maint_margin_rate {i.maint_margin_rate:g} is not positive "
+                "(stale snapshot); run `bt data instruments` to refresh it"
+            )
         if leverage * i.maint_margin_rate >= 1.0:
             raise ConfigError(
                 f"{i.symbol}: perp_leverage {leverage:g} x maint_margin_rate "
