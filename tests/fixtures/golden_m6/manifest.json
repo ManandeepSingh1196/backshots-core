@@ -19,7 +19,7 @@
       "last_ts": "2024-01-06T08:00:00+00:00",
       "path": "binance/perp/funding/BBBUSDT.parquet",
       "rows": 17,
-      "sha256": "d3de4625e0b538c3eb069ccbacb1af73f63c0fa9850939a7d29eb89d491cf456",
+      "sha256": "7b9a79344f4fdb5d2b421e7acaefd7f9d21ee187157a0ab1befcf6f9bf34e480",
       "sources": [
         "golden"
       ]

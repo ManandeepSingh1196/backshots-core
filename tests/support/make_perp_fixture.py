@@ -72,7 +72,7 @@ AAA_RATES: Final[tuple[float, ...]] = (
     0.0009,
 )
 N_EVENTS: Final = 17
-BBB_SPIKE: Final = 3  # index of d2 08:00 in the 8h grid from d1 00:00 is 3
+BBB_SPIKE: Final = 4  # d2 08:00 is the fifth event of the 8h grid from d1 00:00
 SYMBOLS: Final = tuple(BARS)
 
 
