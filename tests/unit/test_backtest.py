@@ -466,3 +466,37 @@ def test_holdout_guard_passes(tmp_path: Path, end: str, allow: bool) -> None:
             c, data_dir=tmp_path / "missing", runs_dir=tmp_path / "runs", allow_holdout=allow
         )
     assert not isinstance(ei.value, DataSplitError)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_cli_passes_holdout_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool
+) -> None:
+    from typer.testing import CliRunner
+
+    import bt.cli.run as cli_run
+    from bt.cli.main import app
+
+    seen: list[bool] = []
+
+    def fake(config: RunConfig, **kwargs: object) -> RunResult:
+        seen.append(bool(kwargs["allow_holdout"]))
+        raise ConfigError("stop here")
+
+    monkeypatch.setattr(cli_run, "run_backtest", fake)
+    args = [
+        "run",
+        "test_buy_once",
+        "--set",
+        "run.start=2025-01-01",
+        "--set",
+        "run.end=2026-01-02" if flag else "run.end=2025-06-01",
+        "--set",
+        "universe.symbols=['AAAUSDT']",
+        "--runs-dir",
+        str(tmp_path / "runs"),
+        "--data-dir",
+        str(tmp_path / "data"),
+    ]
+    CliRunner().invoke(app, [*args, "--holdout"] if flag else args)
+    assert seen == [flag]
