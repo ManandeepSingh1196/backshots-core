@@ -11,12 +11,18 @@ from bt.core.errors import BtError, EngineError, StrategyError
 from bt.core.events import (
     EquitySnapshot,
     EventLog,
+    FundingRecord,
+    LiquidationPass,
+    LiquidationRecord,
     LogRecord,
     OrderRecord,
     SkippedOrder,
 )
+from bt.core.margin import close_credit, split_close
 from bt.core.types import (
+    Bar,
     Fill,
+    FundingEvent,
     Instrument,
     InstrumentKind,
     Order,
@@ -80,7 +86,9 @@ class EngineResult:
 
     Invariants: `equity` has exactly one snapshot per step (the last one after the
     close-out); all sequences are in event order; final_positions are non-flat and sorted by
-    symbol; liquidated is always False in M2.
+    symbol; liquidated is True exactly when `liquidations` is non-empty; `funding` and
+    `liquidations` are in event order and empty on spot; perp is True when the instruments
+    are perps.
     """
 
     equity: tuple[EquitySnapshot, ...]
@@ -91,6 +99,34 @@ class EngineResult:
     final_positions: tuple[PositionView, ...]
     killed_at: datetime | None
     liquidated: bool
+    funding: tuple[FundingRecord, ...] = ()
+    liquidations: tuple[LiquidationRecord, ...] = ()
+    perp: bool = False
+
+
+@dataclass(slots=True)
+class _PerpRun:
+    """Running perp position of one symbol while pending orders are walked."""
+
+    qty: float
+    avg_entry: float
+    posted: float
+
+
+def _advance(run: _PerpRun, side: Side, qty: float, price: float, lev: float) -> None:
+    """Apply an order to the running position (closing part first, then opening)."""
+    closing, opening = split_close(run.qty, side, qty)
+    sign = 1.0 if side == Side.BUY else -1.0
+    if closing > 0:
+        if closing >= abs(run.qty):
+            run.qty, run.posted, run.avg_entry = 0.0, 0.0, 0.0
+        else:
+            run.posted *= 1 - closing / abs(run.qty)
+            run.qty += sign * closing
+    if opening > 0:
+        run.avg_entry = (abs(run.qty) * run.avg_entry + opening * price) / (abs(run.qty) + opening)
+        run.posted += opening * price / lev
+        run.qty += sign * opening
 
 
 class _ReservingView:
@@ -99,6 +135,8 @@ class _ReservingView:
     Invariants: available_cash == base.available_cash - reserved cash + credited sale proceeds
     (credits happen only on the target-weights path); position(sym).qty ==
     base qty - reserved sells (never below zero); everything else delegates to the base view.
+    On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
+    base posted_margin, and reserve/credit_sale follow INTERFACES 16.7.
     """
 
     def __init__(
@@ -112,27 +150,73 @@ class _ReservingView:
         self._last_close = last_close
         self._cash = 0.0
         self._sells: dict[str, float] = {}
+        self._perp = any(i.kind == InstrumentKind.PERP for i in instruments.values())
+        self._runs: dict[str, _PerpRun] = {}
+        # order id -> (closing qty, held, avg_entry, posted) of the running position before it
+        self._closes: dict[str, tuple[float, float, float, float]] = {}
+
+    @property
+    def perp(self) -> bool:
+        return self._perp
+
+    def _price(self, order: Order) -> float:
+        if order.type == OrderType.LIMIT:
+            if order.limit_price is None:
+                raise EngineError(f"limit order {order.id} has no limit_price")
+            return order.limit_price
+        if order.type == OrderType.STOP:
+            if order.stop_price is None:
+                raise EngineError(f"stop order {order.id} has no stop_price")
+            return order.stop_price
+        return self._last_close[order.symbol]
+
+    def _run(self, symbol: str) -> _PerpRun:
+        run = self._runs.get(symbol)
+        if run is None:
+            pv = self._base.position(symbol)
+            run = _PerpRun(pv.qty, pv.avg_entry, pv.posted_margin)
+            self._runs[symbol] = run
+        return run
 
     def reserve(self, order: Order) -> None:
+        if self._perp:
+            self._reserve_perp(order)
+            return
         if order.side == Side.SELL:
             self._sells[order.symbol] = self._sells.get(order.symbol, 0.0) + order.qty
             return
         inst = self._inst[order.symbol]
-        if order.type == OrderType.LIMIT:
-            if order.limit_price is None:
-                raise EngineError(f"limit order {order.id} has no limit_price")
-            p = order.limit_price
-        elif order.type == OrderType.STOP:
-            if order.stop_price is None:
-                raise EngineError(f"stop order {order.id} has no stop_price")
-            p = order.stop_price
-        else:
-            p = self._last_close[order.symbol]
+        p = self._price(order)
         self._cash += order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
 
-    def credit_sale(self, order: Order, buffer: float) -> None:
-        """Count the haircut proceeds of a pending market sell as cash (rebalance rotations)."""
+    def _reserve_perp(self, order: Order) -> None:
         inst = self._inst[order.symbol]
+        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        p = self._price(order)
+        run = self._run(order.symbol)
+        closing, opening = split_close(run.qty, order.side, order.qty)
+        self._closes[order.id] = (closing, run.qty, run.avg_entry, run.posted)
+        lev = self._base.margin_leverage
+        self._cash += opening * p / lev + order.qty * p * rate
+        _advance(run, order.side, order.qty, p, lev)
+
+    def credit_sale(self, order: Order, buffer: float) -> None:
+        """Count the haircut proceeds of a pending market sell as cash (rebalance rotations).
+
+        On perps: the close_credit of the order's closing part against the running position.
+        """
+        inst = self._inst[order.symbol]
+        if self._perp:
+            snap = self._closes.get(order.id)
+            if snap is None:
+                raise EngineError(f"credit_sale: order {order.id} was never reserved")
+            closing, held, avg_entry, posted = snap
+            if closing <= 0:
+                return
+            rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+            ref = self._last_close[order.symbol]
+            self._cash -= close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
+            return
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         self._cash -= order.qty * self._last_close[order.symbol] * (1 - rate) * (1 - buffer)
 
@@ -158,6 +242,19 @@ class _ReservingView:
 
     def position(self, symbol: str) -> PositionView:
         pv = self._base.position(symbol)
+        if self._perp:
+            run = self._runs.get(symbol)
+            if run is None or run.qty == pv.qty:
+                return pv
+            mark = self._last_close[symbol]
+            return PositionView(
+                symbol,
+                run.qty,
+                pv.avg_entry,
+                run.qty * mark,
+                run.qty * (mark - pv.avg_entry) if pv.qty != 0.0 else 0.0,
+                pv.posted_margin,
+            )
         reserved = self._sells.get(symbol, 0.0)
         if reserved == 0.0 or pv.qty == 0.0:
             return pv
@@ -196,24 +293,130 @@ def _apply(fills: Sequence[Fill], portfolio: Portfolio, log: EventLog) -> None:
         # M8: tax hook here
 
 
-def _check_wiring(strategy: Strategy, feed: DataFeed) -> tuple[tuple[Instrument, ...], int]:
+def _check_wiring(strategy: Strategy, feed: DataFeed) -> tuple[tuple[Instrument, ...], int, bool]:
     feed_insts = tuple(sorted(feed.instruments(), key=lambda i: i.symbol))
     if tuple(sorted(strategy.instruments, key=lambda i: i.symbol)) != feed_insts:
         raise EngineError("strategy instruments differ from feed instruments")
-    for inst in feed_insts:
-        if inst.kind != InstrumentKind.SPOT:
-            raise EngineError(f"{inst.symbol}: only spot is supported; perps arrive in M6")
+    kinds = {inst.kind for inst in feed_insts}
+    if len(kinds) > 1:
+        raise EngineError("instruments mix spot and perp; a run has one kind")
+    perp = kinds == {InstrumentKind.PERP}
     warmup = cast("object", _guard("warmup_bars", None, strategy.warmup_bars))
     if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
         raise StrategyError(f"warmup_bars must be an int >= 0, got {warmup!r}")
-    return feed_insts, warmup
+    return feed_insts, warmup, perp
 
 
-def _market_sells(portfolio: Portfolio, prefix: str, ts: datetime, tag: str) -> list[Order]:
-    return [
-        Order(f"{prefix}-{sym}-{ts:%Y%m%d%H%M}", sym, Side.SELL, pv.qty, OrderType.MARKET, tag=tag)
-        for sym, pv in sorted(portfolio.positions().items())
-    ]
+def _market_sells(
+    portfolio: Portfolio, prefix: str, ts: datetime, tag: str, *, perp: bool
+) -> list[Order]:
+    """Market orders that flatten every position: SELLs on spot; on perps the closing side
+    (BUY for a short), |qty|, reduce_only."""
+    orders: list[Order] = []
+    for sym, pv in sorted(portfolio.positions().items()):
+        oid = f"{prefix}-{sym}-{ts:%Y%m%d%H%M}"
+        if perp:
+            side = Side.BUY if pv.qty < 0 else Side.SELL
+            orders.append(
+                Order(oid, sym, side, abs(pv.qty), OrderType.MARKET, tag=tag, reduce_only=True)
+            )
+        else:
+            orders.append(Order(oid, sym, Side.SELL, pv.qty, OrderType.MARKET, tag=tag))
+    return orders
+
+
+def _submit_kill(
+    ts: datetime,
+    portfolio: Portfolio,
+    broker: BacktestBroker,
+    log: EventLog,
+    inst_by_sym: Mapping[str, Instrument],
+    last_close: Mapping[str, float],
+    seen: set[str],
+    kill_ids: dict[str, str],
+    perp: bool,
+    only: set[str] | None,
+) -> None:
+    """Submit the close-out orders of the kill switch (for `only` symbols, when given).
+
+    Perp kill orders skip validation: a dust position below min_qty must still be closable,
+    and the broker's perp fill path has no size floor.
+    """
+    view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
+    accepted: list[Order] = []
+    for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", perp=perp):
+        if only is not None and order.symbol not in only:
+            continue
+        seen.add(order.id)
+        kill_ids[order.symbol] = order.id
+        if not perp:
+            ack = validate_order(order, inst_by_sym[order.symbol], last_close[order.symbol], view)
+            if ack.status == OrderStatus.REJECTED:
+                log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
+                continue
+        view.reserve(order)
+        accepted.append(order)
+    broker.submit(accepted)
+
+
+def _lapsed_kills(
+    portfolio: Portfolio, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
+) -> set[str]:
+    """Symbols still held, with no open order, whose last kill order expired (ttl_expired)."""
+    held = {sym for sym in portfolio.positions() if sym in kill_ids}
+    if not held:
+        return set()
+    held -= {o.symbol for o in broker.open_orders()}
+    if not held:
+        return set()
+    last: dict[str, OrderRecord] = {}
+    for rec in log.orders():
+        last[rec.order.id] = rec
+    return {
+        sym
+        for sym in held
+        if (r := last.get(kill_ids[sym])) is not None
+        and r.status == OrderStatus.CANCELED
+        and r.reason == "ttl_expired"
+    }
+
+
+def _liquidation_pass(
+    step_bars: Mapping[str, Bar],
+    ts: datetime,
+    phase: LiquidationPass,
+    portfolio: Portfolio,
+    broker: BacktestBroker,
+    log: EventLog,
+) -> None:
+    """Liquidate every position whose liquidation price this bar's open (phase "open") or
+    worst price (phase "range") reaches; cancel that symbol's orders."""
+    for sym in sorted(step_bars):
+        liq = portfolio.liquidation_price(sym)
+        if liq is None:
+            continue
+        bar = step_bars[sym]
+        long = portfolio.position(sym).qty > 0
+        trigger = bar.open if phase == "open" else (bar.low if long else bar.high)
+        if not (trigger <= liq if long else trigger >= liq):
+            continue
+        rec = portfolio.liquidate(sym, ts, trigger, phase)
+        broker.cancel_symbol(sym, ts, "liquidation")
+        log.record_liquidation(rec)
+        log.record_message(
+            LogRecord(
+                ts,
+                "liquidation",
+                (
+                    ("fill_price", rec.fill_price),
+                    ("liquidation_price", rec.liquidation_price),
+                    ("margin_lost", rec.margin_lost),
+                    ("qty", rec.qty),
+                    ("symbol", rec.symbol),
+                    ("trigger_price", rec.trigger_price),
+                ),
+            )
+        )
 
 
 def run_engine(
@@ -225,10 +428,11 @@ def run_engine(
     config: EngineConfig,
 ) -> EngineResult:
     """Run the DESIGN section 5 loop over every step of `feed` and return the result."""
-    instruments, warmup = _check_wiring(strategy, feed)
+    instruments, warmup, perp = _check_wiring(strategy, feed)
     inst_by_sym = {i.symbol: i for i in instruments}
     peak = portfolio.equity
     killed_at: datetime | None = None
+    kill_ids: dict[str, str] = {}
     seen: set[str] = set()
     last_close: dict[str, float] = {}
     ready = False
@@ -241,10 +445,13 @@ def run_engine(
             log.record_equity(pending)
         ts = step.ts
         last_ts = ts
-        # M6: apply funding here
+        _apply_funding(step.funding, ts, portfolio, log)
+        if perp:
+            _liquidation_pass(step.bars, ts, "open", portfolio, broker, log)
         fills = broker.process(step)
         _apply(fills, portfolio, log)
-        # M6: liquidation here
+        if perp:
+            _liquidation_pass(step.bars, ts, "range", portfolio, broker, log)
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})
@@ -267,19 +474,25 @@ def run_engine(
                     )
                 )
                 broker.cancel_all("kill_switch")
-                view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
-                accepted: list[Order] = []
-                for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch"):
-                    seen.add(order.id)
-                    ack = validate_order(
-                        order, inst_by_sym[order.symbol], last_close[order.symbol], view
-                    )
-                    if ack.status == OrderStatus.REJECTED:
-                        log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
-                    else:
-                        view.reserve(order)
-                        accepted.append(order)
-                broker.submit(accepted)
+                _submit_kill(
+                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, perp, None
+                )
+        elif killed_at is not None:
+            # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
+            lapsed = _lapsed_kills(portfolio, broker, log, kill_ids)
+            if lapsed:
+                _submit_kill(
+                    ts,
+                    portfolio,
+                    broker,
+                    log,
+                    inst_by_sym,
+                    last_close,
+                    seen,
+                    kill_ids,
+                    perp,
+                    lapsed,
+                )
 
         if killed_at is None:
             if not started:
@@ -297,8 +510,10 @@ def run_engine(
     if last_ts is None:
         raise EngineError("feed yielded no steps")
     broker.cancel_all("end_of_data")
+    if perp:
+        _apply_funding(feed.trailing_funding(), last_ts, portfolio, log)
     if config.close_at_end:
-        orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end")
+        orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", perp=perp)
         _apply(broker.settle_at_close(last_ts, orders), portfolio, log)
     log.record_equity(portfolio.snapshot())
     return EngineResult(
@@ -309,8 +524,20 @@ def run_engine(
         messages=log.messages(),
         final_positions=tuple(portfolio.positions().values()),
         killed_at=killed_at,
-        liquidated=False,
+        liquidated=bool(log.liquidations()),
+        funding=log.funding(),
+        liquidations=log.liquidations(),
+        perp=perp,
     )
+
+
+def _apply_funding(
+    events: Sequence[FundingEvent], applied_ts: datetime, portfolio: Portfolio, log: EventLog
+) -> None:
+    for ev in sorted(events, key=lambda e: (e.ts, e.symbol)):
+        rec = portfolio.apply_funding(ev, applied_ts)
+        if rec is not None:
+            log.record_funding(rec)
 
 
 def _submit_intent(
@@ -341,11 +568,12 @@ def _submit_intent(
             config.global_max_leverage,
             open_orders=open_orders,
             cash_buffer=config.buy_buffer,
+            **({"margin_leverage": portfolio.margin_leverage} if view.perp else {}),
         )
         for sk in skipped:
             log.record_skipped(sk)
         for o in open_orders:
-            if o.side == Side.SELL and o.type == OrderType.MARKET:
+            if o.type == OrderType.MARKET and (view.perp or o.side == Side.SELL):
                 view.credit_sale(o, config.buy_buffer)
         credit: float | None = config.buy_buffer
     else:
@@ -388,7 +616,7 @@ def _admit(
             log.record_order(_rejected(ts, order, reason))
         else:
             view.reserve(order)
-            if credit_buffer is not None and order.side == Side.SELL:
+            if credit_buffer is not None and (view.perp or order.side == Side.SELL):
                 view.credit_sale(order, credit_buffer)
             accepted.append(order)
     broker.submit(accepted)
