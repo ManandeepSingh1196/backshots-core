@@ -484,6 +484,7 @@ def test_perp_india_vda_rejected(tmp_path: Path) -> None:
 def test_override_none_to_vda_defaults(tmp_path: Path) -> None:
     c = _load(tmp_path, MINIMAL, ["costs.tax.model=india_vda"])
     assert c.costs.tax == IndiaVdaConfig()
+    assert isinstance(c.costs.tax, IndiaVdaConfig)
     assert c.costs.tax.rate == pytest.approx(0.30, abs=1e-12)
     assert c.costs.tax.cess == pytest.approx(0.04, abs=1e-12)
     assert c.costs.tax.tds_rate == pytest.approx(0.01, abs=1e-12)
