@@ -238,3 +238,25 @@ def test_equity_frame_tds_and_shadow(result: EngineResult) -> None:
         assert pre == pytest.approx(s.equity + 10.0, abs=1e-9)
     with pytest.raises(InvariantError):
         equity_frame(r, "1d", pre_tax=replace(result, equity=snaps[:2]))
+
+
+def test_trades_frame_two_sells_same_ts_interleave() -> None:
+    f1 = Fill("o1", "AAA", T, Side.SELL, 5.0, 100.0, 0.5, 0.0, False)
+    f2 = Fill("o2", "AAA", T, Side.SELL, 2.0, 100.0, 0.2, 0.0, False)
+    ev = (
+        TaxEvent(T, "AAA", "disposal", 35.0, 10.92, 2023),
+        TaxEvent(T, "AAA", "tds_withheld", 210.0, 2.10, 2023),
+        TaxEvent(T, "AAA", "disposal", 14.0, 4.37, 2023),
+        TaxEvent(T, "AAA", "tds_withheld", 84.0, 0.84, 2023),
+    )
+    df = trades_frame(replace(_perp((f1, f2)), perp=False, taxes=ev))
+    assert df["event"].to_list() == ["fill", "tax", "tax", "fill", "tax", "tax"]
+    assert df["tag"].to_list() == [
+        "",
+        "disposal",
+        "tds_withheld",
+        "",
+        "disposal",
+        "tds_withheld",
+    ]
+    assert df["notional"].to_list()[1::3] == pytest.approx([35.0, 14.0], abs=1e-12)

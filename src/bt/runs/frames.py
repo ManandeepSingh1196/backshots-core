@@ -16,7 +16,11 @@ from typing import Final
 
 import polars as pl
 
-from bt.analytics.metrics import drawdown_series, pre_tax_curve, trade_replay
+from bt.analytics.metrics import (
+    _pre_tax_curve,  # pyright: ignore[reportPrivateUsage]
+    drawdown_series,
+    trade_replay,
+)
 from bt.core.types import Side
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
@@ -102,7 +106,7 @@ def equity_frame(
     cols: Mapping[str, Sequence[object]] = {
         "ts": [s.ts for s in snaps],
         "close_ts": [s.ts + delta for s in snaps],
-        "equity_pre_tax": pre_tax_curve(result, pre_tax),
+        "equity_pre_tax": _pre_tax_curve(result, pre_tax),
         "equity_after_tax": list(after),
         "cash": [s.cash for s in snaps],
         "gross_exposure": [s.gross_exposure for s in snaps],
@@ -181,10 +185,22 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
                 | {"cash_flow": flow, "tag": tags.get(f.order_id, "")},
             )
         )
-    last_fill = {(f.ts, f.symbol): i for i, f in enumerate(fills)}
+    # Each disposal takes the next SELL fill of its (ts, symbol); its tds_withheld follows it.
+    sells: dict[tuple[datetime, str], list[int]] = {}
+    for i, f in enumerate(fills):
+        if f.side == Side.SELL:
+            sells.setdefault((f.ts, f.symbol), []).append(i)
+    used: dict[tuple[datetime, str], int] = {}
+    current: dict[tuple[datetime, str], int] = {}
     for e in result.taxes:
         released = e.kind == "tds_released"
-        rank, sub = (-1, 0) if released else (2, last_fill.get((e.ts, e.symbol), len(fills)))
+        key = (e.ts, e.symbol)
+        if e.kind == "disposal":
+            queue = sells.get(key, [])
+            n = used.get(key, 0)
+            used[key] = n + 1
+            current[key] = queue[n] if n < len(queue) else len(fills)
+        rank, sub = (-1, 0) if released else (2, current.get(key, len(fills)))
         rows.append(
             (
                 e.ts,

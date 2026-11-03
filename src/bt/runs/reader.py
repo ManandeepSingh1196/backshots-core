@@ -66,6 +66,8 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         df = pl.read_parquet(run_dir / name)
     except (OSError, pl.exceptions.PolarsError) as exc:
         raise RunError(f"cannot read {name} in {run_dir}: {exc}") from exc
+    if name == "equity.parquet" and df.columns == [c for c in schema if c != "tds_held"]:
+        df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("tds_held"))  # pre-M8 run
     if df.columns != list(schema) or dict(df.schema) != dict(schema):
         raise RunError(f"{name} in {run_dir} does not match its schema: {dict(df.schema)}")
     return df

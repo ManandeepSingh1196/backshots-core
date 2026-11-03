@@ -297,7 +297,7 @@ def tax_by_fiscal_year(taxes: Sequence[TaxEvent]) -> list[tuple[int, float, floa
     return [(fy, r[0], r[1], r[2]) for fy, r in sorted(rows.items())]
 
 
-def pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[float]:
+def _pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[float]:
     """The pre-tax equity curve: the shadow run's equity when given, else equity + tax_paid.
 
     The shadow's snapshot timestamps must equal the result's exactly, else InvariantError."""
@@ -346,7 +346,7 @@ def compute_metrics(
     snaps = result.equity
     ts = [s.ts for s in snaps]
     after = [s.equity + s.tds_held for s in snaps]
-    pre = pre_tax_curve(result, pre_tax)
+    pre = _pre_tax_curve(result, pre_tax)
     m: dict[str, float] = {}
 
     for sfx, curve in (("pre_tax", pre), ("after_tax", after)):
