@@ -1,0 +1,151 @@
+"""Tax models: `NoTax` and the spot India VDA model (INTERFACES §18.4)."""
+
+import math
+from datetime import datetime
+
+from bt.core.clock import ensure_utc
+from bt.core.errors import ConfigError, InvariantError
+from bt.core.tax import (
+    LotBook,
+    TaxEvent,
+    TaxModel,
+    fiscal_year,
+    fiscal_year_end,
+)
+from bt.core.types import Fill, Instrument, InstrumentKind, Side
+
+__all__ = ["IndiaVDA", "LotBook", "NoTax", "TaxEvent", "TaxModel"]
+
+_PERP_MSG = "perp tax is not modelled: pending CA advice"
+
+
+class NoTax:
+    """Tax model that does nothing.
+
+    Invariants: every method returns [] / 0.0 and never touches the lot book.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        return []
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+        return []
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+        return []
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        return 0.0
+
+
+def _rate(name: str, value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value < 1.0:
+        raise ConfigError(f"IndiaVDA {name} must be finite and in [0, 1), got {value!r}")
+    return float(value)
+
+
+def _check_price_fee(price: float, fee: float) -> None:
+    if not (math.isfinite(price) and price > 0.0):
+        raise InvariantError(f"price must be finite and > 0, got {price!r}")
+    if not (math.isfinite(fee) and fee >= 0.0):
+        raise InvariantError(f"fee must be finite and >= 0, got {fee!r}")
+
+
+class IndiaVDA:
+    """Spot India VDA tax: flat rate plus cess on each sale's positive gain, 1% TDS.
+
+    Invariants: rate, cess, tds_rate finite in [0, 1); gain is netted inside one SELL fill
+    only (no set-off across fills); tax >= 0 per disposal; TDS is held per (fiscal year,
+    symbol) and released once; held TDS is never negative; perp input raises ConfigError.
+    Stateful: one instance per engine run.
+    """
+
+    def __init__(
+        self,
+        rate: float = 0.30,
+        cess: float = 0.04,
+        tds_rate: float = 0.01,
+        *,
+        fees_deductible: bool = False,
+    ) -> None:
+        self._rate = _rate("rate", rate)
+        self._cess = _rate("cess", cess)
+        self._tds_rate = _rate("tds_rate", tds_rate)
+        self._fees_deductible = bool(fees_deductible)
+        self._held: dict[tuple[int, str], float] = {}
+
+    @property
+    def effective_rate(self) -> float:
+        return self._rate * (1.0 + self._cess)
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        if inst.kind is not InstrumentKind.SPOT:
+            raise ConfigError(_PERP_MSG)
+        _check_price_fee(fill.price, fill.fee)
+        if fill.side is Side.BUY:
+            unit = fill.price + (fill.fee / fill.qty if self._fees_deductible else 0.0)
+            lots.add(fill.symbol, fill.qty, unit, fill.ts)
+            return []
+        gross = fill.qty * fill.price
+        gain = lots.remove(fill.symbol, fill.qty, fill.price, fill.ts)
+        if self._fees_deductible:
+            gain -= fill.fee
+        fy = fiscal_year(fill.ts)
+        events = [
+            TaxEvent(
+                fill.ts,
+                fill.symbol,
+                "disposal",
+                gain,
+                self.effective_rate * max(gain, 0.0),
+                fy,
+            )
+        ]
+        tds = self._tds_rate * gross
+        if tds > 0.0:
+            key = (fy, fill.symbol)
+            self._held[key] = self._held.get(key, 0.0) + tds
+            events.append(TaxEvent(fill.ts, fill.symbol, "tds_withheld", gross, tds, fy))
+        return events
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+        raise ConfigError(_PERP_MSG)
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+        now = ensure_utc(ts, "on_period_end ts")
+        due = sorted(k for k, v in self._held.items() if v > 0.0 and fiscal_year_end(k[0]) <= now)
+        events: list[TaxEvent] = []
+        for key in due:
+            amount = self._held.pop(key)
+            events.append(TaxEvent(now, key[1], "tds_released", amount, -amount, key[0]))
+        return events
+
+    def tds_held(self) -> float:
+        return math.fsum(self._held.values())
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        _check_price_fee(price, fee)
+        gross = qty * price
+        gain = gross - lots.peek_cost(symbol, qty, skip_qty)
+        if self._fees_deductible:
+            gain -= fee
+        return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
