@@ -67,6 +67,9 @@ class FifoLotBook:
                 to_skip -= lq
                 left.append((lq, unit, ts))
                 continue
+            if need <= 0.0:
+                left.append((lq, unit, ts))
+                continue
             avail = lq - to_skip
             to_skip = 0.0
             take = min(avail, need)
@@ -74,7 +77,7 @@ class FifoLotBook:
                 take = avail  # lot fully consumed (within tolerance)
             if take > 0.0:
                 costs.append(lq * unit if take == lq else take * unit)
-                need -= take
+                need = max(need - take, 0.0)
             rem = lq - take  # the skipped part of this lot stays
             if rem > QTY_REL_TOL * max(1.0, lq):
                 left.append((rem, unit, ts))

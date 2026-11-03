@@ -118,3 +118,32 @@ def test_gains_reconcile(ops: list[tuple[float, float, float]]) -> None:
         sells += rest * 100.0
     assert b.qty("BTC") == 0.0
     assert gains == pytest.approx(sells - buys, rel=1e-9, abs=1e-6)
+
+
+def test_dust_snap_does_not_create_quantity() -> None:
+    b = FifoLotBook()
+    for i in range(4):
+        b.add("BTC", 1.0, 100.0, T1 + timedelta(days=i))
+    b.remove("BTC", 1.0 - 5e-10, 100.0, T4)
+    assert b.lots("BTC") == tuple((1.0, 100.0, T1 + timedelta(days=i)) for i in range(1, 4))
+    assert b.qty("BTC") == pytest.approx(3.0, abs=1e-9)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    st.lists(st.floats(0.01, 10.0), min_size=1, max_size=8),
+    st.floats(0.0, 1.0),
+    st.floats(0.0, 1.0),
+)
+def test_remove_conserves_quantity(qtys: list[float], f_skip: float, f_rm: float) -> None:
+    b = FifoLotBook()
+    for i, q in enumerate(qtys):
+        b.add("BTC", q, 100.0 + i, T1 + timedelta(hours=i))
+    held = b.qty("BTC")
+    skip = f_skip * held
+    qty = f_rm * (held - skip)
+    cost = b.peek_cost("BTC", qty, skip_qty=skip)
+    assert b.qty("BTC") == held
+    assert cost >= 0.0
+    b.remove("BTC", qty, 100.0, T4)
+    assert b.qty("BTC") == pytest.approx(held - qty, abs=2e-9 * max(1.0, held))
