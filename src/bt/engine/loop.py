@@ -564,15 +564,7 @@ def _submit_intent(
         view.reserve(o)
     if isinstance(raw, TargetWeights):
         # Errors from weights_to_orders are raised after on_bar returned: not guarded.
-        orders, skipped = weights_to_orders(
-            raw.weights,
-            ctx,
-            config.rebalance_band,
-            config.global_max_leverage,
-            open_orders=open_orders,
-            cash_buffer=config.buy_buffer,
-            **({"margin_leverage": portfolio.margin_leverage} if view.perp else {}),
-        )
+        orders, skipped = _target_orders(raw, ctx, config, open_orders, portfolio, view, None)
         for sk in skipped:
             log.record_skipped(sk)
         for o in open_orders:
@@ -583,6 +575,37 @@ def _submit_intent(
         orders = raw.orders
         credit = None
     _admit(orders, ctx.now, broker, log, inst_by_sym, last_close, seen, view, credit)
+
+
+def _target_orders(
+    raw: TargetWeights,
+    ctx: Context,
+    config: EngineConfig,
+    open_orders: Sequence[Order],
+    portfolio: Portfolio,
+    view: _ReservingView,
+    withholding: Callable[[str, float, float, float], float] | None,
+) -> tuple[list[Order], list[SkippedOrder]]:
+    """weights_to_orders with the extras this run needs (perp leverage or sale withholding).
+
+    Plain spot runs get exactly the call they always got.
+    """
+    args = (raw.weights, ctx, config.rebalance_band, config.global_max_leverage)
+    if view.perp:
+        return weights_to_orders(
+            *args,
+            open_orders=open_orders,
+            cash_buffer=config.buy_buffer,
+            margin_leverage=portfolio.margin_leverage,
+        )
+    if withholding is None:
+        return weights_to_orders(*args, open_orders=open_orders, cash_buffer=config.buy_buffer)
+    return weights_to_orders(
+        *args,
+        open_orders=open_orders,
+        cash_buffer=config.buy_buffer,
+        sale_withholding=withholding,
+    )
 
 
 def _admit(

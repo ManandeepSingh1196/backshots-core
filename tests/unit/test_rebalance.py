@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 import numpy as np
@@ -16,7 +16,9 @@ from bt.core.types import (
     PositionView,
     Side,
 )
+from bt.costs.tax import IndiaVDA
 from bt.engine.rebalance import REBALANCE_TAG, rebalance_order_id, weights_to_orders
+from bt.portfolio.lots import FifoLotBook
 from bt.strategy.context import HistoryView
 
 TS = datetime(2024, 1, 2, tzinfo=UTC)
@@ -675,3 +677,68 @@ def test_perp_plain_exit_keeps_min_notional() -> None:
     orders, skipped = prun({}, ctx, band=0.0, open_orders=[mkt(Side.BUY, "A", 0.02)])
     assert orders == []
     assert [k.reason for k in skipped] == ["below_min_notional"]
+
+
+# -- sale_withholding (spot tax, INTERFACES 18.0 item 5a) ----------------------------------
+
+
+def _tax_setup(lots_spec: Sequence[tuple[float, float]]) -> tuple[IndiaVDA, FifoLotBook]:
+    lots = FifoLotBook()
+    for qty, price in lots_spec:
+        lots.add("A", qty, price, TS)
+    return IndiaVDA(), lots
+
+
+def _tax_ctx() -> FakeCtx:
+    zero_fee = {s: replace(_inst(s), maker_fee=0.0, taker_fee=0.0) for s in ("A", "B")}
+    return FakeCtx(
+        equity=150.0, cash=0.0, held={"A": 1.0}, refs={"A": 150.0, "B": 10.0}, insts=zero_fee
+    )
+
+
+def test_sale_withholding_shrinks_buy_by_hand_numbers() -> None:
+    # Sell 1 A: gain 50, tax 0.312*50 = 15.60, TDS 1.50, withheld 17.10. Budget 150-17.10 =
+    # 132.90, need 150, k = 0.886, B buy 0.886*150/10 = 13.29 (not 15).
+    model, lots = _tax_setup([(1.0, 100.0)])
+
+    def withholding(s: str, q: float, p: float, k: float) -> float:
+        return model.sale_withholding(s, q, p, 0.0, lots, k)
+
+    orders, skipped = weights_to_orders(
+        {"B": 1.0}, _tax_ctx(), 0.0, 2.0, cash_buffer=0.0, sale_withholding=withholding
+    )
+    assert skipped == []
+    check(orders, [("A", Side.SELL, 1.0), ("B", Side.BUY, 13.29)])
+    assert withholding("A", 1.0, 150.0, 0.0) == pytest.approx(17.10, abs=1e-9)
+
+
+def test_sale_withholding_none_keeps_old_arithmetic() -> None:
+    orders, _ = weights_to_orders({"B": 1.0}, _tax_ctx(), 0.0, 2.0, cash_buffer=0.0)
+    check(orders, [("A", Side.SELL, 1.0), ("B", Side.BUY, 15.0)])
+
+
+def test_sale_withholding_skip_qty_open_sell_then_new_sell() -> None:
+    # lots 0.5@100, 0.5@200, ref 150. The open market SELL 0.5 consumes the 100 lot first:
+    # gain 25, withheld 0.312*25 + 0.75 = 8.55. The new SELL 0.5 then sees the 200 lot: gain
+    # -25, TDS only, 0.75.
+    model, lots = _tax_setup([(0.5, 100.0), (0.5, 200.0)])
+    seen: dict[tuple[float, float], float] = {}
+
+    def withholding(s: str, q: float, p: float, k: float) -> float:
+        out = model.sale_withholding(s, q, p, 0.0, lots, k)
+        seen[(q, k)] = out
+        return out
+
+    orders, _ = weights_to_orders(
+        {},
+        _tax_ctx(),
+        0.0,
+        2.0,
+        open_orders=[mkt(Side.SELL, "A", 0.5)],
+        cash_buffer=0.0,
+        sale_withholding=withholding,
+    )
+    check(orders, [("A", Side.SELL, 0.5)])
+    assert seen[(0.5, 0.0)] == pytest.approx(8.55, abs=1e-9)
+    assert seen[(0.5, 0.5)] == pytest.approx(0.75, abs=1e-9)
+    assert len(seen) == 2
