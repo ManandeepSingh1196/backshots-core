@@ -499,3 +499,13 @@ def test_zero_costs_print_zero_not_blank() -> None:
     text = render(vda_metrics(), config=tax_config())
     row = next(ln for ln in text.splitlines() if ln.startswith("Funding"))
     assert "₹0.00" in row
+
+
+def test_tax_row_kept_when_pending() -> None:
+    for cfg, want in (
+        (tax_config("none"), TAX_PENDING),
+        (tax_config("none", "perp"), PERP_TAX_PENDING),
+    ):
+        text = render(vda_metrics(), config=cfg, width=80)
+        row = next(ln for ln in text.splitlines() if ln.startswith("Tax "))
+        assert want in row

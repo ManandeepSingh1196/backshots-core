@@ -207,6 +207,7 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
         ("Total", "total"),
     ):
         if k == "tax" and pend is not None:
+            rows.append([label, pend, _NA, _NA])
             continue
         rows.append(
             [
