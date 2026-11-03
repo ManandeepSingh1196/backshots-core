@@ -5,7 +5,11 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Final, Literal, Protocol
 
 from bt.core.clock import ensure_utc
-from bt.core.types import Fill, Instrument
+from bt.core.types import (
+    Fill,
+    Instrument,
+    _finite,  # pyright: ignore[reportPrivateUsage]
+)
 
 IST: Final = timezone(timedelta(hours=5, minutes=30))
 
@@ -25,9 +29,9 @@ def fiscal_year_end(fy: int) -> datetime:
 class TaxEvent:
     """One tax cash movement.
 
-    Invariants: ts is UTC. `tax` is cash out of `cash` now: disposal and tds_withheld >= 0,
-    tds_released < 0 (enforced by Portfolio.apply_tax, not here). fy is the India fiscal
-    year the event belongs to, or None. Hashable.
+    Invariants: ts is UTC; taxable_amount and tax are finite. `tax` is cash out of `cash`
+    now: disposal and tds_withheld >= 0, tds_released < 0 (enforced by Portfolio.apply_tax,
+    not here). fy is the India fiscal year the event belongs to, or None. Hashable.
     """
 
     ts: datetime
@@ -39,6 +43,7 @@ class TaxEvent:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "TaxEvent.ts"))
+        _finite("TaxEvent", taxable_amount=self.taxable_amount, tax=self.tax)
 
 
 class LotBook(Protocol):

@@ -3,7 +3,7 @@ from typing import Literal
 
 import pytest
 
-from bt.core.errors import PortfolioError
+from bt.core.errors import InvariantError, PortfolioError
 from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.portfolio.portfolio import Portfolio
@@ -79,8 +79,6 @@ def test_release_over_held_raises_and_tolerance_clamps() -> None:
     [
         ("disposal", 1000.5),
         ("disposal", -1.0),
-        ("disposal", float("nan")),
-        ("disposal", float("inf")),
         ("tds_withheld", -1.0),
         ("tds_released", 1.0),
         ("tds_released", 0.0),
@@ -105,3 +103,12 @@ def test_perp_apply_tax_raises() -> None:
     p = Portfolio(1000.0, [_inst(InstrumentKind.PERP)], margin_leverage=2.0)
     with pytest.raises(PortfolioError):
         p.apply_tax(_ev("disposal", 1.0))
+    assert _state(p) == (1000.0, 0.0)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_tax_rejected_at_construction(bad: float) -> None:
+    with pytest.raises(InvariantError):
+        _ev("disposal", bad)
+    with pytest.raises(InvariantError):
+        TaxEvent(T, "AAAUSDT", "disposal", bad, 1.0)
