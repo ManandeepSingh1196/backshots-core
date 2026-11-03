@@ -16,7 +16,11 @@ from typing import Final
 
 import polars as pl
 
-from bt.analytics.metrics import drawdown_series, trade_replay
+from bt.analytics.metrics import (
+    _pre_tax_curve,  # pyright: ignore[reportPrivateUsage]
+    drawdown_series,
+    trade_replay,
+)
 from bt.core.types import Side
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
@@ -42,6 +46,7 @@ EQUITY_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
         "slippage_paid": _F,
         "funding_paid": _F,
         "tax_paid": _F,
+        "tds_held": _F,
     }
 )
 TRADES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
@@ -88,15 +93,20 @@ def _frame(
     return pl.DataFrame(columns, schema=dict(schema))
 
 
-def equity_frame(result: EngineResult, timeframe: Timeframe) -> pl.DataFrame:
-    """One row per EquitySnapshot; ts is the bar open, close_ts = ts + timeframe."""
+def equity_frame(
+    result: EngineResult, timeframe: Timeframe, *, pre_tax: EngineResult | None = None
+) -> pl.DataFrame:
+    """One row per EquitySnapshot; ts is the bar open, close_ts = ts + timeframe.
+
+    equity_after_tax is equity + tds_held; equity_pre_tax is the shadow run's equity when
+    `pre_tax` is given, else equity + tax_paid."""
     snaps = result.equity
     delta = TIMEFRAME_DELTA[timeframe]
-    after = [s.equity for s in snaps]
+    after = [s.equity + s.tds_held for s in snaps]
     cols: Mapping[str, Sequence[object]] = {
         "ts": [s.ts for s in snaps],
         "close_ts": [s.ts + delta for s in snaps],
-        "equity_pre_tax": [s.equity + s.tax_paid for s in snaps],
+        "equity_pre_tax": _pre_tax_curve(result, pre_tax),
         "equity_after_tax": list(after),
         "cash": [s.cash for s in snaps],
         "gross_exposure": [s.gross_exposure for s in snaps],
@@ -107,6 +117,7 @@ def equity_frame(result: EngineResult, timeframe: Timeframe) -> pl.DataFrame:
         "slippage_paid": [s.slippage_paid for s in snaps],
         "funding_paid": [s.funding_paid for s in snaps],
         "tax_paid": [s.tax_paid for s in snaps],
+        "tds_held": [s.tds_held for s in snaps],
     }
     return _frame(cols, EQUITY_SCHEMA)
 
@@ -116,20 +127,23 @@ def _liq_rank(phase: str) -> int:
 
 
 def trades_frame(result: EngineResult) -> pl.DataFrame:
-    """One row per fill, funding payment and liquidation, stably sorted by (ts, rank).
+    """One row per fill, funding payment, liquidation and tax event, sorted by (ts, rank).
 
-    Rank: funding 0, open-phase liquidation 1, fill 2, range-phase liquidation 3. On spot
+    Rank: tds_released -1, funding 0, open-phase liquidation 1, fill 2, range-phase
+    liquidation 3. A disposal or tds_withheld row has its fill's rank and follows the last fill
+    of the same symbol and ts (else the end of rank 2); the tax row's side is null. On spot
     cash_flow is signed (BUY pays notional + fee); on perps it is the change in wallet cash:
     a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost."""
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
     realized = trade_replay(result).fill_realized if result.perp else ()
-    rows: list[tuple[datetime, int, dict[str, object]]] = []
+    rows: list[tuple[datetime, int, int, dict[str, object]]] = []
     for fr in result.funding:
         n = abs(fr.qty) * fr.mark
         rows.append(
             (
                 fr.ts,
+                0,
                 0,
                 _row("funding", fr.ts, fr.symbol, None, Side.BUY if fr.qty > 0 else Side.SELL)
                 | {"qty": abs(fr.qty), "price": fr.mark, "notional": n, "cash_flow": fr.amount}
@@ -142,6 +156,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
             (
                 liq.ts,
                 _liq_rank(liq.phase),
+                0,
                 _row(
                     "liquidation",
                     liq.ts,
@@ -163,14 +178,41 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
             (
                 f.ts,
                 2,
+                i,
                 _row("fill", f.ts, f.symbol, f.order_id, f.side)
                 | {"qty": f.qty, "price": f.price, "notional": n, "fee": f.fee}
                 | {"slippage_cost": f.slippage_cost, "is_maker": f.is_maker}
                 | {"cash_flow": flow, "tag": tags.get(f.order_id, "")},
             )
         )
-    rows.sort(key=lambda r: (r[0], r[1]))
-    cols: Mapping[str, Sequence[object]] = {k: [r[2][k] for r in rows] for k in TRADES_SCHEMA}
+    # Each disposal takes the next SELL fill of its (ts, symbol); its tds_withheld follows it.
+    sells: dict[tuple[datetime, str], list[int]] = {}
+    for i, f in enumerate(fills):
+        if f.side == Side.SELL:
+            sells.setdefault((f.ts, f.symbol), []).append(i)
+    used: dict[tuple[datetime, str], int] = {}
+    current: dict[tuple[datetime, str], int] = {}
+    for e in result.taxes:
+        released = e.kind == "tds_released"
+        key = (e.ts, e.symbol)
+        if e.kind == "disposal":
+            queue = sells.get(key, [])
+            n = used.get(key, 0)
+            used[key] = n + 1
+            current[key] = queue[n] if n < len(queue) else len(fills)
+        rank, sub = (-1, 0) if released else (2, current.get(key, len(fills)))
+        rows.append(
+            (
+                e.ts,
+                rank,
+                sub,
+                _row("tax", e.ts, e.symbol, None, Side.SELL)
+                | {"side": None, "notional": e.taxable_amount, "cash_flow": -e.tax}
+                | {"tag": e.kind},
+            )
+        )
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    cols: Mapping[str, Sequence[object]] = {k: [r[3][k] for r in rows] for k in TRADES_SCHEMA}
     return _frame(cols, TRADES_SCHEMA)
 
 

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import polars as pl
 import pytest
 
+from bt.core.errors import InvariantError
 from bt.core.events import (
     FundingRecord,
     LiquidationPass,
@@ -13,6 +14,7 @@ from bt.core.events import (
     LogRecord,
     SkippedOrder,
 )
+from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Side
 from bt.engine.loop import EngineResult
 from bt.runs.frames import (
@@ -207,3 +209,54 @@ def test_trades_frame_trailing_funding_after_last_fill() -> None:
     df = trades_frame(_perp((fill,), (_fund(1.0, -0.001, ts=T + timedelta(hours=8)),)))
     assert df["event"].to_list() == ["fill", "funding"]
     assert df["cash_flow"].sum() == pytest.approx(-0.101, abs=1e-12)
+
+
+def test_trades_frame_tax_rows_order_and_cash_flow() -> None:
+    rel_ts = T + timedelta(days=1)
+    fill = Fill("o1", "AAA", T, Side.SELL, 5.0, 100.0, 0.5, 0.0, False)
+    ev = (
+        TaxEvent(T, "AAA", "disposal", 35.0, 10.92, 2023),
+        TaxEvent(T, "AAA", "tds_withheld", 210.0, 2.10, 2023),
+        TaxEvent(rel_ts, "AAA", "tds_released", 2.70, -2.70, 2023),
+    )
+    late = Fill("o2", "BBB", rel_ts, Side.BUY, 1.0, 10.0, 0.0, 0.0, False)
+    df = trades_frame(replace(_perp((fill, late)), perp=False, taxes=ev))
+    assert df["event"].to_list() == ["fill", "tax", "tax", "tax", "fill"]
+    assert df["tag"].to_list()[1:4] == ["disposal", "tds_withheld", "tds_released"]
+    assert df["cash_flow"].to_list()[1:4] == pytest.approx([-10.92, -2.10, 2.70], abs=1e-12)
+    assert df["notional"][1] == pytest.approx(35.0, abs=1e-12)
+
+
+def test_equity_frame_tds_and_shadow(result: EngineResult) -> None:
+    snaps = tuple(replace(s, tds_held=1.3) for s in result.equity)
+    shadow_snaps = tuple(replace(s, equity=s.equity + 10.0) for s in result.equity)
+    r = replace(result, equity=snaps)
+    df = equity_frame(r, "1d", pre_tax=replace(result, equity=shadow_snaps))
+    assert df["tds_held"].to_list() == pytest.approx([1.3] * 5, abs=1e-12)
+    for pre, post, s in zip(df["equity_pre_tax"], df["equity_after_tax"], snaps, strict=True):
+        assert post == pytest.approx(s.equity + 1.3, abs=1e-9)
+        assert pre == pytest.approx(s.equity + 10.0, abs=1e-9)
+    with pytest.raises(InvariantError):
+        equity_frame(r, "1d", pre_tax=replace(result, equity=snaps[:2]))
+
+
+def test_trades_frame_two_sells_same_ts_interleave() -> None:
+    f1 = Fill("o1", "AAA", T, Side.SELL, 5.0, 100.0, 0.5, 0.0, False)
+    f2 = Fill("o2", "AAA", T, Side.SELL, 2.0, 100.0, 0.2, 0.0, False)
+    ev = (
+        TaxEvent(T, "AAA", "disposal", 35.0, 10.92, 2023),
+        TaxEvent(T, "AAA", "tds_withheld", 210.0, 2.10, 2023),
+        TaxEvent(T, "AAA", "disposal", 14.0, 4.37, 2023),
+        TaxEvent(T, "AAA", "tds_withheld", 84.0, 0.84, 2023),
+    )
+    df = trades_frame(replace(_perp((f1, f2)), perp=False, taxes=ev))
+    assert df["event"].to_list() == ["fill", "tax", "tax", "fill", "tax", "tax"]
+    assert df["tag"].to_list() == [
+        "",
+        "disposal",
+        "tds_withheld",
+        "",
+        "disposal",
+        "tds_withheld",
+    ]
+    assert df["notional"].to_list()[1::3] == pytest.approx([35.0, 14.0], abs=1e-12)
