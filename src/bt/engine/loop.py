@@ -19,7 +19,7 @@ from bt.core.events import (
     SkippedOrder,
 )
 from bt.core.margin import close_credit, split_close
-from bt.core.tax import TaxEvent
+from bt.core.tax import LotBook, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
@@ -33,6 +33,7 @@ from bt.core.types import (
     PositionView,
     Side,
 )
+from bt.costs.tax import NoTax
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
@@ -44,6 +45,8 @@ from bt.strategy.context import Context, StepContext
 _KILL_REL_TOL: Final = 1e-9
 _RESERVED_PREFIX: Final = "bt-"
 _REBALANCE_PREFIX: Final = "bt-rb-"
+
+_Withholding = Callable[[str, float, float, float], float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +138,10 @@ class _ReservingView:
     """PortfolioView that holds back cash and holdings already promised to pending orders.
 
     Invariants: available_cash == base.available_cash - reserved cash + credited sale proceeds
-    (credits happen only on the target-weights path); position(sym).qty ==
-    base qty - reserved sells (never below zero); everything else delegates to the base view.
+    (credits happen only on the target-weights path; with a tax model a spot credit is net of
+    the sale's withholding, FIFO-consistent across the credited sells of a symbol);
+    position(sym).qty == base qty - reserved sells (never below zero); everything else
+    delegates to the base view.
     On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
     base posted_margin, and reserve/credit_sale follow INTERFACES 16.7.
     """
@@ -146,8 +151,11 @@ class _ReservingView:
         base: PortfolioView,
         instruments: Mapping[str, Instrument],
         last_close: Mapping[str, float],
+        withholding: _Withholding | None = None,
     ) -> None:
         self._base = base
+        self._withholding = withholding
+        self._credited: dict[str, float] = {}
         self._inst = instruments
         self._last_close = last_close
         self._cash = 0.0
@@ -220,7 +228,13 @@ class _ReservingView:
             self._cash -= close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
             return
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
-        self._cash -= order.qty * self._last_close[order.symbol] * (1 - rate) * (1 - buffer)
+        ref = self._last_close[order.symbol]
+        net = order.qty * ref * (1 - rate) * (1 - buffer)
+        if self._withholding is not None:
+            skip = self._credited.get(order.symbol, 0.0)
+            net -= self._withholding(order.symbol, order.qty, ref, skip)
+            self._credited[order.symbol] = skip + order.qty
+        self._cash -= net
 
     @property
     def ts(self) -> datetime | None:
@@ -288,11 +302,34 @@ def _guard[**P, T](
         raise StrategyError(f"{what} raised {type(exc).__name__}: {exc}{where}") from exc
 
 
-def _apply(fills: Sequence[Fill], portfolio: Portfolio, log: EventLog) -> None:
+@dataclass(frozen=True, slots=True)
+class _Taxing:
+    """A run's tax model, lot book and instruments (spot only)."""
+
+    model: TaxModel
+    lots: LotBook
+    insts: Mapping[str, Instrument]
+
+    def withholding(self, symbol: str, qty: float, price: float, skip_qty: float) -> float:
+        fee = qty * price * self.insts[symbol].taker_fee
+        return self.model.sale_withholding(symbol, qty, price, fee, self.lots, skip_qty)
+
+
+def _apply_tax(events: Sequence[TaxEvent], portfolio: Portfolio, log: EventLog) -> None:
+    for event in events:
+        portfolio.apply_tax(event)
+        log.record_tax(event)
+
+
+def _apply(
+    fills: Sequence[Fill], portfolio: Portfolio, log: EventLog, taxing: _Taxing | None = None
+) -> None:
     for fill in fills:
         portfolio.apply_fill(fill)
         log.record_fill(fill)
-        # M8: tax hook here
+        if taxing is not None:
+            events = taxing.model.on_fill(fill, taxing.lots, taxing.insts[fill.symbol])
+            _apply_tax(events, portfolio, log)
 
 
 def _check_wiring(strategy: Strategy, feed: DataFeed) -> tuple[tuple[Instrument, ...], int, bool]:
@@ -428,11 +465,25 @@ def run_engine(
     portfolio: Portfolio,
     log: EventLog,
     config: EngineConfig,
+    *,
+    tax: TaxModel | None = None,
+    lots: LotBook | None = None,
 ) -> EngineResult:
-    """Run the DESIGN section 5 loop over every step of `feed` and return the result."""
+    """Run the DESIGN section 5 loop over every step of `feed` and return the result.
+
+    `tax` and `lots` come together (the same objects the broker holds): each sale fill is then
+    taxed at once, TDS is released at the first step after fiscal year-end, and the drawdown
+    kill counts held TDS. Without them nothing tax-related runs. Spot only.
+    """
+    if (tax is None) != (lots is None):
+        raise EngineError("run_engine: tax and lots must be given together")
     instruments, warmup, perp = _check_wiring(strategy, feed)
+    if perp and tax is not None and not isinstance(tax, NoTax):
+        raise EngineError("run_engine: perp tax is not modelled; use NoTax or no tax model")
     inst_by_sym = {i.symbol: i for i in instruments}
-    peak = portfolio.equity
+    taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
+    withholding = None if taxing is None else taxing.withholding
+    peak = portfolio.equity + portfolio.tds_held
     killed_at: datetime | None = None
     kill_ids: dict[str, str] = {}
     seen: set[str] = set()
@@ -447,11 +498,13 @@ def run_engine(
             log.record_equity(pending)
         ts = step.ts
         last_ts = ts
+        if taxing is not None:
+            _apply_tax(taxing.model.on_period_end(ts), portfolio, log)
         _apply_funding(step.funding, ts, portfolio, log)
         if perp:
             _liquidation_pass(step.bars, ts, "open", portfolio, broker, log)
         fills = broker.process(step)
-        _apply(fills, portfolio, log)
+        _apply(fills, portfolio, log, taxing)
         if perp:
             _liquidation_pass(step.bars, ts, "range", portfolio, broker, log)
         for sym, bar in step.bars.items():
@@ -464,7 +517,7 @@ def run_engine(
 
         k = config.max_drawdown_kill
         if k is not None and killed_at is None:
-            equity = portfolio.equity
+            equity = portfolio.equity + portfolio.tds_held  # held TDS is paid, not lost
             peak = max(peak, equity)
             if equity <= peak * (1 - k) + _KILL_REL_TOL * peak:
                 killed_at = ts
@@ -505,8 +558,9 @@ def run_engine(
             if ready:
                 raw: object = _guard("on_bar", ts, strategy.on_bar, ctx)
                 _submit_intent(
-                    raw, ctx, config, broker, log, inst_by_sym, last_close, seen, portfolio
-                )
+                    raw, ctx, config, broker, log, inst_by_sym, last_close, seen, portfolio,
+                    withholding,
+                )  # fmt: skip
         pending = portfolio.snapshot()
 
     if last_ts is None:
@@ -516,7 +570,7 @@ def run_engine(
         _apply_funding(feed.trailing_funding(), last_ts, portfolio, log)
     if config.close_at_end:
         orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", perp=perp)
-        _apply(broker.settle_at_close(last_ts, orders), portfolio, log)
+        _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
     log.record_equity(portfolio.snapshot())
     return EngineResult(
         equity=log.equity(),
@@ -553,18 +607,21 @@ def _submit_intent(
     last_close: Mapping[str, float],
     seen: set[str],
     portfolio: Portfolio,
+    withholding: _Withholding | None = None,
 ) -> None:
     if isinstance(raw, NoAction):
         return
     if not isinstance(raw, Orders | TargetWeights):
         raise StrategyError(f"on_bar returned {type(raw).__name__}, not an Intent")
-    view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
+    view = _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
     open_orders = broker.open_orders()
     for o in open_orders:
         view.reserve(o)
     if isinstance(raw, TargetWeights):
         # Errors from weights_to_orders are raised after on_bar returned: not guarded.
-        orders, skipped = _target_orders(raw, ctx, config, open_orders, portfolio, view, None)
+        orders, skipped = _target_orders(
+            raw, ctx, config, open_orders, portfolio, view, withholding
+        )
         for sk in skipped:
             log.record_skipped(sk)
         for o in open_orders:
@@ -584,7 +641,7 @@ def _target_orders(
     open_orders: Sequence[Order],
     portfolio: Portfolio,
     view: _ReservingView,
-    withholding: Callable[[str, float, float, float], float] | None,
+    withholding: _Withholding | None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """weights_to_orders with the extras this run needs (perp leverage or sale withholding).
 
