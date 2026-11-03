@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from bt.core.errors import BtError, ConfigError, RunError, StrategyError
 from bt.runs.config import (
+    AssumedRampConfig,
     IndiaVdaConfig,
     RunConfig,
     config_to_toml,
@@ -384,6 +385,7 @@ b = [20, 60]
 fees = "venue"
 slippage = { model = "fixed_bps", bps = 5.0 }
 tax = { model = "none" }
+ramp = { model = "assumed", on_bps = 100.0, off_bps = 100.0, label = "INR<->USDT ramp: assumed 1% each way, unverified" }
 
 [engine]
 rebalance_band = 0.02
@@ -392,7 +394,7 @@ global_max_leverage = 2.0
 max_drawdown_kill = 0.4
 gap_buffer = 0.005
 perp_leverage = 2.0
-"""
+"""  # noqa: E501
 
 
 def test_golden_toml(tmp_path: Path) -> None:
@@ -440,3 +442,60 @@ def test_perp_leverage_default_and_round_trip(tmp_path: Path) -> None:
         assert c2.engine.perp_leverage == pytest.approx(float(v), abs=1e-12)
         back = RunConfig.model_validate(tomllib.loads(config_to_toml(c2)))
         assert back == c2
+
+
+def test_ramp_default(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL)
+    assert c.costs.ramp == AssumedRampConfig(
+        on_bps=100.0, off_bps=100.0, label="INR<->USDT ramp: assumed 1% each way, unverified"
+    )
+
+
+def test_ramp_none_and_rejections(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ['costs.ramp={model="none"}'])
+    assert c.costs.ramp.model == "none"
+    for bad in (
+        'costs.ramp={model="assumed",on_bps=10000}',
+        'costs.ramp={model="assumed",off_bps=10000}',
+        'costs.ramp={model="assumed",on_bps=-1}',
+        'costs.ramp={model="assumed",on_bps=true}',
+        'costs.ramp={model="assumed",label="  "}',
+    ):
+        with pytest.raises(ConfigError):
+            _load(tmp_path, MINIMAL, [bad])
+
+
+def test_fees_deductible(tmp_path: Path) -> None:
+    assert IndiaVdaConfig().fees_deductible is False
+    c = _load(tmp_path, MINIMAL, ['costs.tax={model="india_vda",fees_deductible=true}'])
+    assert isinstance(c.costs.tax, IndiaVdaConfig)
+    assert c.costs.tax.fees_deductible is True
+
+
+def test_perp_india_vda_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="pending CA"):
+        _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp"])
+    assert c.costs.tax.model == "none"
+    c = _load(tmp_path, MINIMAL, ["universe.kind=spot", "costs.tax.model=india_vda"])
+    assert c.costs.tax == IndiaVdaConfig()
+
+
+def test_override_none_to_vda_defaults(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ["costs.tax.model=india_vda"])
+    assert c.costs.tax == IndiaVdaConfig()
+    assert isinstance(c.costs.tax, IndiaVdaConfig)
+    assert c.costs.tax.rate == pytest.approx(0.30, abs=1e-12)
+    assert c.costs.tax.cess == pytest.approx(0.04, abs=1e-12)
+    assert c.costs.tax.tds_rate == pytest.approx(0.01, abs=1e-12)
+
+
+def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:
+    for ov in (
+        [],
+        ['costs.ramp={model="none"}'],
+        ['costs.ramp={model="assumed",on_bps=50.5,off_bps=0,label="x \\"q\\""}'],
+        ['costs.tax={model="india_vda",fees_deductible=true}'],
+    ):
+        c = _load(tmp_path, MINIMAL, ov)
+        assert RunConfig.model_validate(tomllib.loads(config_to_toml(c))) == c

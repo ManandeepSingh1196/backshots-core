@@ -154,6 +154,34 @@ class IndiaVdaConfig(BaseModel):
     perp_taxed_as_vda: _Bool = True
     funding_taxable: _Bool = True
     tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.01
+    fees_deductible: _Bool = False
+
+
+class NoRampConfig(BaseModel):
+    """No rupee ramp cost. Invariants: frozen."""
+
+    model_config = _MODEL
+
+    model: Literal["none"] = "none"
+
+
+class AssumedRampConfig(BaseModel):
+    """Assumed INR<->USDT ramp cost, reports only. Invariants: frozen; 0 <= on_bps, off_bps <
+    10_000; label non-empty after strip."""
+
+    model_config = _MODEL
+
+    model: Literal["assumed"] = "assumed"
+    on_bps: Annotated[_Num, Field(ge=0, lt=10_000)] = 100.0
+    off_bps: Annotated[_Num, Field(ge=0, lt=10_000)] = 100.0
+    label: str = "INR<->USDT ramp: assumed 1% each way, unverified"
+
+    @field_validator("label")
+    @classmethod
+    def _check_label(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("label must be non-empty")
+        return v
 
 
 class CostsSection(BaseModel):
@@ -164,6 +192,9 @@ class CostsSection(BaseModel):
     fees: Literal["venue"] = "venue"
     slippage: FixedBpsSlippage = FixedBpsSlippage()
     tax: Annotated[NoTaxConfig | IndiaVdaConfig, Field(discriminator="model")] = NoTaxConfig()
+    ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = (
+        AssumedRampConfig()
+    )
 
 
 class EngineSection(BaseModel):
@@ -228,6 +259,14 @@ class RunConfig(BaseModel):
     def _check_params(cls, v: object) -> object:
         _check_json(v)
         return v
+
+    @model_validator(mode="after")
+    def _check_perp_tax(self) -> "RunConfig":
+        if self.universe.kind == "perp" and self.costs.tax.model == "india_vda":
+            raise ConfigError(
+                'perp tax is not modelled: pending CA advice; use tax = { model = "none" }'
+            )
+        return self
 
 
 def _no_times(v: object) -> None:
