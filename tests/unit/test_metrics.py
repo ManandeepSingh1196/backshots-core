@@ -2,6 +2,7 @@
 
 import math
 import pickle
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,14 +11,17 @@ from bt.analytics.metrics import (
     BENCHMARK_KEYS,
     PERIODS_PER_YEAR,
     CurveStats,
+    RampFractions,
     _trade_stats,  # pyright: ignore[reportPrivateUsage]
     compute_metrics,
     curve_stats,
     drawdown_series,
+    tax_by_fiscal_year,
     yearly_returns,
 )
 from bt.core.errors import InvariantError
 from bt.core.events import EquitySnapshot, LiquidationRecord, OrderRecord, SkippedOrder
+from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Order, OrderStatus, Side
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineResult
@@ -272,6 +276,22 @@ _CURVE_FIELDS = [
 _EXPECTED_KEYS = (
     {f"{f}_{s}" for f in _CURVE_FIELDS for s in ("pre_tax", "after_tax")}
     | {
+        f"{f}_{s}"
+        for f in ("rupees_out_inr", "return_after_ramp")
+        for s in ("pre_tax", "after_tax")
+    }
+    | {
+        "tds_held_end_usdt",
+        "tds_held_end_inr",
+        "tax_effective_rate",
+        "n_disposals",
+        "n_loss_disposals",
+        "ramp_on_frac",
+        "ramp_off_frac",
+        "rupees_in_inr",
+        "cost_ramp_inr",
+    }
+    | {
         "initial_equity_usdt",
         "initial_equity_inr",
         "inr_per_usdt",
@@ -442,3 +462,85 @@ def test_liquidation_orders_in_replay_by_phase() -> None:
     r2 = _perp_result(fills, (_liq(1, 10.0, 500.0, "range"),))
     # range liquidation after the day-1 BUY: the replay is flat afterwards either way
     assert _trade_stats(r2)[2] == pytest.approx([-500.0], abs=1e-9)
+
+
+# ---- T072: tax, TDS and ramp ----
+
+
+def _tax_result(tds: float = 0.0, eq: float = 1049.01) -> EngineResult:
+    snaps = tuple(
+        EquitySnapshot(D1 + timedelta(days=i), eq, eq, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.92, tds)
+        for i in range(3)
+    )
+    ev = (
+        TaxEvent(D1, "AAA", "disposal", 35.0, 10.92, 2024),
+        TaxEvent(D1, "AAA", "tds_withheld", 210.0, 2.10, 2024),
+        TaxEvent(D1, "BBB", "disposal", 0.0, 0.0, 2024),
+        TaxEvent(D1, "BBB", "tds_withheld", 60.0, 0.60, 2024),
+        TaxEvent(D1 + timedelta(days=400), "AAA", "tds_released", 2.70, -2.70, 2024),
+    )
+    return EngineResult(snaps, (), (), (), (), ev, None, False, taxes=ev)
+
+
+def test_ramp_hand_numbers() -> None:
+    r = _result([1000.0, 1411.7647058823, 1411.7647058823])
+    m = compute_metrics(r, "1d", 1176.4705882353, 85.0, ramp=RampFractions(0.01, 0.01))
+    assert m["initial_equity_inr"] == pytest.approx(100000.0, abs=1e-6)
+    assert m["rupees_in_inr"] == pytest.approx(101010.10101, abs=1e-4)
+    assert m["rupees_out_inr_after_tax"] == pytest.approx(118800.0, abs=1e-4)
+    assert m["cost_ramp_inr"] == pytest.approx(2210.10101, abs=1e-4)
+    assert m["return_after_ramp_after_tax"] == pytest.approx(0.17612, abs=1e-5)
+    assert m["ramp_on_frac"] == 0.01
+    z = compute_metrics(r, "1d", 1176.4705882353, 85.0)
+    assert z["rupees_in_inr"] == pytest.approx(100000.0, abs=1e-6)
+    assert z["rupees_out_inr_after_tax"] == pytest.approx(120000.0, abs=1e-4)
+    assert z["cost_ramp_inr"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_after_tax_curve_adds_tds_and_shadow_is_pre_tax() -> None:
+    r = _tax_result(tds=1.30)
+    shadow_snaps = tuple(replace(s, equity=1059.67, tax_paid=0.0, tds_held=0.0) for s in r.equity)
+    m = compute_metrics(r, "1d", 1000.0, 85.0, pre_tax=replace(r, equity=shadow_snaps))
+    assert m["final_equity_usdt_after_tax"] == pytest.approx(1050.31, abs=1e-9)
+    assert m["final_equity_usdt_pre_tax"] == pytest.approx(1059.67, abs=1e-9)
+    old = compute_metrics(r, "1d", 1000.0, 85.0)
+    assert old["final_equity_usdt_pre_tax"] == pytest.approx(1049.01 + 10.92, abs=1e-9)
+
+
+def test_tax_by_fiscal_year() -> None:
+    rows = tax_by_fiscal_year(_tax_result().taxes)
+    assert len(rows) == 1
+    assert rows[0][0] == 2024
+    assert rows[0][1:] == pytest.approx((10.92, 2.70, 2.70), abs=1e-9)
+    bad = TaxEvent(D1, "A", "disposal", 1.0, 0.3)
+    with pytest.raises(InvariantError):
+        tax_by_fiscal_year([bad])
+
+
+def test_tax_keys() -> None:
+    m = compute_metrics(_tax_result(tds=1.30), "1d", 1000.0, 85.0)
+    assert m["cost_tax_usdt"] == pytest.approx(10.92, abs=1e-12)
+    assert m["cost_tax_inr"] == pytest.approx(928.20, abs=1e-9)
+    assert m["tds_held_end_usdt"] == pytest.approx(1.30, abs=1e-12)
+    assert m["tds_held_end_inr"] == pytest.approx(110.5, abs=1e-9)
+    assert m["n_disposals"] == 2.0
+    assert m["n_loss_disposals"] == 1.0
+    assert m["tax_effective_rate"] == pytest.approx(0.312, abs=1e-12)
+    assert math.isnan(compute_metrics(_result(), "1d", 1000.0, 85.0)["tax_effective_rate"])
+
+
+def test_mismatched_shadow_timestamps() -> None:
+    r = _tax_result()
+    shadow = replace(r, equity=r.equity[:2])
+    with pytest.raises(InvariantError):
+        compute_metrics(r, "1d", 1000.0, 85.0, pre_tax=shadow)
+    shifted = tuple(replace(s, ts=s.ts + timedelta(hours=1)) for s in r.equity)
+    with pytest.raises(InvariantError):
+        compute_metrics(r, "1d", 1000.0, 85.0, pre_tax=replace(r, equity=shifted))
+
+
+def test_tax_free_result_pre_tax_equals_after_tax() -> None:
+    m = compute_metrics(_result(), "1d", 1000.0, 85.0)
+    assert m["final_equity_usdt_pre_tax"] == m["final_equity_usdt_after_tax"]
+    assert m["cost_tax_usdt"] == 0.0
+    assert m["n_disposals"] == 0.0

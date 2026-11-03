@@ -14,6 +14,7 @@ from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.margin import split_close
 from bt.core.rounding import QTY_REL_TOL
+from bt.core.tax import TaxEvent
 from bt.core.types import OrderStatus, Side
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineResult
@@ -261,14 +262,91 @@ def _trade_stats(result: EngineResult) -> tuple[int, int, list[float]]:
     return rep.n_buys, rep.n_sells, list(rep.pnls)
 
 
+@dataclass(frozen=True, slots=True)
+class RampFractions:
+    """On- and off-ramp fees as fractions of the amount moved.
+
+    Invariants: on and off are in [0, 1).
+    """
+
+    on: float
+    off: float
+
+    def __post_init__(self) -> None:
+        for name, v in (("on", self.on), ("off", self.off)):
+            if not (math.isfinite(v) and 0.0 <= v < 1.0):
+                raise InvariantError(f"RampFractions.{name} must be in [0, 1), got {v!r}")
+
+
+def tax_by_fiscal_year(taxes: Sequence[TaxEvent]) -> list[tuple[int, float, float, float]]:
+    """(fy, disposal tax, TDS withheld, TDS released for that fy) in USDT, sorted by fy.
+
+    A release is filed under the FY it releases from (event.fy), not the FY of its ts; an event
+    whose fy is None raises InvariantError."""
+    rows: dict[int, list[float]] = {}
+    for e in taxes:
+        if e.fy is None:
+            raise InvariantError(f"tax event {e.kind} at {e.ts} has no fiscal year")
+        row = rows.setdefault(e.fy, [0.0, 0.0, 0.0])
+        if e.kind in ("disposal", "funding"):
+            row[0] += e.tax
+        elif e.kind == "tds_withheld":
+            row[1] += e.tax
+        else:
+            row[2] += -e.tax
+    return [(fy, r[0], r[1], r[2]) for fy, r in sorted(rows.items())]
+
+
+def pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[float]:
+    """The pre-tax equity curve: the shadow run's equity when given, else equity + tax_paid.
+
+    The shadow's snapshot timestamps must equal the result's exactly, else InvariantError."""
+    snaps = result.equity
+    if pre_tax is None:
+        return [s.equity + s.tax_paid for s in snaps]
+    shadow = pre_tax.equity
+    if [s.ts for s in shadow] != [s.ts for s in snaps]:
+        raise InvariantError("pre_tax run's equity timestamps differ from the result's")
+    return [s.equity for s in shadow]
+
+
+def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFractions) -> None:
+    last = result.equity[-1]
+    inr = m["inr_per_usdt"]
+    disposals = [e for e in result.taxes if e.kind == "disposal"]
+    gains = math.fsum(e.taxable_amount for e in disposals if e.taxable_amount > 0)
+    m["tds_held_end_usdt"] = float(last.tds_held)
+    m["tds_held_end_inr"] = float(last.tds_held * inr)
+    m["tax_effective_rate"] = float(m["cost_tax_usdt"] / gains) if gains > 0 else _NAN
+    m["n_disposals"] = float(len(disposals))
+    m["n_loss_disposals"] = float(sum(e.taxable_amount <= 0 for e in disposals))
+    m["ramp_on_frac"] = float(ramp.on)
+    m["ramp_off_frac"] = float(ramp.off)
+    rupees_in = m["initial_equity_inr"] / (1.0 - ramp.on)
+    m["rupees_in_inr"] = float(rupees_in)
+    m["cost_ramp_inr"] = float(
+        rupees_in - m["initial_equity_inr"] + m["final_equity_inr_after_tax"] * ramp.off
+    )
+    for sfx in ("pre_tax", "after_tax"):
+        out = m[f"final_equity_inr_{sfx}"] * (1.0 - ramp.off)
+        m[f"rupees_out_inr_{sfx}"] = float(out)
+        m[f"return_after_ramp_{sfx}"] = float(out / rupees_in - 1.0)
+
+
 def compute_metrics(
-    result: EngineResult, timeframe: Timeframe, initial_equity: float, inr_per_usdt: float
+    result: EngineResult,
+    timeframe: Timeframe,
+    initial_equity: float,
+    inr_per_usdt: float,
+    *,
+    pre_tax: EngineResult | None = None,
+    ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
 ) -> dict[str, float]:
     """Return every DESIGN section 8 metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
     ts = [s.ts for s in snaps]
-    after = [s.equity for s in snaps]
-    pre = [s.equity + s.tax_paid for s in snaps]
+    after = [s.equity + s.tds_held for s in snaps]
+    pre = pre_tax_curve(result, pre_tax)
     m: dict[str, float] = {}
 
     for sfx, curve in (("pre_tax", pre), ("after_tax", after)):
@@ -302,6 +380,8 @@ def compute_metrics(
     m["cost_total_usdt"] = float(total)
     m["cost_total_inr"] = float(total * inr_per_usdt)
     m["cost_total_frac"] = float(total / initial_equity)
+
+    _add_tax_and_ramp(m, result, ramp)
 
     notional = math.fsum(f.qty * f.price for f in result.fills)
     m["traded_notional_usdt"] = float(notional)
