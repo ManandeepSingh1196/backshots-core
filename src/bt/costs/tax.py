@@ -4,7 +4,7 @@ import math
 from datetime import datetime
 
 from bt.core.clock import ensure_utc
-from bt.core.errors import ConfigError
+from bt.core.errors import ConfigError, InvariantError
 from bt.core.tax import (
     LotBook,
     TaxEvent,
@@ -55,6 +55,13 @@ def _rate(name: str, value: float) -> float:
     return float(value)
 
 
+def _check_price_fee(price: float, fee: float) -> None:
+    if not (math.isfinite(price) and price > 0.0):
+        raise InvariantError(f"price must be finite and > 0, got {price!r}")
+    if not (math.isfinite(fee) and fee >= 0.0):
+        raise InvariantError(f"fee must be finite and >= 0, got {fee!r}")
+
+
 class IndiaVDA:
     """Spot India VDA tax: flat rate plus cess on each sale's positive gain, 1% TDS.
 
@@ -85,6 +92,7 @@ class IndiaVDA:
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         if inst.kind is not InstrumentKind.SPOT:
             raise ConfigError(_PERP_MSG)
+        _check_price_fee(fill.price, fill.fee)
         if fill.side is Side.BUY:
             unit = fill.price + (fill.fee / fill.qty if self._fees_deductible else 0.0)
             lots.add(fill.symbol, fill.qty, unit, fill.ts)
@@ -135,6 +143,7 @@ class IndiaVDA:
         lots: LotBook,
         skip_qty: float = 0.0,
     ) -> float:
+        _check_price_fee(price, fee)
         gross = qty * price
         gain = gross - lots.peek_cost(symbol, qty, skip_qty)
         if self._fees_deductible:
