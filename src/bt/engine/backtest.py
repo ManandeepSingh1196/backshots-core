@@ -13,18 +13,21 @@ from bt.analytics.benchmark import (
     benchmark_metrics,
     buy_hold_curve,
 )
-from bt.analytics.metrics import compute_metrics
+from bt.analytics.metrics import RampFractions, compute_metrics, tax_by_fiscal_year
 from bt.analytics.report import render_report
-from bt.core.errors import ConfigError, DataError, InvariantError
+from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
+from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
+from bt.costs.tax import IndiaVDA, NoTax
 from bt.data.catalog import Catalog
-from bt.data.feed import ParquetFeed
+from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
-from bt.engine.loop import EngineConfig, run_engine
+from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
+from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import check_window
 from bt.runs.config import RunConfig, resolve_config
@@ -37,6 +40,7 @@ from bt.runs.fingerprint import (
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
 from bt.runs.meta import RunMeta, git_info, package_versions
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
+from bt.strategy.base import Strategy
 from bt.strategy.registry import build_params, get_strategy
 
 
@@ -98,6 +102,94 @@ def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class _TaxParts:
+    """One engine pass's tax model and lot book; the broker and the engine must share them."""
+
+    model: TaxModel
+    lots: LotBook
+
+
+def _tax_model(cfg: RunConfig) -> NoTax | IndiaVDA:
+    """A fresh tax model for one engine pass (it is stateful, so never reused across passes)."""
+    tax = cfg.costs.tax
+    if tax.model == "none":
+        return NoTax()
+    if cfg.universe.kind == "perp":
+        raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
+    return IndiaVDA(tax.rate, tax.cess, tax.tds_rate, fees_deductible=tax.fees_deductible)
+
+
+def _fresh_tax_parts(cfg: RunConfig) -> _TaxParts | None:
+    """New model and lot book for a taxed pass; None for tax none (the engine runs untaxed)."""
+    if cfg.costs.tax.model == "none":
+        return None
+    return _TaxParts(_tax_model(cfg), FifoLotBook())
+
+
+def _check_same_tax(broker: _TaxParts | None, engine: _TaxParts | None) -> None:
+    """EngineError unless the broker and the engine hold the very same model and lot book."""
+    if broker is engine:
+        return
+    same = (
+        broker is not None
+        and engine is not None
+        and broker.model is engine.model
+        and broker.lots is engine.lots
+    )
+    if not same:
+        raise EngineError("broker and engine must share one tax model and one lot book")
+
+
+def _ramp_fractions(cfg: RunConfig) -> RampFractions:
+    ramp = cfg.costs.ramp
+    if ramp.model == "none":
+        return RampFractions(0.0, 0.0)
+    return RampFractions(ramp.on_bps / 10_000, ramp.off_bps / 10_000)
+
+
+def _fy_metrics(result: EngineResult) -> dict[str, float]:
+    """Per-fiscal-year tax keys the report reads, in USDT."""
+    out: dict[str, float] = {}
+    for fy, tax, withheld, released in tax_by_fiscal_year(result.taxes):
+        out[f"tax_fy_{fy}_usdt"] = float(tax)
+        out[f"tds_withheld_fy_{fy}_usdt"] = float(withheld)
+        out[f"tds_released_fy_{fy}_usdt"] = float(released)
+    return out
+
+
+def _engine_pass(
+    cfg: RunConfig,
+    insts: Sequence[Instrument],
+    strategy: Strategy,
+    feed: DataFeed,
+    ecfg: EngineConfig,
+    initial: float,
+    broker_tax: _TaxParts | None,
+    engine_tax: _TaxParts | None,
+) -> EngineResult:
+    """One engine run on fresh components; the pre-tax shadow pass passes None for both."""
+    _check_same_tax(broker_tax, engine_tax)
+    perp = cfg.universe.kind == "perp"
+    log = EventLog()
+    pf = Portfolio(initial, insts, margin_leverage=cfg.engine.perp_leverage if perp else 1.0)
+    broker = BrokerSim(
+        insts,
+        VenueFees(),
+        FixedBps(cfg.costs.slippage.bps),
+        pf.view(),
+        log,
+        ttl_bars=cfg.engine.order_ttl_bars,
+        tax=None if broker_tax is None else broker_tax.model,
+        lots=None if broker_tax is None else broker_tax.lots,
+    )
+    if engine_tax is None:
+        return run_engine(strategy, feed, broker, pf, log, ecfg)
+    return run_engine(
+        strategy, feed, broker, pf, log, ecfg, tax=engine_tax.model, lots=engine_tax.lots
+    )
+
+
 def run_backtest(
     config: RunConfig,
     *,
@@ -111,8 +203,8 @@ def run_backtest(
     holdout set unless `allow_holdout` is True."""
     cfg = resolve_config(config)
     check_window(cfg.run.start, cfg.run.end, "holdout" if allow_holdout else "validation")
-    if cfg.costs.tax.model != "none":
-        raise ConfigError('india_vda tax arrives in M8; use tax = { model = "none" }')
+    if cfg.costs.tax.model != "none" and cfg.universe.kind == "perp":
+        raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
 
     catalog = Catalog(data_dir)
     insts = _select_instruments(catalog, cfg)
@@ -122,12 +214,11 @@ def run_backtest(
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy)
-    strategy = strategy_cls(build_params(strategy_cls, cfg.params), insts)
-    warmup = strategy.warmup_bars()
+    params = build_params(strategy_cls, cfg.params)
+    warmup = strategy_cls(params, insts).warmup_bars()
 
     start = datetime.combine(cfg.run.start, time(0), UTC)
     end = datetime.combine(cfg.run.end + timedelta(days=1), time(0), UTC)  # end is inclusive
-    feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
 
     bench = _benchmark_instrument(catalog, tf)
     fp_insts = insts
@@ -138,16 +229,6 @@ def run_backtest(
     config_sha256 = hashlib.sha256(canonical_json(cfg.model_dump(mode="json")).encode()).hexdigest()
 
     initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
-    log = EventLog()
-    pf = Portfolio(initial, insts, margin_leverage=cfg.engine.perp_leverage if perp else 1.0)
-    broker = BrokerSim(
-        insts,
-        VenueFees(),
-        FixedBps(cfg.costs.slippage.bps),
-        pf.view(),
-        log,
-        ttl_bars=cfg.engine.order_ttl_bars,
-    )
     kill = cfg.engine.max_drawdown_kill
     ecfg = EngineConfig(
         cfg.run.close_at_end,
@@ -159,10 +240,22 @@ def run_backtest(
 
     started_at = _utcnow()
     run_id = next_run_id(runs_dir, started_at, cfg.run.strategy, hash8)
-    result = run_engine(strategy, feed, broker, pf, log, ecfg)
 
-    metrics = compute_metrics(result, tf, initial, cfg.run.inr_per_usdt)
-    equity = equity_frame(result, tf)
+    def one_pass(p: _TaxParts | None) -> EngineResult:
+        # Fresh strategy and feed per pass: both are stateful.
+        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
+        return _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
+
+    parts = _fresh_tax_parts(cfg)
+    # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
+    pre_tax = None if parts is None else one_pass(None)
+    result = one_pass(parts)
+
+    metrics = compute_metrics(
+        result, tf, initial, cfg.run.inr_per_usdt, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+    )
+    metrics.update(_fy_metrics(result))
+    equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)
         bars = bars.filter((pl.col("ts") >= start) & (pl.col("ts") < end))
