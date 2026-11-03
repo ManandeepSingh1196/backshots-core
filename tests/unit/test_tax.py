@@ -1,11 +1,11 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from bt.core import tax as core_tax
-from bt.core.errors import ConfigError
+from bt.core.errors import ConfigError, InvariantError
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
 from bt.costs.tax import IndiaVDA, LotBook, NoTax, TaxEvent
@@ -157,36 +157,88 @@ def test_rupee_display_values() -> None:
     assert pytest.approx(229.50, abs=1e-9) == 2.70 * 85
 
 
-@given(
-    st.lists(
-        st.tuples(
-            st.booleans(),
-            st.floats(0.01, 5.0),
-            st.floats(1.0, 500.0),
-        ),
-        max_size=30,
-    )
+_OP = st.tuples(
+    st.booleans(),  # buy?
+    st.floats(0.01, 5.0),  # qty
+    st.floats(1.0, 500.0),  # price
+    st.floats(0.0, 0.01),  # fee rate on notional
+    st.integers(0, 120),  # days since previous op (spans several fiscal years)
 )
-def test_property_withholding_matches_events(ops: list[tuple[bool, float, float]]) -> None:
-    m, lots = IndiaVDA(), FifoLotBook()
+
+
+@given(st.lists(_OP, max_size=30), st.booleans())
+def test_property_independent_expectations(
+    ops: list[tuple[bool, float, float, float, int]], deductible: bool
+) -> None:
+    m, lots = IndiaVDA(fees_deductible=deductible), FifoLotBook()
     ts = _d(2024, 5, 1)
-    pos_gain_sum = 0.0
-    tax_sum = 0.0
-    for is_buy, qty, price in ops:
+    expected_tax = 0.0
+    actual_tax = 0.0
+    for is_buy, qty, price, fee_rate, days in ops:
+        ts = ts + timedelta(days=days)
+        fee = fee_rate * qty * price
         if is_buy:
-            m.on_fill(_fill(Side.BUY, qty, price, ts), lots, _inst())
+            m.on_fill(_fill(Side.BUY, qty, price, ts, fee=fee), lots, _inst())
             continue
         held = lots.qty("BTCUSDT")
         if held <= 0.0:
             continue
         q = min(qty, held)
-        expected = m.sale_withholding("BTCUSDT", q, price, 0.0, lots)
-        ev = m.on_fill(_fill(Side.SELL, q, price, ts), lots, _inst())
-        assert expected == pytest.approx(sum(e.tax for e in ev), abs=TOL)
-        d = _ev(ev, "disposal")
-        pos_gain_sum += max(d.taxable_amount, 0.0)
-        tax_sum += d.tax
-    assert tax_sum == pytest.approx(0.312 * pos_gain_sum, abs=TOL)
+        fee = fee_rate * q * price
+        # independent expectation, from the lot book before the sale
+        gain = q * price - (fee if deductible else 0.0) - lots.peek_cost("BTCUSDT", q)
+        want_tax = 0.312 * max(gain, 0.0)
+        want_tds = 0.01 * q * price  # on gross consideration
+        w = m.sale_withholding("BTCUSDT", q, price, fee, lots)
+        assert w == pytest.approx(want_tax + want_tds, abs=TOL)
+        ev = m.on_fill(_fill(Side.SELL, q, price, ts, fee=fee), lots, _inst())
+        assert sum(e.tax for e in ev) == pytest.approx(w, abs=TOL)
+        assert _ev(ev, "disposal").tax == pytest.approx(want_tax, abs=TOL)
+        assert _ev(ev, "tds_withheld").tax == pytest.approx(want_tds, abs=TOL)
+        expected_tax += want_tax
+        actual_tax += _ev(ev, "disposal").tax
+    assert actual_tax == pytest.approx(expected_tax, abs=TOL)
+
+
+def test_loss_then_gain_gain_taxed_in_full() -> None:
+    # buy 1 @100, buy 1 @200. Sell 1 @80: cost 100, gain -20, tax 0.
+    # Sell 1 @250: cost 200, gain +50, tax 0.312*50 = 15.6 (the -20 is not set off).
+    m, lots = IndiaVDA(), FifoLotBook()
+    m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1)), lots, _inst())
+    m.on_fill(_fill(Side.BUY, 1.0, 200.0, _d(2024, 5, 2)), lots, _inst())
+    e1 = m.on_fill(_fill(Side.SELL, 1.0, 80.0, _d(2024, 6, 1)), lots, _inst())
+    assert _ev(e1, "disposal").taxable_amount == pytest.approx(-20.0, abs=TOL)
+    assert _ev(e1, "disposal").tax == 0.0
+    e2 = m.on_fill(_fill(Side.SELL, 1.0, 250.0, _d(2024, 7, 1)), lots, _inst())
+    assert _ev(e2, "disposal").taxable_amount == pytest.approx(50.0, abs=TOL)
+    assert _ev(e2, "disposal").tax == pytest.approx(15.6, abs=TOL)
+    assert _ev(e2, "tds_withheld").tax == pytest.approx(2.5, abs=TOL)  # 0.01 * 250
+
+
+@pytest.mark.parametrize(
+    ("price", "fee"),
+    [
+        (float("nan"), 0.0),
+        (-5.0, 0.0),
+        (0.0, 0.0),
+        (float("inf"), 0.0),
+        (100.0, float("nan")),
+        (100.0, -0.1),
+    ],
+)
+@pytest.mark.parametrize("deductible", [False, True])
+def test_sale_withholding_rejects_bad_price_fee(price: float, fee: float, deductible: bool) -> None:
+    m, lots = _setup()
+    m = IndiaVDA(fees_deductible=deductible)
+    with pytest.raises(InvariantError):
+        m.sale_withholding("BTCUSDT", 1.0, price, fee, lots)
+
+
+def test_on_fill_rejects_negative_fee() -> None:
+    m, lots = IndiaVDA(), FifoLotBook()
+    with pytest.raises(InvariantError):
+        m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1), fee=-0.1), lots, _inst())
+    assert lots.qty("BTCUSDT") == 0.0
 
 
 def test_perp_and_funding_refused() -> None:
