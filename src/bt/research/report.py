@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from bt.analytics.metrics import BENCHMARK_KEYS, CurveStats
-from bt.analytics.report import SURVIVORSHIP_NOTE
+from bt.analytics.report import (
+    NO_RAMP_LINE,
+    PRE_TAX_NOTE,
+    SURVIVORSHIP_NOTE,
+    TAX_NOTE,
+    TAX_PENDING,
+)
 from bt.core.errors import ConfigError
 from bt.execution.slippage import DEFAULT_IMPACT_K
 from bt.research.gate import GATE_THRESHOLDS_CONFIRMED
@@ -28,8 +34,7 @@ if TYPE_CHECKING:
     from bt.research.stress import StressedCurve, StressResult
     from bt.research.sweep import SweepResult
     from bt.research.walkforward import FoldResult, WalkForwardResult
-
-TAX_PENDING: Final = "pending (M8)"
+    from bt.runs.config import RunConfig
 
 _NA: Final = "n/a"
 _MIN_WIDTH: Final = 60
@@ -119,7 +124,24 @@ def _dataset(access: ResearchAccess) -> str:
     )
 
 
-def _head(title: str, access: ResearchAccess, tax_pending: bool, width: int) -> list[str]:
+def _ramp_lines(config: RunConfig | None, width: int) -> list[str]:
+    """The ramp assumption: its label verbatim and the fees; reports only, not in any curve."""
+    if config is None:
+        return ["ramp: n/a (no runs)"]
+    ramp = config.costs.ramp
+    if ramp.model == "none":
+        return [NO_RAMP_LINE]
+    text = f"ramp: {ramp.label} (on {ramp.on_bps:g} bps, off {ramp.off_bps:g} bps; reports only)"
+    return _wrap(text, width, "  ")
+
+
+def _head(
+    title: str,
+    access: ResearchAccess,
+    tax_pending: bool,
+    width: int,
+    config: RunConfig | None = None,
+) -> list[str]:
     out = [title, *_wrap(_dataset(access), width, "  ")]
     if tax_pending:
         out += _wrap(
@@ -127,6 +149,10 @@ def _head(title: str, access: ResearchAccess, tax_pending: bool, width: int) -> 
             width,
             "  ",
         )
+    else:
+        out += _wrap(TAX_NOTE, width, "  ")
+        out += _wrap(PRE_TAX_NOTE, width, "  ")
+    out += _ramp_lines(config, width)
     return out
 
 
@@ -172,7 +198,7 @@ def render_sweep(result: SweepResult, *, width: int = 100) -> str:
     _check_width(width)
     rs = result.results
     pending = any(_is_pending(r) for r in rs)
-    out = _head("Sweep report", result.access, pending, width)
+    out = _head("Sweep report", result.access, pending, width, rs[0].config if rs else None)
     axes = ", ".join(f"{n}({len(v)})" for n, v in result.grid.axes)
     out += _wrap(f"Runs: {len(rs)}   grid axes: {axes or 'none'}", width, "  ")
     order = _sweep_order(rs)
@@ -306,7 +332,8 @@ def render_walkforward(result: WalkForwardResult, *, width: int = 100) -> str:
     """Render a walk-forward run: fold table, stitched stats, costs, warnings, data set."""
     _check_width(width)
     pending = any(_is_pending(f.test) for f in result.folds)
-    out = _head("Walk-forward report", result.access, pending, width)
+    cfg = result.folds[0].test.config if result.folds else None
+    out = _head("Walk-forward report", result.access, pending, width, cfg)
     out.append(
         f"Folds: {len(result.folds)}   runs: {result.n_runs}   "
         f"liquidated: {result.n_liquidated}   killed: {result.n_killed}"
@@ -391,7 +418,8 @@ def render_stress(result: StressResult, *, width: int = 100) -> str:
     """Render a stress run: one row per scenario with its delta from the baseline."""
     _check_width(width)
     pending = any(_is_pending(r) for r in result.results)
-    out = _head("Stress report", result.access, pending, width)
+    cfg = result.results[0].config if result.results else None
+    out = _head("Stress report", result.access, pending, width, cfg)
     out += ["", *_stress_tables([_sim_row(r) for r in result.results], width)]
     if any(r.scenario == "volume_slippage" for r in result.results):
         out += ["", *_wrap(_impact_line(), width, "  ")]
@@ -455,7 +483,10 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
     _check_width(width)
     pending = run.tax_model == "none"
     ev = run.evidence
-    out = _head("Promotion gate", run.access, pending, width)
+    folds = run.walkforward.folds
+    out = _head(
+        "Promotion gate", run.access, pending, width, folds[0].test.config if folds else None
+    )
     out.append(f"Tax model: {run.tax_model}")
     if not GATE_THRESHOLDS_CONFIRMED:
         out += _wrap(
@@ -471,9 +502,9 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
         f"after-tax {_cell(ev.oos_sharpe.after_tax, pending)}"
     )
     out.append(
-        f"  per-fold selection Sharpe: pre-tax {_num(ev.selection_sharpe.pre_tax)}   "
-        f"after-tax {_cell(ev.selection_sharpe.after_tax, pending)}   "
-        "(selection check, not judged)"
+        "  selection check, not judged: "
+        f"pre-tax {_num(ev.selection_sharpe.pre_tax)}   "
+        f"after-tax {_cell(ev.selection_sharpe.after_tax, pending)}"
     )
 
     out += ["", "Gate items"]

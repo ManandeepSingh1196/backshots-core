@@ -214,11 +214,11 @@ def test_every_renderer_shows_costs_tax_columns_note_and_data_set() -> None:
 def test_tax_none_prints_pending_never_the_after_tax_sentinel() -> None:
     for name, text in all_renders().items():
         assert TAX_PENDING in text, name
-        assert "tax: pending (M8)" in text, name
+        assert "tax: pending (tax model none)" in text, name
         assert SENT not in text, name
         assert "7.77" not in text, name
     wf_text = render_walkforward(wf())
-    assert "  tax: pending (M8)" in wf_text
+    assert "  tax: pending (tax model none)" in wf_text
     assert "7.770%" not in wf_text
     assert "777.00%" not in wf_text
 
@@ -396,19 +396,22 @@ def test_stress_golden_text() -> None:
         [
             "Stress report",
             "Data set: design (windows end on or before 2023-12-31); validation and holdout closed",
-            "tax: pending (M8); the tax model is none, so no after-tax value is computed",
+            "tax: pending (tax model none); the tax model is none, so no after-tax value is "
+            "computed",
+            "ramp: INR<->USDT ramp: assumed 1% each way, unverified "
+            "(on 100 bps, off 100 bps; reports only)",
             "",
             "Sharpe by scenario (delta from baseline)",
-            "scenario  pre-tax  d pre-tax     after-tax   d after-tax",
-            "--------  -------  ---------  ------------  ------------",
-            "baseline    1.000     +0.000  pending (M8)  pending (M8)",
-            "fees_2x     0.750     -0.250  pending (M8)  pending (M8)",
+            "scenario  pre-tax  d pre-tax                 after-tax               d after-tax",
+            "--------  -------  ---------  ------------------------  ------------------------",
+            "baseline    1.000     +0.000  pending (tax model none)  pending (tax model none)",
+            "fees_2x     0.750     -0.250  pending (tax model none)  pending (tax model none)",
             "",
             "Costs by scenario (USDT)",
-            "scenario   fees  slippage  funding           tax",
-            "--------  -----  --------  -------  ------------",
-            "baseline  10.00      5.00     0.00  pending (M8)",
-            "fees_2x   20.00      5.00     0.00  pending (M8)",
+            "scenario   fees  slippage  funding                       tax",
+            "--------  -----  --------  -------  ------------------------",
+            "baseline  10.00      5.00     0.00  pending (tax model none)",
+            "fees_2x   20.00      5.00     0.00  pending (tax model none)",
             "",
             "Survivorship bias: fixed universe of today's majors; dead coins excluded.",
             "",
@@ -423,3 +426,34 @@ def test_no_run_dir_read(tmp_path: Path) -> None:
 
     s = replace(sweep(), run_dir=tmp_path / "does-not-exist")
     assert render_sweep(s) == render_sweep(sweep())
+
+
+def all_renders_taxed() -> dict[str, str]:
+    return {
+        "sweep": render_sweep(sweep(tax="india_vda")),
+        "walkforward": render_walkforward(wf(tax="india_vda")),
+        "stress": render_stress(stress(tax="india_vda")),
+        "gate": render_gate(gate_run("india_vda")),
+    }
+
+
+def test_every_renderer_has_ramp_line_and_cost_lines() -> None:
+    for renders in (all_renders(), all_renders_taxed()):
+        for name, text in renders.items():
+            assert "INR<->USDT ramp: assumed 1% each way, unverified" in text, name
+            for word in ("fees", "slippage", "funding", "tax"):
+                assert word in text, (name, word)
+
+
+def test_tax_notes_only_when_tax_on() -> None:
+    note = "Pre-tax = a separate run with tax off; it keeps more cash, so its trade sizes differ."
+    for name, text in all_renders_taxed().items():
+        flat = " ".join(text.split())
+        assert note in flat, name
+        assert "Conservative: Indian law allows later payment." in flat, name
+    for name, text in all_renders().items():
+        assert "separate run with tax off" not in text, name
+
+
+def test_gate_scope_stays_spot_only() -> None:
+    assert "scope: spot only" in render_gate(gate_run("none"))
