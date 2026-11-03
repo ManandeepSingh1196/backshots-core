@@ -19,10 +19,12 @@ from bt.core.types import (
     Side,
     Step,
 )
+from bt.costs.tax import IndiaVDA
 from bt.execution.broker import BacktestBroker, Broker
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
+from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 
 T0 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -686,3 +688,90 @@ def test_perp_dust_close_at_loss_is_not_refused_for_margin() -> None:
     b.submit([pord("c", "PAUSDT", Side.SELL, 0.9)])
     assert len(b.process(pstep(1, PAUSDT=30.0))) == 1
     assert _rejects(log) == {}
+
+
+# -- tax: a same-step buy cannot spend withheld tax ---------------------------------------
+
+
+def _free(symbol: str) -> Instrument:
+    return Instrument(
+        symbol, symbol, InstrumentKind.SPOT, "X", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0, 0.0
+    )
+
+
+def _taxed(
+    lot_spec: list[tuple[float, float]], held: float, opens: tuple[float, float]
+) -> tuple[BrokerSim, Step, EventLog]:
+    lots = FifoLotBook()
+    log = EventLog()
+    for qty, price in lot_spec:
+        lots.add("AAAUSDT", qty, price, T0)
+    a, c = _free("AAAUSDT"), _free("BBBUSDT")
+    b = BrokerSim(
+        [a, c],
+        VenueFees(),
+        FixedBps(0),
+        FakeView(0.0, {"AAAUSDT": held}),
+        log,
+        tax=IndiaVDA(),
+        lots=lots,
+    )
+    b.process(Step(T0, {}, []))
+    bars = {
+        "AAAUSDT": Bar("AAAUSDT", _t(1), opens[0], opens[0], opens[0], opens[0], 1.0, 1.0),
+        "BBBUSDT": Bar("BBBUSDT", _t(1), opens[1], opens[1], opens[1], opens[1], 1.0, 1.0),
+    }
+    return b, Step(_t(1), bars, []), log
+
+
+def test_tax_same_step_buy_cannot_spend_withheld_tax() -> None:
+    # Sell 1 AAA (lot @100) at 130: withheld 0.312*30 + 0.01*130 = 10.66, running cash 119.34.
+    for notional, ok in ((130.0, False), (119.0, True)):
+        b, st, _ = _taxed([(1.0, 100.0)], 1.0, (130.0, 100.0))
+        b.submit(
+            [
+                order("s", Side.SELL, 1.0),
+                order("b", Side.BUY, notional / 100.0, sym="BBBUSDT"),
+            ]
+        )
+        fills = b.process(st)
+        assert [f.order_id for f in fills] == (["s", "b"] if ok else ["s"])
+
+
+def test_tax_rejection_reason_is_insufficient_cash_at_fill() -> None:
+    b, st, log = _taxed([(1.0, 100.0)], 1.0, (130.0, 100.0))
+    b.submit([order("s", Side.SELL, 1.0), order("b", Side.BUY, 1.3, sym="BBBUSDT")])
+    b.process(st)
+    rejected = [r.reason for r in log.orders() if r.status == OrderStatus.REJECTED]
+    assert rejected == ["insufficient_cash_at_fill"]
+
+
+def test_tax_skip_qty_across_two_sells_in_one_step() -> None:
+    # lots 0.5@100, 0.5@200, open 150. First sell: withheld 8.55; second (skip 0.5): 0.75.
+    # Running cash 75 - 8.55 + 75 - 0.75 = 140.70.
+    for notional, ok in ((140.0, True), (141.0, False)):
+        b, st, _ = _taxed([(0.5, 100.0), (0.5, 200.0)], 1.0, (150.0, 100.0))
+        b.submit(
+            [
+                order("s1", Side.SELL, 0.5),
+                order("s2", Side.SELL, 0.5),
+                order("b", Side.BUY, notional / 100.0, sym="BBBUSDT"),
+            ]
+        )
+        ids = [f.order_id for f in b.process(st)]
+        assert ids == (["s1", "s2", "b"] if ok else ["s1", "s2"])
+
+
+def test_tax_settle_at_close_withholds() -> None:
+    b, st, _ = _taxed([(1.0, 100.0)], 1.0, (130.0, 100.0))
+    b.process(st)
+    (f,) = b.settle_at_close(_t(1), [order("c", Side.SELL, 1.0)])
+    assert f.price == pytest.approx(130.0, abs=1e-9)
+
+
+def test_tax_and_lots_must_come_together() -> None:
+    args = ([AAA], VenueFees(), FixedBps(10), FakeView(), EventLog())
+    with pytest.raises(ExecutionError):
+        BrokerSim(*args, tax=IndiaVDA())
+    with pytest.raises(ExecutionError):
+        BrokerSim(*args, lots=FifoLotBook())

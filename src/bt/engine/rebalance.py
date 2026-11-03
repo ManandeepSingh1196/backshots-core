@@ -2,7 +2,7 @@
 
 import math
 import numbers
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -115,6 +115,7 @@ def weights_to_orders(
     open_orders: Sequence[Order] = (),
     cash_buffer: float = 0.0,
     margin_leverage: float = 1.0,
+    sale_withholding: Callable[[str, float, float, float], float] | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """Turn target weights into sorted market orders plus logged skips.
 
@@ -128,7 +129,9 @@ def weights_to_orders(
     that, at ref prices, post-trade gross value is at most
     max(max_gross_leverage * equity, gross value before trading), counting positions left
     alone, and so that their margin fits the isolated-margin budget. margin_leverage is
-    ignored on spot.
+    ignored on spot. sale_withholding (spot only; None keeps the arithmetic unchanged) is
+    (symbol, qty, ref, skip_qty) -> cash withheld on a sale; it is subtracted from each market
+    sell's proceeds, so buys shrink by the existing scale factor instead of being rejected.
     """
     band, max_gross_leverage, cash_buffer = _check_args(band, max_gross_leverage, cash_buffer)
     margin_leverage = _check_leverage(margin_leverage)
@@ -163,7 +166,9 @@ def weights_to_orders(
             ctx, insts, symbols, w_in, equity, cash, band, max_gross_leverage,
             open_orders, cash_buffer, margin_leverage,
         )  # fmt: skip
-    return _spot_orders(ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer)
+    return _spot_orders(
+        ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer, sale_withholding
+    )
 
 
 def _spot_orders(
@@ -176,6 +181,7 @@ def _spot_orders(
     band: float,
     open_orders: Sequence[Order],
     cash_buffer: float,
+    sale_withholding: Callable[[str, float, float, float], float] | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     refs: dict[str, float] = {}
     sells: list[_Cand] = []
@@ -209,21 +215,35 @@ def _spot_orders(
     orders: list[Order] = []
     skipped: list[SkippedOrder] = []
     proceeds: list[float] = []
+    # qty of each symbol already counted as sold: open market sells first, then new sells
+    counted: dict[str, float] = {}
+    for o in open_orders:
+        if o.side == Side.SELL and o.type == OrderType.MARKET:
+            counted[o.symbol] = counted.get(o.symbol, 0.0) + o.qty
     for c in sells:
         reason = _filter(c.inst, c.qty, c.ref)
         if reason is not None:
             skipped.append(_skip(ctx.now, c, c.qty, reason))
             continue
         orders.append(_order(ctx.now, c, c.qty))
-        proceeds.append(c.qty * c.ref * (1 - c.rate) * (1 - cash_buffer))
+        gross = c.qty * c.ref * (1 - c.rate) * (1 - cash_buffer)
+        if sale_withholding is not None:
+            gross -= sale_withholding(c.symbol, c.qty, c.ref, counted.get(c.symbol, 0.0))
+        proceeds.append(gross)
 
+    open_skip: dict[str, float] = {}
     reserves: list[float] = []
     for o in open_orders:
         inst = insts[o.symbol]
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         if o.side == Side.SELL:
             if o.type == OrderType.MARKET:
-                proceeds.append(o.qty * refs[o.symbol] * (1 - rate) * (1 - cash_buffer))
+                net = o.qty * refs[o.symbol] * (1 - rate) * (1 - cash_buffer)
+                if sale_withholding is not None:
+                    skip = open_skip.get(o.symbol, 0.0)
+                    net -= sale_withholding(o.symbol, o.qty, refs[o.symbol], skip)
+                    open_skip[o.symbol] = skip + o.qty
+                proceeds.append(net)
             continue
         if o.type == OrderType.LIMIT and o.limit_price is not None:
             p = o.limit_price
