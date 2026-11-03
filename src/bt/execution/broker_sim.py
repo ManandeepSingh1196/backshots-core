@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from bt.core.clock import ensure_utc
@@ -10,6 +10,7 @@ from bt.core.errors import ExecutionError
 from bt.core.events import CancelReason, EventLog, OrderRecord, RejectReason
 from bt.core.margin import split_close
 from bt.core.rounding import close_tolerance
+from bt.core.tax import LotBook, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
@@ -49,6 +50,7 @@ class _Run:
     held: dict[str, float]
     posted: dict[str, float]
     avg: dict[str, float]
+    sold: dict[str, float] = field(default_factory=dict[str, float])  # spot qty sold this walk
 
 
 class BrokerSim:
@@ -58,7 +60,9 @@ class BrokerSim:
     ever; process() timestamps strictly increase; each order gets exactly ttl_bars
     fill chances; within a step orders that close a position are walked first, then
     sells, then buys, and fills are checked against running cash, holdings and margin
-    budgets; no partial fills; deterministic.
+    budgets; no partial fills; deterministic. With a tax model, a spot SELL credits running
+    cash net of tax.sale_withholding (so a same-step buy cannot spend withheld tax); `tax` and
+    `lots` are both given or both absent.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -70,7 +74,12 @@ class BrokerSim:
         portfolio: PortfolioView,
         log: EventLog,
         ttl_bars: int = 3,
+        *,
+        tax: TaxModel | None = None,
+        lots: LotBook | None = None,
     ) -> None:
+        if (tax is None) != (lots is None):
+            raise ExecutionError("BrokerSim: tax and lots must be given together")
         if not instruments:
             raise ExecutionError("BrokerSim: instruments must be non-empty")
         self._inst: dict[str, Instrument] = {}
@@ -85,6 +94,8 @@ class BrokerSim:
         self._portfolio = portfolio
         self._log = log
         self._ttl = ttl_bars
+        self._tax = tax
+        self._lots = lots
         self._open: list[_Open] = []
         self._seen: set[str] = set()
         self._last_ts: datetime | None = None
@@ -304,6 +315,10 @@ class BrokerSim:
                 return "insufficient_holdings_at_fill"
             run.held[sym] -= qty
             run.cash += qty * price - fee
+            if self._tax is not None and self._lots is not None:
+                skip = run.sold.get(sym, 0.0)
+                run.cash -= self._tax.sale_withholding(sym, qty, price, fee, self._lots, skip)
+                run.sold[sym] = skip + qty
         else:
             cost = qty * price + fee
             if cost > run.cash + CASH_ABS_TOL:
