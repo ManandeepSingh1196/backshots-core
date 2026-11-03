@@ -8,6 +8,7 @@ from typing import Final, Literal, cast, get_args
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError
+from bt.core.tax import TaxEvent
 
 # Same-package helpers deliberately shared with types.py.
 from bt.core.types import (
@@ -107,8 +108,8 @@ class SkippedOrder:
 class EquitySnapshot:
     """One per step, after marking at the bar's close.
 
-    Invariants: ts is UTC; all floats finite; gross_exposure, slippage_paid and tax_paid
-    >= 0 (fees_paid may be negative for rebates); gross_exposure >= |net_exposure| within
+    Invariants: ts is UTC; all floats finite; gross_exposure, slippage_paid, tax_paid and
+    tds_held >= 0 (fees_paid may be negative for rebates); gross_exposure >= |net_exposure| within
     a relative tolerance.
     """
 
@@ -122,6 +123,7 @@ class EquitySnapshot:
     slippage_paid: float
     funding_paid: float = 0.0
     tax_paid: float = 0.0
+    tds_held: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "EquitySnapshot.ts"))
@@ -136,10 +138,12 @@ class EquitySnapshot:
             slippage_paid=self.slippage_paid,
             funding_paid=self.funding_paid,
             tax_paid=self.tax_paid,
+            tds_held=self.tds_held,
         )
         _require(self.gross_exposure >= 0, "EquitySnapshot: gross_exposure must be >= 0")
         _require(self.slippage_paid >= 0, "EquitySnapshot: slippage_paid must be >= 0")
         _require(self.tax_paid >= 0, "EquitySnapshot: tax_paid must be >= 0")
+        _require(self.tds_held >= 0, "EquitySnapshot: tds_held must be >= 0")
         _require(
             self.gross_exposure
             >= abs(self.net_exposure) - _EXPOSURE_REL_TOL * max(1.0, self.gross_exposure),
@@ -266,6 +270,7 @@ class EventLog:
         self._messages: list[LogRecord] = []
         self._funding: list[FundingRecord] = []
         self._liquidations: list[LiquidationRecord] = []
+        self._taxes: list[TaxEvent] = []
 
     def record_order(self, record: OrderRecord) -> None:
         self._orders.append(record)
@@ -288,6 +293,9 @@ class EventLog:
     def record_liquidation(self, record: LiquidationRecord) -> None:
         self._liquidations.append(record)
 
+    def record_tax(self, event: TaxEvent) -> None:
+        self._taxes.append(event)
+
     def orders(self) -> tuple[OrderRecord, ...]:
         return tuple(self._orders)
 
@@ -308,3 +316,6 @@ class EventLog:
 
     def liquidations(self) -> tuple[LiquidationRecord, ...]:
         return tuple(self._liquidations)
+
+    def taxes(self) -> tuple[TaxEvent, ...]:
+        return tuple(self._taxes)

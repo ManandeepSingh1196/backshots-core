@@ -1,0 +1,73 @@
+"""Tax records, protocols and fiscal-year helpers (India FY, 1 April to 31 March IST)."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Final, Literal, Protocol
+
+from bt.core.clock import ensure_utc
+from bt.core.types import Fill, Instrument
+
+IST: Final = timezone(timedelta(hours=5, minutes=30))
+
+
+def fiscal_year(ts: datetime) -> int:
+    """India fiscal year of `ts` as its starting calendar year (FY 2024 = 2024-25)."""
+    local = ensure_utc(ts, "fiscal_year ts").astimezone(IST)
+    return local.year if local.month >= 4 else local.year - 1
+
+
+def fiscal_year_end(fy: int) -> datetime:
+    """First instant of the next fiscal year: `(fy+1)-03-31T18:30:00Z` (UTC)."""
+    return datetime(fy + 1, 4, 1, tzinfo=IST).astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class TaxEvent:
+    """One tax cash movement.
+
+    Invariants: ts is UTC. `tax` is cash out of `cash` now: disposal and tds_withheld >= 0,
+    tds_released < 0 (enforced by Portfolio.apply_tax, not here). fy is the India fiscal
+    year the event belongs to, or None. Hashable.
+    """
+
+    ts: datetime
+    symbol: str
+    kind: Literal["disposal", "funding", "tds_withheld", "tds_released"]
+    taxable_amount: float
+    tax: float
+    fy: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "TaxEvent.ts"))
+
+
+class LotBook(Protocol):
+    """FIFO cost basis per symbol (implemented in portfolio/lots.py)."""
+
+    def add(self, symbol: str, qty: float, price: float, ts: datetime) -> None: ...
+
+    def remove(self, symbol: str, qty: float, price: float, ts: datetime) -> float: ...
+
+    def qty(self, symbol: str) -> float: ...
+
+    def peek_cost(self, symbol: str, qty: float, skip_qty: float = 0.0) -> float: ...
+
+
+class TaxModel(Protocol):
+    """Turns fills, funding and period ends into TaxEvents."""
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]: ...
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]: ...
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]: ...
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float: ...
