@@ -10,7 +10,12 @@ from pydantic import BaseModel
 
 from bt.analytics.metrics import BENCHMARK_KEYS
 from bt.analytics.report import (
+    NO_RAMP_LINE,
+    PERP_TAX_PENDING,
+    PRE_TAX_NOTE,
     SURVIVORSHIP_NOTE,
+    TAX_NOTE,
+    TAX_PENDING,
     WARNING_PREFIX,
     _ascii_equity,  # pyright: ignore[reportPrivateUsage]
     render_report,
@@ -52,7 +57,7 @@ def make_config(end: str = "2024-01-05") -> RunConfig:
             },
             "universe": {"symbols": ["AAAUSDT", "BBBUSDT"]},
             "params": {"a": 3},
-            "costs": {"slippage": {"bps": 10}},
+            "costs": {"slippage": {"bps": 10}, "tax": {"model": "india_vda"}},
         }
     )
 
@@ -188,7 +193,6 @@ def test_contents() -> None:
     assert total.count("5.78%") == 2
     for s in ("₹91.79", "1.08", "0.108%", "₹89,916.41", "n/a", SURVIVORSHIP_NOTE):
         assert s in text
-    assert "Tax model: none — after-tax equals pre-tax." in lines
     assert "capital ₹85,000.00 = 1,000.00 USDT @ 85 INR/USDT" in lines
     assert "strategy rpttest  params a=3" in lines
     assert "code 0123456789  hash abcd1234" in lines
@@ -346,6 +350,7 @@ def test_nan_renders_na() -> None:
 def make_perp_config() -> RunConfig:
     cfg = make_config().model_dump(mode="json")
     cfg["universe"]["kind"] = "perp"
+    cfg["costs"]["tax"] = {"model": "none"}
     return RunConfig.model_validate(cfg)
 
 
@@ -396,3 +401,101 @@ def test_perp_line_rules(width: int) -> None:
     for ln in text.splitlines():
         assert len(ln) <= width
         assert ln == ln.rstrip()
+
+
+def tax_config(tax: str = "india_vda", kind: str = "spot", ramp: str = "assumed") -> RunConfig:
+    cfg = make_config().model_dump(mode="json")
+    cfg["universe"]["kind"] = kind
+    cfg["costs"]["tax"] = {"model": tax}
+    cfg["costs"]["ramp"] = {"model": ramp}
+    return RunConfig.model_validate(cfg)
+
+
+def vda_metrics() -> dict[str, float]:
+    m = make_metrics()
+    m.update(
+        {
+            "cost_tax_usdt": 10.92,
+            "cost_tax_inr": 928.2,
+            "cost_tax_frac": 0.01092,
+            "tax_effective_rate": 0.312,
+            "tds_held_end_usdt": 0.0,
+            "tds_held_end_inr": 0.0,
+            "tax_fy_2024_usdt": 10.92,
+            "tds_withheld_fy_2024_usdt": 2.70,
+            "tds_released_fy_2024_usdt": 2.70,
+            "cost_ramp_inr": 2210.10101,
+            "rupees_in_inr": 101010.10101,
+            "ramp_on_frac": 0.01,
+            "ramp_off_frac": 0.01,
+            "rupees_out_inr_pre_tax": 118800.0,
+            "rupees_out_inr_after_tax": 117000.5,
+            "return_after_ramp_pre_tax": 0.17612,
+            "return_after_ramp_after_tax": 0.158,
+        }
+    )
+    return m
+
+
+def test_india_vda_tax_block() -> None:
+    text = render(vda_metrics(), config=tax_config())
+    lines = text.splitlines()
+    assert "₹928.20" in text
+    fy = [ln for ln in lines if ln.startswith("2024-25")]
+    assert fy == ["2024-25  tax ₹928.20  TDS withheld ₹229.50  TDS released (for this FY) ₹229.50"]
+    assert "2025-26" not in text
+    assert TAX_NOTE in " ".join(text.split())
+    assert "pre-tax" in text
+    assert "after-tax" in text
+
+
+def test_ramp_line_label_and_rupees() -> None:
+    text = render(vda_metrics(), config=tax_config())
+    assert "INR<->USDT ramp: assumed 1% each way, unverified" in text
+    assert "₹2,210.10" in text
+    assert "Result before ramp" in text
+    assert "Result after ramp" in text
+    assert "₹118,800.00" in text
+
+
+def test_ramp_none_line() -> None:
+    text = render(vda_metrics(), config=tax_config(ramp="none"))
+    assert NO_RAMP_LINE in text
+    assert NO_RAMP_LINE == "ramp: none (zero, assumed)"
+
+
+def test_pre_tax_note_only_when_tax_on() -> None:
+    on = render(vda_metrics(), config=tax_config())
+    assert PRE_TAX_NOTE in " ".join(on.split())
+    off = render(vda_metrics(), config=tax_config("none"))
+    assert "separate run with tax off" not in off
+
+
+def test_spot_tax_none_all_after_tax_cells_pending() -> None:
+    text = render(vda_metrics(), config=tax_config("none"))
+    assert TAX_PENDING == "pending (tax model none)"
+    for label in ("Total return", "CAGR", "Sharpe", "Max drawdown", "Final equity"):
+        row = next(ln for ln in text.splitlines() if ln.startswith(label))
+        assert row.split("|")[2].strip() == TAX_PENDING
+    yearly = next(ln for ln in text.splitlines() if ln.startswith("2024 |"))
+    assert yearly.endswith(TAX_PENDING)
+    assert "Tax: " + TAX_PENDING in text
+    assert "TDS" not in text
+    assert "Tax: perps not modelled" not in text
+
+
+def test_perp_after_tax_pending_ca() -> None:
+    text = render(vda_metrics(), config=tax_config("none", "perp"))
+    assert PERP_TAX_PENDING == "pending (CA)"
+    assert "Tax: perps not modelled, pending CA advice" in text.splitlines()
+    for label in ("Total return", "Sharpe", "Final equity"):
+        row = next(ln for ln in text.splitlines() if ln.startswith(label))
+        assert row.split("|")[2].strip() == PERP_TAX_PENDING
+    assert "Tax: " + PERP_TAX_PENDING in text
+    assert TAX_PENDING not in text
+
+
+def test_zero_costs_print_zero_not_blank() -> None:
+    text = render(vda_metrics(), config=tax_config())
+    row = next(ln for ln in text.splitlines() if ln.startswith("Funding"))
+    assert "₹0.00" in row
