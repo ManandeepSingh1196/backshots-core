@@ -19,6 +19,7 @@ from bt.core.events import (
     SkippedOrder,
 )
 from bt.core.margin import close_credit, split_close
+from bt.core.tax import TaxEvent
 from bt.core.types import (
     Bar,
     Fill,
@@ -102,6 +103,7 @@ class EngineResult:
     funding: tuple[FundingRecord, ...] = ()
     liquidations: tuple[LiquidationRecord, ...] = ()
     perp: bool = False
+    taxes: tuple[TaxEvent, ...] = ()
 
 
 @dataclass(slots=True)
@@ -528,6 +530,7 @@ def run_engine(
         funding=log.funding(),
         liquidations=log.liquidations(),
         perp=perp,
+        taxes=log.taxes(),
     )
 
 

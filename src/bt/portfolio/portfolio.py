@@ -11,6 +11,7 @@ from bt.core.events import EquitySnapshot, FundingRecord, LiquidationPass, Liqui
 from bt.core.margin import bankruptcy_price, funding_amount, split_close
 from bt.core.margin import liquidation_price as _liquidation_price
 from bt.core.rounding import QTY_REL_TOL, close_tolerance
+from bt.core.tax import TaxEvent
 from bt.core.types import (
     Fill,
     FundingEvent,
@@ -93,6 +94,8 @@ class Portfolio:
         self._fees_paid = 0.0
         self._slippage_paid = 0.0
         self._realized = 0.0
+        self._tax_paid = 0.0
+        self._tds_held = 0.0
 
     @property
     def ts(self) -> datetime | None:
@@ -102,6 +105,11 @@ class Portfolio:
     @property
     def cash(self) -> float:
         return self._cash
+
+    @property
+    def tds_held(self) -> float:
+        """TDS withheld and not yet released (USDT); excluded from equity."""
+        return self._tds_held
 
     @property
     def margin_leverage(self) -> float:
@@ -244,6 +252,35 @@ class Portfolio:
         self._slippage_paid += fill.slippage_cost
         self._marks.setdefault(fill.symbol, fill.price)
 
+    def apply_tax(self, event: TaxEvent) -> None:
+        """Apply one tax event atomically; PortfolioError (nothing changes) on violation."""
+        if self._perp:
+            raise PortfolioError("apply_tax: perp tax is not modelled")
+        tax = event.tax
+        if not math.isfinite(tax):
+            raise PortfolioError(f"apply_tax: non-finite tax {tax!r}")
+        release = event.kind == "tds_released"
+        if release:
+            if tax >= 0:
+                raise PortfolioError(f"apply_tax: tds_released tax must be < 0, got {tax!r}")
+            if -tax > self._tds_held + _CASH_ABS_TOL:
+                raise PortfolioError(
+                    f"apply_tax: release {-tax!r} exceeds tds_held {self._tds_held!r}"
+                )
+        elif tax < 0:
+            raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
+        new_cash = self._cash - tax
+        if new_cash < -_CASH_ABS_TOL:
+            raise PortfolioError(f"apply_tax: would leave cash {new_cash!r}")
+        # All checks passed: mutate.
+        self._cash = new_cash
+        if release:
+            self._tds_held = max(self._tds_held + tax, 0.0)
+        elif event.kind == "tds_withheld":
+            self._tds_held += tax
+        else:
+            self._tax_paid += tax
+
     def apply_funding(self, event: FundingEvent, applied_ts: datetime) -> FundingRecord | None:
         """Apply one funding event; None when the position is flat.
 
@@ -359,6 +396,8 @@ class Portfolio:
             fees_paid=self._fees_paid,
             slippage_paid=self._slippage_paid,
             funding_paid=self._funding_paid,
+            tax_paid=self._tax_paid,
+            tds_held=self._tds_held,
         )
 
     def view(self) -> PortfolioView:
