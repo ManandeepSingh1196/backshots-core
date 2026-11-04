@@ -24,8 +24,8 @@ T0 = datetime(2024, 3, 1, 12, 0, 0, tzinfo=UTC)
 
 def make_meta() -> RunMeta:
     return RunMeta(
-        run_id="20240301-tsmom-abcd1234",
-        strategy="tsmom",
+        run_id="20240301-equal_weight-abcd1234",
+        strategy="equal_weight",
         hash8="abcd1234",
         config_sha256="a" * 64,
         data_sha256="b" * 64,

@@ -168,7 +168,7 @@ def test_override_through_non_table(tmp_path: Path) -> None:
     [
         ("a=1", (("a",), 1)),
         ("a.b=0.3", (("a", "b"), 0.3)),
-        ("run.strategy=tsmom", (("run", "strategy"), "tsmom")),
+        ("run.strategy=equal_weight", (("run", "strategy"), "equal_weight")),
         ('x="a b"', (("x",), "a b")),
         ("x=true", (("x",), True)),
         ("x=[1,2]", (("x",), [1, 2])),
