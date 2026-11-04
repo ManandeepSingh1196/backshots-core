@@ -26,8 +26,8 @@ from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import ParamGrid
-from bt.research.simulate import simulate
-from bt.runs.config import RunConfig, load_config
+from bt.research.simulate import SimJob, run_jobs, simulate
+from bt.runs.config import NoTaxConfig, RunConfig, load_config
 from bt.runs.reader import read_run
 from bt.runs.writer import DETERMINISTIC_FILES
 from tests.support.buy_once import BuyOnce
@@ -208,6 +208,48 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     assert "2025-26  tax ₹351.66  TDS withheld ₹56.36  TDS released (for this FY) ₹0.00" in report
 
 
+def test_default_ramp_on_tax_none_rupee_keys(tmp_path: Path) -> None:
+    # Tax none, default assumed ramp 1% each way. Without tax the day-3 buy is sized from 110:
+    # q = floor(0.5 * 110 / 120 / 0.001) * 0.001 = 0.458 (cost 54.96, cash 55.04), sold at 150
+    # for 68.70 -> final 123.74 USDT = 10517.90 INR; start 8500.
+    # rupees in 8500 / 0.99 = 8585.8586; out 10517.90 * 0.99 = 10412.721;
+    # ramp cost 85.8586 + 105.179 = 191.0376; return after ramp 10412.721 / 8585.8586 - 1.
+    cfg = two_fy_config()
+    cfg = cfg.model_copy(update={"costs": cfg.costs.model_copy(update={"tax": NoTaxConfig()})})
+    m = run_backtest(cfg, data_dir=two_fy_data(tmp_path / "d"), runs_dir=tmp_path / "r").metrics
+    assert m["ramp_on_frac"] == pytest.approx(0.01, abs=TOL)
+    assert m["final_equity_inr_after_tax"] == pytest.approx(10517.90, abs=1e-6)
+    assert m["rupees_in_inr"] == pytest.approx(8585.858585858, abs=1e-6)
+    assert m["rupees_out_inr_after_tax"] == pytest.approx(10412.721, abs=1e-6)
+    assert m["cost_ramp_inr"] == pytest.approx(191.0376, abs=1e-4)
+    assert m["return_after_ramp_after_tax"] == pytest.approx(0.2127757, abs=1e-6)
+
+
+def test_india_vda_simulate_worker_parity() -> None:
+    # Spawned workers only know the shipped strategies, so use ma_cross on the crosscheck data.
+    def job(fast: int) -> SimJob:
+        c = load_config(
+            None,
+            [
+                "run.strategy=ma_cross",
+                "run.start=2023-01-01",
+                "run.end=2023-12-31",
+                'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+                "universe.kind=spot",
+                "costs.tax.model=india_vda",
+                f"params.fast={fast}",
+                "params.slow=50",
+            ],
+        )
+        return SimJob(c)
+
+    jobs = [job(10), job(20)]
+    a = run_jobs(jobs, data_dir=CROSSCHECK_DIR, workers=1)
+    b = run_jobs(jobs, data_dir=CROSSCHECK_DIR, workers=2)
+    assert repr(a) == repr(b)  # repr: metrics may hold NaN, which never compares equal
+    assert a[0].metrics["cost_tax_usdt"] > 0
+
+
 def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
     base = [
         "run.strategy=ma_cross",
@@ -241,7 +283,7 @@ def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
 # order-id order, so the sale fills first). A buy that needs the sale to fund it is refused at
 # submit (insufficient_cash), so it cannot be tested on this path.
 #   cash: 100 + 130 (sale) - 9.36 (tax) - 1.30 (TDS held) - 100 (buy) = 119.34.
-def test_orders_path_buy_funded_by_same_step_sale_ends_at_hand_cash() -> None:
+def test_orders_path_all_cash_buy_beside_taxed_sale_ends_at_hand_cash() -> None:
     btc, eth = (
         replace(zzz(), symbol=s + "USDT", venue_symbol=s + "USDT", base=s) for s in ("BTC", "ETH")
     )
