@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 import bt.engine.backtest as bt_backtest
-import bt.research.simulate as sim_mod
 from bt.analytics.metrics import BENCHMARK_KEYS
 from bt.core.errors import ConfigError, DataSplitError, LookAheadError, ResearchError
 from bt.core.events import EventLog
@@ -153,9 +152,10 @@ def _install_spy(monkeypatch: pytest.MonkeyPatch, module: object) -> _Spy:
         portfolio: Portfolio,
         log: EventLog,
         config: EngineConfig,
+        **kwargs: object,
     ) -> EngineResult:
         s.engine_cfg = config
-        return real_engine(strategy, feed, broker, portfolio, log, config)
+        return real_engine(strategy, feed, broker, portfolio, log, config, **kwargs)
 
     def fake_broker(
         instruments: Sequence[Instrument], *args: object, ttl_bars: int, **kwargs: object
@@ -172,15 +172,17 @@ def test_engine_config_and_ttl_match_run_backtest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = load_config(None, TSMOM)
-    s_sim = _install_spy(monkeypatch, sim_mod)
-    s_run = _install_spy(monkeypatch, bt_backtest)
+    # simulate and run_backtest share bt.engine.backtest._engine_pass, so one spy sees both.
+    spy = _install_spy(monkeypatch, bt_backtest)
     simulate(cfg, data_dir=CROSSCHECK_DIR)
+    sim_cfg, sim_ttl = spy.engine_cfg, spy.ttl
+    spy.engine_cfg = spy.ttl = None
     run_backtest(cfg, data_dir=CROSSCHECK_DIR, runs_dir=tmp_path)
-    assert s_sim.engine_cfg is not None
-    assert s_sim.engine_cfg == s_run.engine_cfg
-    assert s_sim.engine_cfg.buy_buffer == pytest.approx(0.0107, abs=1e-15)
-    assert s_sim.ttl == 1
-    assert s_run.ttl == 1
+    assert sim_cfg is not None
+    assert sim_cfg == spy.engine_cfg
+    assert sim_cfg.buy_buffer == pytest.approx(0.0107, abs=1e-15)
+    assert sim_ttl == 1
+    assert spy.ttl == 1
 
 
 def test_simulate_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,9 +215,8 @@ def test_perp_and_tax_refused() -> None:
     perp = load_config(None, [*MA_CROSS, "universe.kind=perp"])
     with pytest.raises(ResearchError, match="T048"):
         simulate(perp, data_dir=CROSSCHECK_DIR)
-    vda = load_config(None, [*MA_CROSS, "costs.tax.model=india_vda"])
-    with pytest.raises(ConfigError):
-        simulate(vda, data_dir=CROSSCHECK_DIR)
+    with pytest.raises(ConfigError, match="perp tax"):  # config refuses it before any data read
+        load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=india_vda"])
 
 
 def run_golden(scenario: StressScenario, **params: object) -> SimResult:
@@ -241,14 +242,14 @@ def test_fee_mult_doubles_fees() -> None:
 
 def test_fee_mult_keeps_fill_quantities(monkeypatch: pytest.MonkeyPatch) -> None:
     got: list[EngineResult] = []
-    real = sim_mod.run_engine
+    real = bt_backtest.run_engine
 
-    def spy(*args: object) -> EngineResult:
-        r = real(*args)  # pyright: ignore[reportArgumentType]
+    def spy(*args: object, **kwargs: object) -> EngineResult:
+        r = real(*args, **kwargs)  # pyright: ignore[reportArgumentType]
         got.append(r)
         return r
 
-    monkeypatch.setattr(sim_mod, "run_engine", spy)
+    monkeypatch.setattr(bt_backtest, "run_engine", spy)
     run_golden(StressScenario("f2", fee_mult=2.0))
     assert [f.qty for f in got[0].fills] == [5.0, 5.0]
     assert [f.price for f in got[0].fills] == pytest.approx([102.102, 113.886], abs=1e-9)

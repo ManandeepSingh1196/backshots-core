@@ -18,16 +18,19 @@ from pydantic import BaseModel
 from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics, buy_hold_curve
 from bt.analytics.metrics import compute_metrics
 from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
-from bt.core.events import EventLog
 from bt.core.types import Fill, Instrument
 from bt.data.catalog import Catalog
 from bt.data.feed import ParquetFeed
 from bt.data.validate import Timeframe
-from bt.engine.loop import EngineConfig, run_engine
-from bt.execution.broker_sim import BrokerSim
-from bt.execution.fees import VenueFees
+from bt.engine.backtest import (
+    _engine_pass,  # pyright: ignore[reportPrivateUsage]
+    _fresh_tax_parts,  # pyright: ignore[reportPrivateUsage]
+    _fy_metrics,  # pyright: ignore[reportPrivateUsage]
+    _ramp_fractions,  # pyright: ignore[reportPrivateUsage]
+    _TaxParts,  # pyright: ignore[reportPrivateUsage]
+)
+from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
-from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import ResearchAccess, check_research_access
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import window_coverage
@@ -198,8 +201,6 @@ def simulate(
     cfg = resolve_config(config)
     if cfg.universe.kind == "perp":
         raise ResearchError("simulate runs spot only; perps need the parked tickets T048-T050")
-    if cfg.costs.tax.model != "none":
-        raise ConfigError('india_vda tax arrives in M8; use tax = { model = "none" }')
     _check_scenario(scenario)
 
     catalog = Catalog(data_dir)
@@ -207,21 +208,20 @@ def simulate(
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy)
-    strategy: Strategy = strategy_cls(build_params(strategy_cls, cfg.params), insts)
-    if scenario.extra_delay_bars > 0:
-        strategy = DelayedStrategy(strategy, scenario.extra_delay_bars)
+    params = build_params(strategy_cls, cfg.params)
 
+    def build_strategy() -> Strategy:
+        # Fresh per pass: strategies are stateful.
+        strategy: Strategy = strategy_cls(params, insts)
+        if scenario.extra_delay_bars > 0:
+            strategy = DelayedStrategy(strategy, scenario.extra_delay_bars)
+        return strategy
+
+    warmup = build_strategy().warmup_bars()
     start, end = _window(cfg)
-    feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=strategy.warmup_bars())
 
     bps = cfg.costs.slippage.bps * scenario.slippage_mult
-    model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
     initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
-    log = EventLog()
-    pf = Portfolio(initial, insts)
-    broker = BrokerSim(
-        insts, VenueFees(), model, pf.view(), log, ttl_bars=cfg.engine.order_ttl_bars
-    )
     kill = cfg.engine.max_drawdown_kill
     ecfg = EngineConfig(
         cfg.run.close_at_end,
@@ -230,10 +230,22 @@ def simulate(
         cfg.engine.global_max_leverage,
         buy_buffer=bps / 10_000 + cfg.engine.gap_buffer,
     )
-    result = run_engine(strategy, feed, broker, pf, log, ecfg)
 
-    metrics = compute_metrics(result, tf, initial, cfg.run.inr_per_usdt)
-    equity = equity_frame(result, tf)
+    def one_pass(p: _TaxParts | None) -> EngineResult:
+        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
+        model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
+        return _engine_pass(cfg, insts, build_strategy(), feed, ecfg, initial, p, p, model)
+
+    parts = _fresh_tax_parts(cfg)
+    # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
+    pre_tax = None if parts is None else one_pass(None)
+    result = one_pass(parts)
+
+    metrics = compute_metrics(
+        result, tf, initial, cfg.run.inr_per_usdt, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+    )
+    metrics.update(_fy_metrics(result))
+    equity = equity_frame(result, tf, pre_tax=pre_tax)
     bench = _benchmark_instrument(catalog, tf)
     bars = _bench_bars(catalog, cfg, bench)
     if bench is not None and bars is not None:
