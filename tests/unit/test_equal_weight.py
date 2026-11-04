@@ -9,7 +9,7 @@ from bt.core.errors import StrategyError
 from bt.core.types import Instrument, InstrumentKind
 from bt.strategy.base import NoAction, TargetWeights
 from bt.strategy.registry import build_params, get_strategy
-from strategies.equal_weight import EqualWeight, EqualWeightParams
+from tests.support.examples import EqualWeight, EqualWeightParams
 
 NOW = datetime(2024, 1, 1, tzinfo=UTC)
 

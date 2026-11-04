@@ -19,7 +19,7 @@ from bt.portfolio.portfolio import Portfolio
 from bt.runs.config import RunConfig
 from bt.runs.reader import read_run
 from bt.strategy.registry import build_params, get_strategy, list_strategies
-from strategies.buy_hold import BuyHold, BuyHoldParams
+from tests.support.examples import BuyHold, BuyHoldParams
 from tests.support.make_golden_fixture import FIXTURE_DIR
 from tests.support.memory_feed import MemoryFeed
 

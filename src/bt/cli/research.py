@@ -12,10 +12,11 @@ import typer
 from rich.markup import escape
 
 from bt.cli.run import (
+    StrategiesOpt,
     _console,  # pyright: ignore[reportPrivateUsage]
-    _ensure_strategies_importable,  # pyright: ignore[reportPrivateUsage]
     _fail,  # pyright: ignore[reportPrivateUsage]
     _print_report,  # pyright: ignore[reportPrivateUsage]
+    with_strategies,
 )
 from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
 from bt.research.gate_run import GatePlan, run_gate
@@ -81,9 +82,10 @@ def _execute(
     console.print(f"research dir: {escape(str(run_dir))}", markup=False, soft_wrap=True)
 
 
-def _load(config: Path | None, set_values: list[str] | None) -> RunConfig:
-    _ensure_strategies_importable(Path.cwd())
-    cfg = load_config(config, list(set_values or []))
+def _load(
+    config: Path | None, set_values: list[str] | None, strategies: list[str] | None
+) -> RunConfig:
+    cfg = with_strategies(load_config(config, list(set_values or [])), strategies)
     resolve_config(cfg)
     return cfg
 
@@ -98,6 +100,7 @@ def sweep_cmd(
     grid: _GridOpt,
     config: _ConfigOpt = None,
     set_values: _SetOpt = None,
+    strategies: StrategiesOpt = None,
     dataset: _DatasetOpt = "design",
     workers: _WorkersOpt = 1,
     max_runs: _MaxRunsOpt = MAX_RUNS,
@@ -109,7 +112,7 @@ def sweep_cmd(
 
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
-        cfg = _load(config, set_values)
+        cfg = _load(config, set_values, strategies)
         g = _load_grid(grid, max_runs)
         result = run_sweep(
             cfg,
@@ -129,6 +132,7 @@ def walkforward_cmd(
     grid: _GridOpt,
     config: _ConfigOpt = None,
     set_values: _SetOpt = None,
+    strategies: StrategiesOpt = None,
     dataset: _DatasetOpt = "design",
     train_months: Annotated[int, typer.Option("--train-months")] = 24,
     test_months: Annotated[int, typer.Option("--test-months")] = 6,
@@ -142,7 +146,7 @@ def walkforward_cmd(
 
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
-        cfg = _load(config, set_values)
+        cfg = _load(config, set_values, strategies)
         g = _load_grid(grid, max_runs)
         result = run_walkforward(
             cfg,
@@ -166,6 +170,7 @@ def stress_cmd(
         list[str] | None, typer.Option("--scenario", help="Scenario name. Repeatable.")
     ] = None,
     dataset: _DatasetOpt = "design",
+    strategies: StrategiesOpt = None,
     workers: _WorkersOpt = 1,
     data_dir: _DataDirOpt = Path("data"),
     runs_dir: _RunsDirOpt = Path("runs"),
@@ -176,8 +181,7 @@ def stress_cmd(
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
         chosen = tuple(get_scenario(n) for n in scenario) if scenario else SCENARIOS
-        _ensure_strategies_importable(Path.cwd())
-        cfg = read_run(resolve_run_ref(runs_dir, run)).config
+        cfg = with_strategies(read_run(resolve_run_ref(runs_dir, run)).config, strategies)
         result = run_stress(
             cfg,
             scenarios=chosen,
@@ -202,6 +206,7 @@ def gate_cmd(
     grid: _GridOpt,
     config: _ConfigOpt = None,
     set_values: _SetOpt = None,
+    strategies: StrategiesOpt = None,
     dataset: Annotated[
         str | None, typer.Option("--dataset", help="design or validation (required).")
     ] = None,
@@ -236,7 +241,7 @@ def gate_cmd(
             train_months,
             test_months,
         )
-        cfg = _load(config, set_values)
+        cfg = _load(config, set_values, strategies)
         g = _load_grid(grid, max_runs)
         result = run_gate(
             cfg,

@@ -4,6 +4,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 from typer.testing import CliRunner
@@ -208,45 +209,6 @@ def test_show_latest_picks_later_run(
     assert (second / "report.txt").read_text().rstrip("\n") in res.stdout
 
 
-def _spec_none(name: str, package: str | None = None) -> None:
-    return None
-
-
-def _spec_found(name: str, package: str | None = None) -> object:
-    return object()
-
-
-def test_ensure_strategies_importable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(cli_run.importlib.util, "find_spec", _spec_none)
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    before = list(sys.path)
-    cli_run._ensure_strategies_importable(empty)  # pyright: ignore[reportPrivateUsage]
-    assert sys.path == before
-
-    pkg = tmp_path / "proj"
-    (pkg / "strategies").mkdir(parents=True)
-    (pkg / "strategies" / "__init__.py").write_text("")
-    cli_run._ensure_strategies_importable(pkg)  # pyright: ignore[reportPrivateUsage]
-    assert sys.path[-1] == str(pkg)
-    assert sys.path[0] != str(pkg)
-    cli_run._ensure_strategies_importable(pkg)  # pyright: ignore[reportPrivateUsage]
-    assert sys.path.count(str(pkg)) == 1
-
-
-def test_ensure_strategies_importable_noop_when_importable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(cli_run.importlib.util, "find_spec", _spec_found)
-    (tmp_path / "strategies").mkdir()
-    (tmp_path / "strategies" / "__init__.py").write_text("")
-    before = list(sys.path)
-    cli_run._ensure_strategies_importable(tmp_path)  # pyright: ignore[reportPrivateUsage]
-    assert sys.path == before
-
-
 def test_help_lists_commands() -> None:
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0
@@ -264,7 +226,7 @@ def test_list_strategies() -> None:
 
 
 def test_list_strategies_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom() -> list[tuple[str, type]]:
+    def boom(sources: object = ()) -> list[tuple[str, type]]:
         raise StrategyError("boom")
 
     monkeypatch.setattr(cli_run, "list_strategies", boom)
@@ -304,3 +266,133 @@ def test_minimal_spot_config_is_taxed_by_default(tmp_path: Path) -> None:
     report = read_run(d).report
     assert "pending (tax model none)" not in report
     assert "TDS" in report
+
+
+EW_ARGS = [
+    "--set",
+    "run.start=2024-01-01",
+    "--set",
+    "run.end=2024-01-05",
+    "--set",
+    'universe.symbols=["AAAUSDT", "BBBUSDT"]',
+    "--set",
+    "costs.tax.model=none",
+]
+USER_STRATEGY = """
+from pydantic import BaseModel
+from bt.strategy.base import NoAction, Strategy
+from bt.strategy.registry import register
+
+
+@register("t079_user")
+class UserStrat(Strategy):
+    class Params(BaseModel):
+        pass
+
+    def on_bar(self, ctx):
+        return NoAction()
+"""
+
+
+@pytest.fixture
+def fresh_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Empty registry, no example modules cached, cwd without strategies/."""
+    from bt.strategy import registry
+    from tests.support.examples import EXAMPLES_PREFIX
+
+    monkeypatch.setattr(registry, "_REGISTRY", {})
+    monkeypatch.setattr(registry, "_LOADED", {})
+    for m in [m for m in sys.modules if m.startswith(EXAMPLES_PREFIX + ".")]:
+        monkeypatch.delitem(sys.modules, m)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    return cwd
+
+
+def _ew_run(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "run",
+        "equal_weight",
+        "--data-dir",
+        str(FIXTURE_DIR),
+        "--runs-dir",
+        str(tmp_path / "runs"),
+        *EW_ARGS,
+        *extra,
+    ]
+
+
+def test_strategies_flag_loads_examples(tmp_path: Path, fresh_registry: Path) -> None:
+    from tests.support.examples import EXAMPLES_SOURCE
+
+    res = runner.invoke(app, _ew_run(tmp_path))
+    assert res.exit_code == 2, res.output
+    assert "unknown strategy" in res.output
+    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", EXAMPLES_SOURCE))
+    assert res.exit_code == 0, res.output
+
+
+def test_bad_strategies_source_exits_2(tmp_path: Path, fresh_registry: Path) -> None:
+    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", str(tmp_path / "nope")))
+    assert res.exit_code == 2
+    assert "nope" in res.output
+
+
+def test_strategies_flag_overrides_config_and_round_trips(tmp_path: Path) -> None:
+    from bt.cli.run import with_strategies
+    from bt.runs.config import config_to_toml, load_config
+
+    cfg = load_config(
+        None,
+        [
+            "run.strategy=test_buy_once",
+            "run.start=2024-01-01",
+            "run.end=2024-01-05",
+            'run.strategies=["a", "b/c"]',
+        ],
+    )
+    assert cfg.run.strategies == ("a", "b/c")
+    p = tmp_path / "c.toml"
+    p.write_text(config_to_toml(cfg))
+    assert load_config(p, []) == cfg
+    assert with_strategies(cfg, ["x"]).run.strategies == ("x",)
+    assert with_strategies(cfg, None).run.strategies == ("a", "b/c")
+
+
+def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path) -> None:
+    import hashlib
+
+    d = tmp_path / "user"
+    d.mkdir()
+    f = d / "t079_user.py"
+    f.write_text(USER_STRATEGY)
+
+    def run_once(tag: str) -> dict[str, object]:
+        args = [
+            "run",
+            "t079_user",
+            "--data-dir",
+            str(FIXTURE_DIR),
+            "--runs-dir",
+            str(tmp_path / tag),
+            *EW_ARGS,
+            "--strategies",
+            str(d),
+        ]
+        res = runner.invoke(app, args)
+        assert res.exit_code == 0, res.output
+        (run_dir,) = visible(tmp_path / tag)
+        return json.loads((run_dir / "meta.json").read_text())
+
+    meta = run_once("r1")
+    entries = cast("list[dict[str, str]]", meta["strategy_files"])
+    assert len(entries) == 1
+    assert entries[0]["path"] == str(f.resolve())
+    assert entries[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    first = entries[0]["sha256"]
+    f.write_text(USER_STRATEGY + "\n# edited\n")
+    meta2 = run_once("r2")
+    entries2 = cast("list[dict[str, str]]", meta2["strategy_files"])
+    assert entries2[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    assert entries2[0]["sha256"] != first

@@ -8,10 +8,12 @@ import pytest
 from bt.core.errors import ConfigError, DataError
 from bt.research.simulate import BASELINE, SimJob, StressScenario, run_jobs
 from bt.runs.config import RunConfig, load_config
+from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 
 BASE = [
     "run.strategy=ma_cross",
+    f'run.strategies=["{EXAMPLES_SOURCE}"]',
     "run.start=2023-03-01",
     "run.end=2023-12-31",
     'universe.symbols=["BTCUSDT", "ETHUSDT"]',

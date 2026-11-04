@@ -1,7 +1,5 @@
 """`bt run` and `bt show`: backtest from a config, and re-print a past run. No clock, no network."""
 
-import importlib.util
-import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -37,15 +35,20 @@ def _console() -> Console:
     return console
 
 
-def _ensure_strategies_importable(cwd: Path) -> None:
-    """Append cwd to sys.path (never at index 0) if it holds a `strategies` package that is not
-    already importable."""
-    if importlib.util.find_spec("strategies") is not None:
-        return
-    if (cwd / "strategies" / "__init__.py").is_file():
-        entry = str(cwd)
-        if entry not in sys.path:
-            sys.path.append(entry)
+StrategiesOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--strategies", help="Strategy source: directory, .py file or module. Repeatable."
+    ),
+]
+
+
+def with_strategies(cfg: RunConfig, strategies: list[str] | None) -> RunConfig:
+    """`cfg` with run.strategies replaced by the CLI values, if any were given."""
+    if not strategies:
+        return cfg
+    run = cfg.run.model_copy(update={"strategies": tuple(strategies)})
+    return cfg.model_copy(update={"run": run})
 
 
 def _fail(console: Console, error: BaseException, code: int) -> typer.Exit:
@@ -73,13 +76,13 @@ def run_cmd(
     holdout: Annotated[
         bool, typer.Option("--holdout", help="Allow a window that reaches the holdout set.")
     ] = False,
+    strategies: StrategiesOpt = None,
 ) -> None:
     """Backtest a strategy and write a run directory."""
     console = _console()
     overrides = ([f"run.strategy={strategy}"] if strategy else []) + list(set_values or [])
-    _ensure_strategies_importable(Path.cwd())
     try:
-        cfg: RunConfig = load_config(config, overrides)
+        cfg: RunConfig = with_strategies(load_config(config, overrides), strategies)
         resolve_config(cfg)
     except (ConfigError, StrategyError) as e:
         raise _fail(console, e, _EXIT_USAGE) from e
@@ -122,12 +125,11 @@ def show_cmd(
         console.print("[yellow]report.txt differs from re-render (older code version?)[/yellow]")
 
 
-def list_strategies_cmd() -> None:
+def list_strategies_cmd(strategies: StrategiesOpt = None) -> None:
     """List registered strategies with their default params."""
     console = _console()
-    _ensure_strategies_importable(Path.cwd())
     try:
-        entries = list_strategies()
+        entries = list_strategies(strategies or ())
     except StrategyError as e:
         raise _fail(console, e, _EXIT_FAILED) from e
     for name, cls in sorted(entries, key=lambda e: e[0]):
