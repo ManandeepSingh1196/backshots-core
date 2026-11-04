@@ -1,7 +1,9 @@
 """run_backtest: gates, warmup, engine-config mapping, wiring, determinism, pickling."""
 
+import json
 import math
 import pickle
+import shutil
 import socket
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -34,7 +36,7 @@ from bt.execution.broker import BacktestBroker
 from bt.execution.broker_sim import BrokerSim
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
-from bt.runs.config import IndiaVdaConfig, RunConfig
+from bt.runs.config import DataSection, IndiaVdaConfig, RunConfig
 from bt.runs.writer import DETERMINISTIC_FILES
 from bt.strategy.base import Strategy
 from bt.strategy.registry import get_strategy
@@ -596,3 +598,109 @@ def test_engine_pass_refuses_mismatched_tax_before_running() -> None:
         bt_backtest._engine_pass(  # pyright: ignore[reportPrivateUsage]
             c, (inst,), strategy, cast(DataFeed, None), EngineConfig(), 1000.0, a, b
         )
+
+
+def _dual_source_catalog(dst: Path, src: Path, *, drop_binance_files: bool = True) -> None:
+    """Copy `src` (binance/) to `dst` and add a `mydata/` twin plus its manifest entries."""
+    shutil.copytree(src, dst)
+    shutil.copytree(dst / "binance", dst / "mydata")
+    manifest = json.loads((dst / "manifest.json").read_text())
+    for key, entry in list(manifest["files"].items()):
+        new = "mydata/" + key.split("/", 1)[1]
+        manifest["files"][new] = {**entry, "path": new}
+    (dst / "manifest.json").write_text(json.dumps(manifest))
+    if drop_binance_files:
+        shutil.rmtree(dst / "binance")  # manifest still lists it; reading it would fail
+
+
+def test_hash8_unchanged_without_data_source(tmp_path: Path) -> None:
+    from bt.runs.reader import read_run
+
+    res = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path)
+    meta = read_run(res.run_dir).meta
+    assert meta.hash8 == "aecc4dea"  # value produced before data.source existed
+    assert meta.config_sha256 == "6c668b2844c9fdae0a55b172da5bfb35406582d9e0e67242991b8624ed324e02"
+    assert "data" not in (res.run_dir / "config.toml").read_text()
+
+
+def test_several_sources_need_data_source(tmp_path: Path) -> None:
+    _dual_source_catalog(tmp_path / "d", FIXTURE_DIR)
+    with pytest.raises(ConfigError, match="binance") as exc:
+        run_backtest(cfg(), data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
+    assert "mydata" in str(exc.value)
+    assert visible(tmp_path / "r") == []
+
+
+def test_data_source_reads_only_that_source(tmp_path: Path) -> None:
+    from bt.runs.reader import read_run
+
+    _dual_source_catalog(tmp_path / "d", FIXTURE_DIR)
+    c = cfg().model_copy(update={"data": DataSection(source="mydata")})
+    res = run_backtest(c, data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
+    data = read_run(res.run_dir)
+    assert 'source = "mydata"' in (res.run_dir / "config.toml").read_text()
+    # same bytes in both sources, so the same metrics as the single-source golden run
+    base = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path / "b")
+    assert data.metrics["final_equity_usdt_pre_tax"] == pytest.approx(
+        base.metrics["final_equity_usdt_pre_tax"], abs=TOL
+    )
+    assert data.meta.hash8 != "aecc4dea"  # data.source is part of the config hash
+    assert data.meta.data_sha256 != read_run(base.run_dir).meta.data_sha256  # paths differ
+
+
+def test_unknown_data_source_is_a_data_error(tmp_path: Path) -> None:
+    c = cfg().model_copy(update={"data": DataSection(source="nope")})
+    with pytest.raises(DataError, match="nope"):
+        run_backtest(c, data_dir=FIXTURE_DIR, runs_dir=tmp_path)
+
+
+def test_bad_data_source_is_a_config_error() -> None:
+    with pytest.raises(ConfigError):
+        DataSection(source="Bad!")
+
+
+def test_sweep_workers_read_only_the_named_source(tmp_path: Path) -> None:
+    from bt.research.grid import ParamGrid
+    from bt.research.sweep import run_sweep
+    from bt.runs.config import load_config
+    from tests.support.examples import EXAMPLES_SOURCE
+    from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+
+    _dual_source_catalog(tmp_path / "d", CROSSCHECK_DIR)
+    base = load_config(
+        None,
+        [
+            "run.strategy=ma_cross",
+            f'run.strategies=["{EXAMPLES_SOURCE}"]',
+            "run.start=2023-01-01",
+            "run.end=2023-12-31",
+            'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+            "universe.kind=spot",
+            "data.source=mydata",
+        ],
+    )
+    grid = ParamGrid(axes=(("fast", (5, 8)), ("slow", (20, 30))))
+    r = run_sweep(base, grid, data_dir=tmp_path / "d", research_dir=tmp_path / "r", workers=2)
+    assert len(r.results) == 4
+    unset = base.model_copy(update={"data": DataSection()})
+    with pytest.raises(ConfigError, match=r"data\.source"):
+        run_sweep(unset, grid, data_dir=tmp_path / "d", research_dir=tmp_path / "r2", workers=2)
+
+
+def test_report_states_derived_quote_volume(tmp_path: Path) -> None:
+    from bt.runs.reader import read_run
+
+    shutil.copytree(FIXTURE_DIR, tmp_path / "d")
+    manifest = json.loads((tmp_path / "d" / "manifest.json").read_text())
+    manifest["files"]["binance/spot/klines/1d/AAAUSDT.parquet"]["notes"] = {
+        "quote_volume": "derived"
+    }
+    (tmp_path / "d" / "manifest.json").write_text(json.dumps(manifest))
+    res = run_backtest(cfg(), data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
+    text = (res.run_dir / "report.txt").read_text()
+    assert "Data: quote volume derived (not exchange-reported) for: AAAUSDT" in text
+    assert read_run(res.run_dir).meta.data_notes == (
+        "quote volume derived (not exchange-reported) for: AAAUSDT",
+    )
+    plain = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path / "p")
+    assert "derived" not in (plain.run_dir / "report.txt").read_text()

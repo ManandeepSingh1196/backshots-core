@@ -55,7 +55,7 @@ def test_sweep(tmp_path: Path, grid: Path) -> None:
     res = runner.invoke(app, ["sweep", "--grid", str(grid), *set_args(), *common(tmp_path)])
     assert res.exit_code == 0, res.output
     assert len(research_dirs(tmp_path)) == 1
-    assert "pending (tax model none)" in res.output
+    assert "tax not modelled; after-tax = pre-tax" in res.output
     assert "research dir:" in res.output
 
 

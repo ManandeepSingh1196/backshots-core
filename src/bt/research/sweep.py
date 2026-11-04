@@ -7,7 +7,7 @@ from pathlib import Path
 import polars as pl
 from pydantic import JsonValue
 
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, resolve_source
 from bt.research.grid import MAX_RUNS, ParamGrid, expand_grid
 from bt.research.report import render_sweep
 from bt.research.simulate import (
@@ -77,7 +77,7 @@ def run_sweep(
     base = resolve_config(config)
     started_at = _utcnow()
 
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, base.data.source))
     insts = _select_instruments(catalog, base)
     bench = _benchmark_instrument(catalog, base.run.timeframe)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:

@@ -12,9 +12,15 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import pytest
 
-from bt.core.errors import DataError, DataValidationError, InvariantError, TimezoneError
+from bt.core.errors import (
+    ConfigError,
+    DataError,
+    DataValidationError,
+    InvariantError,
+    TimezoneError,
+)
 from bt.core.types import Instrument, InstrumentKind
-from bt.data.catalog import Catalog, ManifestEntry
+from bt.data.catalog import Catalog, ManifestEntry, resolve_source
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 
 D0 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -454,3 +460,39 @@ def test_notes_round_trip_and_default_omitted(tmp_path: Path) -> None:
         "spot", "1d", "BTCUSDT", klines_df(), SRC, SUMS, T0, notes={"quote_volume": "derived"}
     )
     assert cat.manifest()[noted.path].notes == {"quote_volume": "derived"}
+
+
+def _two_sources(root: Path) -> None:
+    for src in ("binance", "mydata"):
+        put(Catalog(root, src))
+
+
+def test_resolve_source_given_present(tmp_path: Path) -> None:
+    _two_sources(tmp_path)
+    assert resolve_source(tmp_path, "mydata") == "mydata"
+
+
+def test_resolve_source_given_absent_lists_sources(tmp_path: Path) -> None:
+    _two_sources(tmp_path)
+    with pytest.raises(DataError, match="nope") as exc:
+        resolve_source(tmp_path, "nope")
+    assert "binance" in str(exc.value)
+    assert "mydata" in str(exc.value)
+
+
+def test_resolve_source_none_with_one_source(tmp_path: Path) -> None:
+    put(Catalog(tmp_path, "mydata"))
+    assert resolve_source(tmp_path, None) == "mydata"
+
+
+def test_resolve_source_none_with_empty_catalog(tmp_path: Path) -> None:
+    with pytest.raises(DataError, match="no data in catalog"):
+        resolve_source(tmp_path, None)
+
+
+def test_resolve_source_none_with_several_asks_for_data_source(tmp_path: Path) -> None:
+    _two_sources(tmp_path)
+    with pytest.raises(ConfigError, match=r"data\.source") as exc:
+        resolve_source(tmp_path, None)
+    assert "binance" in str(exc.value)
+    assert "mydata" in str(exc.value)

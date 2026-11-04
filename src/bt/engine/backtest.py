@@ -20,7 +20,7 @@ from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
 from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
@@ -32,6 +32,7 @@ from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import check_window
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import (
+    DataFingerprint,
     canonical_json,
     data_fingerprint,
     funding_gaps,
@@ -84,6 +85,23 @@ def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
         if usable and catalog.klines_path("spot", tf, BENCHMARK_SYMBOL).is_file():
             return i
     return None
+
+
+def _derived_volume_note(catalog: Catalog, fp: DataFingerprint) -> tuple[str, ...]:
+    """One report line naming the symbols whose quote volume was derived at import, if any.
+
+    Read from the manifest `notes` of the files the fingerprint covers."""
+    manifest = catalog.manifest()
+    symbols = sorted(
+        {
+            f.path.rsplit("/", 1)[-1].removesuffix(".parquet")
+            for f in fp.files
+            if f.path in manifest and manifest[f.path].notes.get("quote_volume") == "derived"
+        }
+    )
+    if not symbols:
+        return ()
+    return (f"quote volume derived (not exchange-reported) for: {', '.join(symbols)}",)
 
 
 def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
@@ -227,7 +245,7 @@ def run_backtest(
     if cfg.costs.tax.model != "none" and cfg.universe.kind == "perp":
         raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
 
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
     perp = cfg.universe.kind == "perp"
     if perp:
@@ -327,6 +345,7 @@ def run_backtest(
         killed_at=result.killed_at,
         liquidated=result.liquidated,
         strategy_files=strategy_file_entries(_meta_files(cfg)),
+        data_notes=_derived_volume_note(catalog, fp),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(

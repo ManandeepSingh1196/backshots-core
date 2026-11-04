@@ -539,3 +539,26 @@ def test_plugin_target_syntax_rejected(tmp_path: Path, target: str) -> None:
 def test_plugin_on_perp_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="perp tax is not modelled"):
         _load(tmp_path, MINIMAL, ["universe.kind=perp", PLUGIN_SET])
+
+
+def test_data_source_defaults_to_none_and_is_omitted(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL)
+    assert c.data.source is None
+    assert "data" not in c.model_dump(mode="json")
+    assert "[data]" not in config_to_toml(c)
+
+
+def test_data_source_round_trips_and_is_in_the_dump(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ["data.source=mydata"])
+    assert c.data.source == "mydata"
+    assert c.model_dump(mode="json")["data"] == {"source": "mydata"}
+    text = config_to_toml(c)
+    assert '[data]\nsource = "mydata"' in text
+    back = load_config(_file(tmp_path, text), [])
+    assert back == c
+
+
+@pytest.mark.parametrize("bad", ["Bad!", "UP", "-x", "a b", ""])
+def test_data_source_must_match_pattern(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ConfigError):
+        _load(tmp_path, MINIMAL, [f'data.source="{bad}"'])

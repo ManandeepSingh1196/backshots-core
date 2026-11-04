@@ -2,7 +2,7 @@
 
 Every report shows fees, slippage, funding and tax lines, pre-tax and after-tax columns,
 the data set and the survivorship note (CLAUDE.md rule 3). While a result's tax model is
-"none", after-tax values are never formatted: they print TAX_PENDING instead.
+"none", after-tax cells show the pre-tax values and one note says so (TAX_NOT_MODELLED).
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from bt.analytics.report import (
     NO_RAMP_LINE,
     PRE_TAX_NOTE,
     SURVIVORSHIP_NOTE,
+    TAX_NOT_MODELLED,
     TAX_NOTE,
-    TAX_PENDING,
 )
 from bt.core.errors import ConfigError
 from bt.execution.slippage import DEFAULT_IMPACT_K
@@ -68,9 +68,9 @@ def _delta(v: float, base: float) -> str:
     return f"{d:+.3f}" if math.isfinite(d) else _NA
 
 
-def _cell(v: float, pending: bool, fmt: Callable[[float], str] = _num) -> str:
-    """Format an after-tax value; the value itself is never formatted while tax is pending."""
-    return TAX_PENDING if pending else fmt(v)
+def _cell(pre: float, post: float, untaxed: bool, fmt: Callable[[float], str] = _num) -> str:
+    """Format an after-tax value; while the tax model is none it is the pre-tax value."""
+    return fmt(pre if untaxed else post)
 
 
 def _wrap(text: str, width: int, indent: str = "") -> list[str]:
@@ -138,14 +138,14 @@ def _ramp_lines(config: RunConfig | None, width: int) -> list[str]:
 def _head(
     title: str,
     access: ResearchAccess,
-    tax_pending: bool,
+    untaxed: bool,
     width: int,
     config: RunConfig | None = None,
 ) -> list[str]:
     out = [title, *_wrap(_dataset(access), width, "  ")]
-    if tax_pending:
+    if untaxed:
         out += _wrap(
-            f"tax: {TAX_PENDING}; the tax model is none, so no after-tax value is computed",
+            f"tax: {TAX_NOT_MODELLED}",
             width,
             "  ",
         )
@@ -156,11 +156,11 @@ def _head(
     return out
 
 
-def _cost_lines(label: str, costs: Mapping[str, float], tax_pending: bool) -> list[str]:
+def _cost_lines(label: str, costs: Mapping[str, float], untaxed: bool) -> list[str]:
     out = [f"{label} (USDT)"]
     for name, key in _COST_KEYS:
         if name == "tax":
-            out.append(f"  tax: {_cell(costs.get(key, _NAN), tax_pending, _usdt)}")
+            out.append(f"  tax: {_cell(0.0, costs.get(key, _NAN), untaxed, _usdt)}")
         else:
             out.append(f"  {name}: {_usdt(costs.get(key, _NAN))}")
     return out
@@ -170,7 +170,7 @@ def _metric(r: SimResult, key: str) -> float:
     return float(r.metrics.get(key, _NAN))
 
 
-def _is_pending(r: SimResult) -> bool:
+def _is_untaxed(r: SimResult) -> bool:
     return r.config.costs.tax.model == "none"
 
 
@@ -197,8 +197,8 @@ def render_sweep(result: SweepResult, *, width: int = 100) -> str:
     """Render a sweep: the top rows by pre-tax Sharpe, costs of the best row, data set."""
     _check_width(width)
     rs = result.results
-    pending = any(_is_pending(r) for r in rs)
-    out = _head("Sweep report", result.access, pending, width, rs[0].config if rs else None)
+    untaxed = any(_is_untaxed(r) for r in rs)
+    out = _head("Sweep report", result.access, untaxed, width, rs[0].config if rs else None)
     axes = ", ".join(f"{n}({len(v)})" for n, v in result.grid.axes)
     out += _wrap(f"Runs: {len(rs)}   grid axes: {axes or 'none'}", width, "  ")
     order = _sweep_order(rs)
@@ -208,9 +208,18 @@ def render_sweep(result: SweepResult, *, width: int = 100) -> str:
         [
             str(i),
             _num(_metric(rs[i], "sharpe_pre_tax")),
-            _cell(_metric(rs[i], "sharpe_after_tax"), _is_pending(rs[i])),
+            _cell(
+                _metric(rs[i], "sharpe_pre_tax"),
+                _metric(rs[i], "sharpe_after_tax"),
+                _is_untaxed(rs[i]),
+            ),
             _pct(_metric(rs[i], "max_drawdown_pre_tax")),
-            _cell(_metric(rs[i], "max_drawdown_after_tax"), _is_pending(rs[i]), _pct),
+            _cell(
+                _metric(rs[i], "max_drawdown_pre_tax"),
+                _metric(rs[i], "max_drawdown_after_tax"),
+                _is_untaxed(rs[i]),
+                _pct,
+            ),
             canonical_json(rs[i].config.params),
         ]
         for i in shown
@@ -226,7 +235,7 @@ def render_sweep(result: SweepResult, *, width: int = 100) -> str:
     if shown:
         best = rs[shown[0]]
         out.append("")
-        out += _cost_lines(f"Costs of best row (idx {shown[0]})", best.metrics, _is_pending(best))
+        out += _cost_lines(f"Costs of best row (idx {shown[0]})", best.metrics, _is_untaxed(best))
     out += ["", *_tail(width)]
     return _finish(out, width)
 
@@ -234,7 +243,7 @@ def render_sweep(result: SweepResult, *, width: int = 100) -> str:
 # --- walk-forward ---------------------------------------------------------------------
 
 
-def _stats_rows(pre: CurveStats, post: CurveStats, pending: bool) -> list[list[str]]:
+def _stats_rows(pre: CurveStats, post: CurveStats, untaxed: bool) -> list[list[str]]:
     spec: list[tuple[str, str, Callable[[float], str]]] = [
         ("Total return", "total_return", _pct),
         ("CAGR", "cagr", _pct),
@@ -249,20 +258,20 @@ def _stats_rows(pre: CurveStats, post: CurveStats, pending: bool) -> list[list[s
         [
             label,
             fmt(float(getattr(pre, attr))),
-            _cell(float(getattr(post, attr)), pending, fmt),
+            _cell(float(getattr(pre, attr)), float(getattr(post, attr)), untaxed, fmt),
         ]
         for label, attr, fmt in spec
     ]
 
 
-def _fold_table(folds: Sequence[FoldResult], pending: bool, width: int) -> list[str]:
+def _fold_table(folds: Sequence[FoldResult], untaxed: bool, width: int) -> list[str]:
     rows = [
         [
             str(f.fold.index),
             f"{f.fold.test_start}..{f.fold.test_end}",
             str(f.selected_index),
             _num(_metric(f.test, "sharpe_pre_tax")),
-            _cell(_metric(f.test, "sharpe_after_tax"), pending),
+            _cell(_metric(f.test, "sharpe_pre_tax"), _metric(f.test, "sharpe_after_tax"), untaxed),
             canonical_json(f.test.config.params),
         ]
         for f in folds
@@ -311,13 +320,13 @@ def _simplifications(width: int) -> list[str]:
     ]
 
 
-def _benchmark_lines(bench: Mapping[str, float], pending: bool) -> list[str]:
+def _benchmark_lines(bench: Mapping[str, float], untaxed: bool) -> list[str]:
     out = ["BTC benchmark (test span)"]
     for k in BENCHMARK_KEYS:
         v = float(bench.get(k, _NAN))
         label = k.removeprefix("benchmark_")
         if label == "correlation":
-            note = " (vs pre-tax curve; tax is none)" if pending else " (vs after-tax curve)"
+            note = " (vs pre-tax curve; tax is none)" if untaxed else " (vs after-tax curve)"
             out.append(f"  {label}: {_num(v)}{note}")
         else:
             out.append(f"  {label}: {_num(v) if label == 'sharpe' else _pct(v)}")
@@ -331,32 +340,28 @@ def _fold_costs(folds: Sequence[FoldResult]) -> dict[str, float]:
 def render_walkforward(result: WalkForwardResult, *, width: int = 100) -> str:
     """Render a walk-forward run: fold table, stitched stats, costs, warnings, data set."""
     _check_width(width)
-    pending = any(_is_pending(f.test) for f in result.folds)
+    untaxed = any(_is_untaxed(f.test) for f in result.folds)
     cfg = result.folds[0].test.config if result.folds else None
-    out = _head("Walk-forward report", result.access, pending, width, cfg)
+    out = _head("Walk-forward report", result.access, untaxed, width, cfg)
     out.append(
         f"Folds: {len(result.folds)}   runs: {result.n_runs}   "
         f"liquidated: {result.n_liquidated}   killed: {result.n_killed}"
     )
-    out += ["", f"Selection metric is after-tax Sharpe; train scores are {_pending_note(pending)}"]
+    out += ["", "Selection metric is after-tax Sharpe; train scores are shown in the fold parquet"]
     out += ["", "Test folds"]
-    out += _fold_table(result.folds, pending, width)
+    out += _fold_table(result.folds, untaxed, width)
     out += ["", "Stitched test curve"]
     out += _table(
         ["metric", "pre-tax", "after-tax"],
-        _stats_rows(result.stats_pre_tax, result.stats_after_tax, pending),
+        _stats_rows(result.stats_pre_tax, result.stats_after_tax, untaxed),
         width,
     )
-    out += ["", *_benchmark_lines(result.benchmark, pending)]
-    out += ["", *_cost_lines("Costs over test folds", _fold_costs(result.folds), pending)]
+    out += ["", *_benchmark_lines(result.benchmark, untaxed)]
+    out += ["", *_cost_lines("Costs over test folds", _fold_costs(result.folds), untaxed)]
     out += ["", *_killed_warnings(result.folds, result.n_killed, result.n_liquidated, width)]
     out += _simplifications(width)
     out += ["", *_tail(width)]
     return _finish(out, width)
-
-
-def _pending_note(pending: bool) -> str:
-    return f"not shown ({TAX_PENDING})" if pending else "shown in the fold parquet"
 
 
 # --- stress ---------------------------------------------------------------------------
@@ -368,7 +373,11 @@ class _StressRow:
     sharpe_pre: float
     sharpe_post: float
     costs: Mapping[str, float]
-    pending: bool
+    untaxed: bool
+
+
+def _post(r: _StressRow) -> float:
+    return r.sharpe_pre if r.untaxed else r.sharpe_post
 
 
 def _stress_tables(rows: Sequence[_StressRow], width: int) -> list[str]:
@@ -378,8 +387,8 @@ def _stress_tables(rows: Sequence[_StressRow], width: int) -> list[str]:
             r.name,
             _num(r.sharpe_pre),
             _delta(r.sharpe_pre, base.sharpe_pre),
-            _cell(r.sharpe_post, r.pending),
-            TAX_PENDING if r.pending else _delta(r.sharpe_post, base.sharpe_post),
+            _cell(r.sharpe_pre, r.sharpe_post, r.untaxed),
+            _delta(_post(r), _post(base)),
         ]
         for r in rows
     ]
@@ -389,7 +398,7 @@ def _stress_tables(rows: Sequence[_StressRow], width: int) -> list[str]:
             _usdt(r.costs.get("cost_fees_usdt", _NAN)),
             _usdt(r.costs.get("cost_slippage_usdt", _NAN)),
             _usdt(r.costs.get("cost_funding_usdt", _NAN)),
-            _cell(r.costs.get("cost_tax_usdt", _NAN), r.pending, _usdt),
+            _cell(0.0, r.costs.get("cost_tax_usdt", _NAN), r.untaxed, _usdt),
         ]
         for r in rows
     ]
@@ -410,19 +419,21 @@ def _sim_row(r: SimResult) -> _StressRow:
         _metric(r, "sharpe_pre_tax"),
         _metric(r, "sharpe_after_tax"),
         r.metrics,
-        _is_pending(r),
+        _is_untaxed(r),
     )
 
 
 def render_stress(result: StressResult, *, width: int = 100) -> str:
     """Render a stress run: one row per scenario with its delta from the baseline."""
     _check_width(width)
-    pending = any(_is_pending(r) for r in result.results)
+    untaxed = any(_is_untaxed(r) for r in result.results)
     cfg = result.results[0].config if result.results else None
-    out = _head("Stress report", result.access, pending, width, cfg)
+    out = _head("Stress report", result.access, untaxed, width, cfg)
     out += ["", *_stress_tables([_sim_row(r) for r in result.results], width)]
     if any(r.scenario == "volume_slippage" for r in result.results):
         out += ["", *_wrap(_impact_line(), width, "  ")]
+        for note in result.data_notes:
+            out += _wrap(f"Data: {note}", width, "  ")
     out += ["", *_tail(width)]
     return _finish(out, width)
 
@@ -430,7 +441,7 @@ def render_stress(result: StressResult, *, width: int = 100) -> str:
 # --- gate -----------------------------------------------------------------------------
 
 
-def _measure_rows(run: GateRun, pending: bool) -> list[list[str]]:
+def _measure_rows(run: GateRun, untaxed: bool) -> list[list[str]]:
     ev = run.evidence
     spec = [
         ("OOS Sharpe (fixed)", ev.oos_sharpe, _num),
@@ -440,25 +451,25 @@ def _measure_rows(run: GateRun, pending: bool) -> list[list[str]]:
         ("BTC correlation", ev.btc_correlation, _num),
         ("Stability passed (1/0)", ev.stability_passed, _num),
     ]
-    return [[n, f(m.pre_tax), _cell(m.after_tax, pending, f)] for n, m, f in spec]
+    return [[n, f(m.pre_tax), _cell(m.pre_tax, m.after_tax, untaxed, f)] for n, m, f in spec]
 
 
-def _regime_rows(rows: Sequence[RegimeRow], pending: bool) -> list[list[str]]:
+def _regime_rows(rows: Sequence[RegimeRow], untaxed: bool) -> list[list[str]]:
     return [
         [
             r.name,
             f"{r.start}..{r.end}",
             str(r.n_bars),
             _pct(r.return_pre_tax),
-            _cell(r.return_after_tax, pending, _pct),
+            _cell(r.return_pre_tax, r.return_after_tax, untaxed, _pct),
         ]
         for r in rows
     ]
 
 
-def _curve_row(c: StressedCurve, pending: bool) -> _StressRow:
+def _curve_row(c: StressedCurve, untaxed: bool) -> _StressRow:
     return _StressRow(
-        c.scenario, c.stats_pre_tax.sharpe, c.stats_after_tax.sharpe, c.costs, pending
+        c.scenario, c.stats_pre_tax.sharpe, c.stats_after_tax.sharpe, c.costs, untaxed
     )
 
 
@@ -481,11 +492,11 @@ def _gate_warnings(run: GateRun, width: int) -> list[str]:
 def render_gate(run: GateRun, *, width: int = 100) -> str:
     """Render the promotion gate: items, verdict, evidence, tables, DSR and warnings."""
     _check_width(width)
-    pending = run.tax_model == "none"
+    untaxed = run.tax_model == "none"
     ev = run.evidence
     folds = run.walkforward.folds
     out = _head(
-        "Promotion gate", run.access, pending, width, folds[0].test.config if folds else None
+        "Promotion gate", run.access, untaxed, width, folds[0].test.config if folds else None
     )
     out.append(f"Tax model: {run.tax_model}")
     out.append(f"gate thresholds: {'defaults' if run.thresholds == GATE_THRESHOLDS else 'custom'}")
@@ -493,12 +504,12 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
     out += ["", "OOS Sharpe, fixed config (the judged reading)"]
     out.append(
         f"  pre-tax {_num(ev.oos_sharpe.pre_tax)}   "
-        f"after-tax {_cell(ev.oos_sharpe.after_tax, pending)}"
+        f"after-tax {_cell(ev.oos_sharpe.pre_tax, ev.oos_sharpe.after_tax, untaxed)}"
     )
     out.append(
         "  selection check, not judged: "
         f"pre-tax {_num(ev.selection_sharpe.pre_tax)}   "
-        f"after-tax {_cell(ev.selection_sharpe.after_tax, pending)}"
+        f"after-tax {_cell(ev.selection_sharpe.pre_tax, ev.selection_sharpe.after_tax, untaxed)}"
     )
 
     out += ["", "Gate items"]
@@ -517,30 +528,30 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
     out.append(f"scope: {run.result.scope}")
 
     out += ["", "Evidence (fixed config on the walk-forward test windows)"]
-    out += _table(["measure", "pre-tax", "after-tax"], _measure_rows(run, pending), width)
+    out += _table(["measure", "pre-tax", "after-tax"], _measure_rows(run, untaxed), width)
     out.append(f"BTC Sharpe over the OOS span: {_num(ev.btc_sharpe)}")
     out.append(
         f"Runs: {ev.n_runs}   perp runs: {ev.n_perp_runs}   liquidated: {ev.n_liquidated_runs}"
     )
-    out += ["", *_cost_lines("OOS costs, fixed config", run.oos_costs, pending)]
+    out += ["", *_cost_lines("OOS costs, fixed config", run.oos_costs, untaxed)]
 
     out += ["", "Walk-forward selection check (not judged)"]
-    out += _fold_table(run.walkforward.folds, pending, width)
+    out += _fold_table(run.walkforward.folds, untaxed, width)
     out += ["", "Stress, fixed config on the test windows"]
-    rows = [_curve_row(c, pending) for c in (run.fixed, *run.stressed)]
+    rows = [_curve_row(c, untaxed) for c in (run.fixed, *run.stressed)]
     out += _stress_tables(rows, width)
     out += ["", *_wrap(_impact_line(), width, "  ")]
 
     out += ["", "Regimes (fixed config)"]
     out += _table(
         ["regime", "window", "bars", "return pre-tax", "return after-tax"],
-        _regime_rows(run.regimes, pending),
+        _regime_rows(run.regimes, untaxed),
         width,
         flex=0,
     )
 
     d = run.deflated
-    basis = "pre-tax: tax model is none" if pending else "after-tax"
+    basis = "pre-tax: tax model is none" if untaxed else "after-tax"
     out += ["", f"Deflated Sharpe ({basis}); reported, not a gate item"]
     out.append(f"  n_trials: {run.n_trials}   n_obs: {d.n_obs}")
     out.append(
