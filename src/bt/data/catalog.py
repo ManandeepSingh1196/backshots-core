@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Final, cast, get_args
@@ -31,6 +32,8 @@ from bt.data.validate import (
 _MANIFEST_VERSION: Final = 1
 _INSTRUMENTS_VERSION: Final = 1
 _FILE_MODE: Final = 0o644
+SOURCE_PATTERN: Final = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+_RESERVED_SOURCES: Final = frozenset({"cache"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +41,8 @@ class ManifestEntry:
     """Manifest record for one stored Parquet file.
 
     Invariants: `path` is posix and relative to the data root; datetimes are UTC;
-    `sha256` is the hex digest of the Parquet bytes exactly as stored.
+    `sha256` is the hex digest of the Parquet bytes exactly as stored;
+    `notes` holds optional provenance facts (e.g. `quote_volume: derived`).
     """
 
     path: str
@@ -49,6 +53,7 @@ class ManifestEntry:
     last_ts: datetime
     ingested_at: datetime
     sha256: str
+    notes: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 class _UnknownVersionError(Exception):
@@ -91,8 +96,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _atomic_write(path, lambda tmp: _write_text(tmp, text))
 
 
+def _check_source(source: str) -> str:
+    if re.fullmatch(SOURCE_PATTERN, source) is None or source in _RESERVED_SOURCES:
+        raise DataError(
+            f"invalid source {source!r}: must match {SOURCE_PATTERN} and not be 'cache'"
+        )
+    return source
+
+
 def _entry_to_json(entry: ManifestEntry) -> dict[str, object]:
-    return {
+    out: dict[str, object] = {
         "path": entry.path,
         "sources": list(entry.sources),
         "checksums": dict(sorted(entry.checksums.items())),
@@ -102,6 +115,9 @@ def _entry_to_json(entry: ManifestEntry) -> dict[str, object]:
         "ingested_at": entry.ingested_at.isoformat(),
         "sha256": entry.sha256,
     }
+    if entry.notes:
+        out["notes"] = dict(sorted(entry.notes.items()))
+    return out
 
 
 def _str(value: object, name: str) -> str:
@@ -143,6 +159,7 @@ def _entry_from_json(raw: object) -> ManifestEntry:
         last_ts=_dt(d["last_ts"], "last_ts"),
         ingested_at=_dt(d["ingested_at"], "ingested_at"),
         sha256=_str(d["sha256"], "sha256"),
+        notes={k: _str(v, "notes value") for k, v in _obj(d.get("notes", {}), "notes").items()},
     )
 
 
@@ -200,8 +217,17 @@ class Catalog:
     venue symbol, so no path escapes the root; nothing here reads the system clock.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, source: str = "binance") -> None:
         self._root = root
+        self._source = _check_source(source)
+
+    @property
+    def source(self) -> str:
+        return self._source
+
+    def sources(self) -> tuple[str, ...]:
+        """Sorted distinct first path segments of the manifest keys."""
+        return tuple(sorted({key.split("/", 1)[0] for key in self.manifest()}))
 
     @property
     def root(self) -> Path:
@@ -211,11 +237,11 @@ class Catalog:
         _check_market(market)
         _check_timeframe(timeframe)
         check_symbol(symbol)
-        return self._root / "binance" / market / "klines" / timeframe / f"{symbol}.parquet"
+        return self._root / self._source / market / "klines" / timeframe / f"{symbol}.parquet"
 
     def funding_path(self, symbol: str) -> Path:
         check_symbol(symbol)
-        return self._root / "binance" / "perp" / "funding" / f"{symbol}.parquet"
+        return self._root / self._source / "perp" / "funding" / f"{symbol}.parquet"
 
     def cache_dir(self) -> Path:
         return self._root / "cache"
@@ -247,6 +273,7 @@ class Catalog:
         sources: Sequence[str],
         checksums: Mapping[str, str],
         ingested_at: datetime,
+        notes: Mapping[str, str] | None = None,
     ) -> ManifestEntry:
         """Validate and store klines atomically, then update the manifest.
 
@@ -256,7 +283,7 @@ class Catalog:
         path = self.klines_path(market, timeframe, symbol)
         dataset = f"{market}/klines/{timeframe}/{symbol}"
         report = validate_klines(df, timeframe, dataset)
-        return self._store(path, df, report, sources, checksums, ingested_at)
+        return self._store(path, df, report, sources, checksums, ingested_at, notes)
 
     def read_klines(self, market: Market, timeframe: Timeframe, symbol: str) -> pl.DataFrame:
         return _read_parquet(self.klines_path(market, timeframe, symbol), KLINE_SCHEMA)
@@ -320,6 +347,7 @@ class Catalog:
         sources: Sequence[str],
         checksums: Mapping[str, str],
         ingested_at: datetime,
+        notes: Mapping[str, str] | None = None,
     ) -> ManifestEntry:
         """Validate, then replace the data file, then replace the manifest.
 
@@ -352,6 +380,7 @@ class Catalog:
             last_ts=report.last_ts,
             ingested_at=ingested,
             sha256=digest[-1],
+            notes=dict(sorted((notes or {}).items())),
         )
         files = {p: _entry_to_json(e) for p, e in existing.items()}
         files[entry.path] = _entry_to_json(entry)

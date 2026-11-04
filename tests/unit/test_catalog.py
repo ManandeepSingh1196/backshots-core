@@ -406,3 +406,51 @@ def test_bad_manifest_blocks_write_before_data_changes(tmp_path: Path, bad: str)
     with pytest.raises(DataError):
         cat.write_funding("BTCUSDT", funding_df(), (), {}, T0)
     assert not cat.funding_path("BTCUSDT").exists()
+
+
+def test_default_source_paths_unchanged(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path)
+    assert cat.source == "binance"
+    assert cat.klines_path("spot", "4h", "ETHUSDT") == (
+        tmp_path / "binance/spot/klines/4h/ETHUSDT.parquet"
+    )
+
+
+def test_custom_source_paths(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path, "mydata")
+    assert cat.source == "mydata"
+    assert cat.klines_path("perp", "1d", "BTCUSDT") == (
+        tmp_path / "mydata/perp/klines/1d/BTCUSDT.parquet"
+    )
+    assert cat.funding_path("BTCUSDT") == tmp_path / "mydata/perp/funding/BTCUSDT.parquet"
+    assert cat.cache_dir() == tmp_path / "cache"
+
+
+@pytest.mark.parametrize("bad", ["Bad", "cache", "", "-x", "a" * 33, "a/b", ".."])
+def test_bad_source_rejected(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(DataError):
+        Catalog(tmp_path, bad)
+
+
+def test_sources_lists_sorted_distinct_and_shares_manifest(tmp_path: Path) -> None:
+    assert Catalog(tmp_path).sources() == ()
+    put(Catalog(tmp_path, "zeta"))
+    put(Catalog(tmp_path, "alpha"))
+    put(Catalog(tmp_path))
+    assert Catalog(tmp_path).sources() == ("alpha", "binance", "zeta")
+    assert set(Catalog(tmp_path, "alpha").manifest()) == {
+        "alpha/perp/klines/1d/BTCUSDT.parquet",
+        "binance/perp/klines/1d/BTCUSDT.parquet",
+        "zeta/perp/klines/1d/BTCUSDT.parquet",
+    }
+
+
+def test_notes_round_trip_and_default_omitted(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path, "mine")
+    plain = put(cat)
+    assert plain.notes == {}
+    assert "notes" not in json.loads((tmp_path / "manifest.json").read_text())["files"][plain.path]
+    noted = cat.write_klines(
+        "spot", "1d", "BTCUSDT", klines_df(), SRC, SUMS, T0, notes={"quote_volume": "derived"}
+    )
+    assert cat.manifest()[noted.path].notes == {"quote_volume": "derived"}
