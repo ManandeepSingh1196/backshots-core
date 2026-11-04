@@ -1,6 +1,5 @@
 """Run metadata: git state, package versions, timing and data coverage (meta.json)."""
 
-import hashlib
 import json
 import platform
 import re
@@ -29,15 +28,9 @@ class StrategyFile:
     sha256: str
 
 
-def strategy_file_entries(files: tuple[tuple[str, str], ...]) -> tuple[StrategyFile, ...]:
-    """Hash each (module, path) now, sorted by path; unreadable files raise RunError."""
-    out: list[StrategyFile] = []
-    for module, path in files:
-        try:
-            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        except OSError as exc:
-            raise RunError(f"cannot read strategy file {path}: {exc}") from exc
-        out.append(StrategyFile(module=module, path=path, sha256=digest))
+def strategy_file_entries(files: tuple[tuple[str, str, str], ...]) -> tuple[StrategyFile, ...]:
+    """(module, path, sha256 taken at load) as StrategyFile entries, sorted by path."""
+    out = [StrategyFile(module=m, path=p, sha256=h) for m, p, h in files]
     return tuple(sorted(out, key=lambda f: (f.path, f.module)))
 
 

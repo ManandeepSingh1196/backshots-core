@@ -60,8 +60,12 @@ def register(name: str) -> Callable[[type[Strategy]], type[Strategy]]:
 
 _SOURCE_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
-# source key -> ((module name, resolved file path), ...) for every file loaded from it.
-_LOADED: dict[str, tuple[tuple[str, str], ...]] = {}
+# (module name, resolved file path, sha256 of the bytes executed)
+_Loaded = tuple[tuple[str, str, str], ...]
+
+# source key -> files loaded from it; hashes are taken when the file is imported, never later.
+_LOADED: dict[str, _Loaded] = {}
+_HASHES: dict[str, str] = {}  # module name -> sha256 of the bytes it was executed from
 
 
 def _is_path_source(source: str) -> bool:
@@ -73,33 +77,48 @@ def _dir_prefix(directory: Path) -> str:
     return f"bt_user_{digest}"
 
 
-def _import_file(path: Path, module_name: str, source: str) -> None:
+def _import_file(path: Path, module_name: str, source: str) -> str:
+    """Exec `path` as `module_name` once; return the sha256 of the bytes that were executed."""
     if module_name in sys.modules:
-        return
+        known = _HASHES.get(module_name)
+        return known if known is not None else _sha256_file(path)
     spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
+    if spec is None:
         raise StrategyError(f"cannot load strategy file {path} from source {source!r}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise StrategyError(f"cannot read strategy file {path}: {exc}") from exc
+    digest = hashlib.sha256(data).hexdigest()
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
-        spec.loader.exec_module(module)
+        exec(compile(data, str(path), "exec"), module.__dict__)
     except Exception as exc:
         sys.modules.pop(module_name, None)
         if isinstance(exc, StrategyError):
             raise
         raise StrategyError(f"failed to import strategy file {path}: {exc!r}") from exc
+    _HASHES[module_name] = digest
+    return digest
 
 
-def _load_files(source: str, files: list[Path]) -> tuple[tuple[str, str], ...]:
-    loaded: list[tuple[str, str]] = []
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise StrategyError(f"cannot read strategy file {path}: {exc}") from exc
+
+
+def _load_files(source: str, files: list[Path]) -> _Loaded:
+    loaded: list[tuple[str, str, str]] = []
     for f in files:
         name = f"{_dir_prefix(f.parent)}.{f.stem}"
-        _import_file(f, name, source)
-        loaded.append((name, str(f)))
+        loaded.append((name, str(f), _import_file(f, name, source)))
     return tuple(loaded)
 
 
-def _load_path(source: str) -> tuple[tuple[str, str], ...]:
+def _load_path(source: str) -> _Loaded:
     path = Path(source).resolve()
     if path.is_dir():
         files = sorted(
@@ -112,9 +131,13 @@ def _load_path(source: str) -> tuple[tuple[str, str], ...]:
     raise StrategyError(f"strategy source {source!r} does not exist (looked for {path})")
 
 
-def _module_file(module: ModuleType) -> tuple[str, str] | None:
+def _module_file(module: ModuleType) -> tuple[str, str, str] | None:
     file = getattr(module, "__file__", None)
-    return None if not isinstance(file, str) else (module.__name__, str(Path(file).resolve()))
+    if not isinstance(file, str):
+        return None
+    path = Path(file).resolve()
+    known = _HASHES.get(module.__name__)
+    return (module.__name__, str(path), known if known is not None else _sha256_file(path))
 
 
 def _import_dotted(full: str) -> ModuleType:
@@ -124,7 +147,7 @@ def _import_dotted(full: str) -> ModuleType:
         raise StrategyError(f"failed to import strategy module {full}: {exc!r}") from exc
 
 
-def _load_dotted(source: str) -> tuple[tuple[str, str], ...]:
+def _load_dotted(source: str) -> _Loaded:
     if not _SOURCE_RE.fullmatch(source):
         raise StrategyError(f"invalid strategy source {source!r}: not a path or dotted module name")
     mod = _import_dotted(source)
@@ -164,9 +187,9 @@ def load_strategy_sources(sources: Sequence[str]) -> None:
         _LOADED[_source_key(source)] = loaded
 
 
-def loaded_strategy_files(sources: Sequence[str]) -> tuple[tuple[str, str], ...]:
-    """(module, resolved path) of every file loaded from `sources`, sorted by path."""
-    out: set[tuple[str, str]] = set()
+def loaded_strategy_files(sources: Sequence[str]) -> _Loaded:
+    """(module, resolved path, sha256 at load) of every file loaded from `sources`, by path."""
+    out: set[tuple[str, str, str]] = set()
     for source in _effective_sources(sources):
         out.update(_LOADED.get(_source_key(source), ()))
     return tuple(sorted(out, key=lambda e: (e[1], e[0])))

@@ -184,7 +184,7 @@ def test_dotted_module_and_package_sources(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.delitem(sys.modules, "solo_t079", raising=False)
     assert [n for n, _ in list_strategies(["solo_t079"])] == ["solo"]
     assert [n for n, _ in list_strategies(["mypkg_t079"])] == ["one", "solo"]
-    modules = {m for m, _ in loaded_strategy_files(["mypkg_t079"])}
+    modules = {m for m, _, _ in loaded_strategy_files(["mypkg_t079"])}
     assert modules == {"mypkg_t079", "mypkg_t079.one"}
 
 
@@ -223,3 +223,18 @@ def test_default_source_is_cwd_strategies_dir(tmp_path: Path) -> None:
 def test_get_strategy_loads_sources_on_miss(tmp_path: Path) -> None:
     d = _dir(tmp_path, "user", {"alpha.py": _alpha()})
     assert get_strategy("alpha", [str(d)]).__name__ == "Alpha"
+
+
+def test_hash_is_of_bytes_executed_not_current_bytes(tmp_path: Path) -> None:
+    import hashlib
+
+    from bt.runs.meta import strategy_file_entries
+
+    f = _dir(tmp_path, "user", {"alpha.py": _alpha()}) / "alpha.py"
+    original = f.read_bytes()
+    load_strategy_sources([str(f)])
+    f.write_text(f.read_text() + "\n# edited after import\n")
+    (entry,) = strategy_file_entries(loaded_strategy_files([str(f)]))
+    assert entry.sha256 == hashlib.sha256(original).hexdigest()
+    assert entry.sha256 != hashlib.sha256(f.read_bytes()).hexdigest()
+    assert entry.path == str(f.resolve())
