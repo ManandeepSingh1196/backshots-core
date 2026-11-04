@@ -76,14 +76,14 @@ MA_CROSS = [
     "costs.slippage.model=fixed_bps",
     "costs.slippage.bps=5",
 ]
-TSMOM = [
-    "run.strategy=tsmom",
+EQUAL_WEIGHT = [
+    "run.strategy=equal_weight",
     "run.start=2023-06-01",
     "run.end=2023-12-31",
     'universe.symbols=["BTCUSDT", "ETHUSDT"]',
     "universe.kind=spot",
-    "params.lookbacks=[20,60]",
-    "params.vol_window=20",
+    "params.gross=0.9",
+    "params.rebalance_every=1",
     "engine.rebalance_band=0.05",
     "engine.max_drawdown_kill=0.15",
     "engine.order_ttl_bars=1",
@@ -125,8 +125,8 @@ def test_parity_golden(tmp_path: Path) -> None:
     assert_parity(golden_config(), FIXTURE_DIR, tmp_path, access="validation")
 
 
-def test_parity_tsmom_nondefault_knobs(tmp_path: Path) -> None:
-    assert_parity(load_config(None, TSMOM), CROSSCHECK_DIR, tmp_path)
+def test_parity_equal_weight_nondefault_knobs(tmp_path: Path) -> None:
+    assert_parity(load_config(None, EQUAL_WEIGHT), CROSSCHECK_DIR, tmp_path)
 
 
 def test_required_keys_rejects_empty() -> None:
@@ -171,7 +171,7 @@ def _install_spy(monkeypatch: pytest.MonkeyPatch, module: object) -> _Spy:
 def test_engine_config_and_ttl_match_run_backtest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = load_config(None, TSMOM)
+    cfg = load_config(None, EQUAL_WEIGHT)
     # simulate and run_backtest share bt.engine.backtest._engine_pass, so one spy sees both.
     spy = _install_spy(monkeypatch, bt_backtest)
     simulate(cfg, data_dir=CROSSCHECK_DIR)
