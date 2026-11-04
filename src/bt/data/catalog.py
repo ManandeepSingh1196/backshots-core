@@ -16,7 +16,7 @@ from typing import Final, cast, get_args
 import polars as pl
 
 from bt.core.clock import ensure_utc
-from bt.core.errors import DataError, DataValidationError, InvariantError
+from bt.core.errors import ConfigError, DataError, DataValidationError, InvariantError
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.validate import (
     FUNDING_SCHEMA,
@@ -387,3 +387,21 @@ class Catalog:
         doc = {"version": _MANIFEST_VERSION, "files": files}
         _atomic_write_text(self._manifest_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n")
         return entry
+
+
+def resolve_source(root: Path, source: str | None) -> str:
+    """The source to read: `source` when given and present, else the catalog's only source.
+
+    Raises DataError for an unknown source or an empty catalog, ConfigError when `source` is
+    None and the catalog holds several.
+    """
+    present = list(Catalog(root).sources())
+    if source is not None:
+        if source not in present:
+            raise DataError(f"unknown data source {source!r}; catalog has {present}")
+        return source
+    if not present:
+        raise DataError(f"no data in catalog {root}")
+    if len(present) > 1:
+        raise ConfigError(f"catalog has several sources {present}; set data.source to choose one")
+    return present[0]

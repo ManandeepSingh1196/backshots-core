@@ -19,7 +19,7 @@ from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics, buy_hold
 from bt.analytics.metrics import compute_metrics
 from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
 from bt.core.types import Fill, Instrument
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import ParquetFeed
 from bt.data.validate import Timeframe
 from bt.engine.backtest import (
@@ -203,7 +203,7 @@ def simulate(
         raise ResearchError("simulate runs spot only; perps need the parked tickets T048-T050")
     _check_scenario(scenario)
 
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
@@ -305,7 +305,7 @@ def benchmark_curve(
     """Buy-and-hold BTCUSDT spot curve over the run window, or None without usable data."""
     check_research_access(config.run.start, config.run.end, access)
     cfg = resolve_config(config)
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     bench = _benchmark_instrument(catalog, cfg.run.timeframe)
     bars = _bench_bars(catalog, cfg, bench)
     if bench is None or bars is None:

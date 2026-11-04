@@ -14,14 +14,17 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
 from bt.core.errors import ConfigError, DataError
 from bt.costs.tax import TAX_TARGET_PATTERN
+from bt.data.catalog import SOURCE_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
 from bt.strategy.registry import STRATEGY_NAME_PATTERN, build_params, get_strategy
 
@@ -265,6 +268,22 @@ def _check_json(v: object, where: str = "params") -> None:
             _check_json(x, f"{where}.{k}")
 
 
+class DataSection(BaseModel):
+    """Where market data comes from. Invariants: frozen; `source` is None (the catalog's only
+    source) or matches SOURCE_PATTERN."""
+
+    model_config = _MODEL
+
+    source: str | None = None
+
+    @field_validator("source")
+    @classmethod
+    def _check_source(cls, v: str | None) -> str | None:
+        if v is not None and re.fullmatch(SOURCE_PATTERN, v) is None:
+            raise ConfigError(f"bad data.source {v!r}: must match {SOURCE_PATTERN}")
+        return v
+
+
 class RunConfig(BaseModel):
     """A complete, validated run description.
 
@@ -279,6 +298,14 @@ class RunConfig(BaseModel):
     params: dict[str, ParamValue] = {}
     costs: CostsSection = CostsSection()
     engine: EngineSection = EngineSection()
+    data: DataSection = DataSection()
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        if self.data.source is None:
+            out.pop("data", None)  # keeps hashes of runs without a named source unchanged
+        return out
 
     @field_validator("params", mode="before")
     @classmethod
@@ -438,7 +465,10 @@ def config_to_toml(config: RunConfig) -> str:
     """Deterministic TOML for `config`; every key written, round-trips through RunConfig."""
     data = config.model_dump(mode="python")
     sections: list[str] = []
-    for name in ("run", "universe", "params", "costs", "engine"):
+    names = ["run", "universe", "params", "costs", "engine"]
+    if "data" in data:
+        names.append("data")
+    for name in names:
         body: dict[str, object] = data[name]
         sort = name == "params"
         lines = [f"[{name}]"] + [f"{_key(k)} = {_fmt(v, sort)}" for k, v in body.items()]

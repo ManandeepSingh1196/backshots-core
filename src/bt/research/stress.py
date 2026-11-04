@@ -11,7 +11,7 @@ from pydantic import JsonValue
 
 from bt.analytics.metrics import CurveStats, curve_stats
 from bt.core.errors import ConfigError, InvariantError
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, resolve_source
 from bt.research.curves import stitch_curves
 from bt.research.grid import MAX_RUNS, check_budget
 from bt.research.report import render_stress
@@ -133,7 +133,7 @@ def run_stress(
     base = resolve_config(config)
     started_at = _utcnow()
 
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, base.data.source))
     insts = _select_instruments(catalog, base)
     bench = _benchmark_instrument(catalog, base.run.timeframe)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:

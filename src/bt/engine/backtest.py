@@ -20,7 +20,7 @@ from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
 from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
@@ -227,7 +227,7 @@ def run_backtest(
     if cfg.costs.tax.model != "none" and cfg.universe.kind == "perp":
         raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
 
-    catalog = Catalog(data_dir)
+    catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
     perp = cfg.universe.kind == "perp"
     if perp:
