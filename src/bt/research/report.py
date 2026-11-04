@@ -423,6 +423,8 @@ def render_stress(result: StressResult, *, width: int = 100) -> str:
     out += ["", *_stress_tables([_sim_row(r) for r in result.results], width)]
     if any(r.scenario == "volume_slippage" for r in result.results):
         out += ["", *_wrap(_impact_line(), width, "  ")]
+        for note in result.data_notes:
+            out += _wrap(f"Data: {note}", width, "  ")
     out += ["", *_tail(width)]
     return _finish(out, width)
 

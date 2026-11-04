@@ -67,6 +67,7 @@ class RunMeta:
     killed_at: datetime | None
     liquidated: bool
     strategy_files: tuple[StrategyFile, ...] = ()
+    data_notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         started = ensure_utc(self.started_at, "started_at")
@@ -162,6 +163,8 @@ def meta_to_json(meta: RunMeta) -> str:
             {"module": f.module, "path": f.path, "sha256": f.sha256} for f in meta.strategy_files
         ],
     }
+    if meta.data_notes:  # absent when empty, so older runs and their meta.json are unchanged
+        obj["data_notes"] = list(meta.data_notes)
     return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 
 
@@ -257,6 +260,9 @@ def meta_from_json(text: str) -> RunMeta:
             liquidated=_bool(d["liquidated"], "liquidated"),
             strategy_files=tuple(
                 _strategy_file(f) for f in _list(d.get("strategy_files", []), "strategy_files")
+            ),
+            data_notes=tuple(
+                _str(n, "data_notes[]") for n in _list(d.get("data_notes", []), "data_notes")
             ),
         )
     except (KeyError, TypeError, ValueError, RecursionError, BtError) as exc:

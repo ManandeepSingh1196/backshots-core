@@ -32,6 +32,7 @@ from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import check_window
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import (
+    DataFingerprint,
     canonical_json,
     data_fingerprint,
     funding_gaps,
@@ -84,6 +85,23 @@ def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
         if usable and catalog.klines_path("spot", tf, BENCHMARK_SYMBOL).is_file():
             return i
     return None
+
+
+def derived_volume_note(catalog: Catalog, fp: DataFingerprint) -> tuple[str, ...]:
+    """One report line naming the symbols whose quote volume was derived at import, if any.
+
+    Read from the manifest `notes` of the files the fingerprint covers."""
+    manifest = catalog.manifest()
+    symbols = sorted(
+        {
+            f.path.rsplit("/", 1)[-1].removesuffix(".parquet")
+            for f in fp.files
+            if f.path in manifest and manifest[f.path].notes.get("quote_volume") == "derived"
+        }
+    )
+    if not symbols:
+        return ()
+    return (f"quote volume derived (not exchange-reported) for: {', '.join(symbols)}",)
 
 
 def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
@@ -327,6 +345,7 @@ def run_backtest(
         killed_at=result.killed_at,
         liquidated=result.liquidated,
         strategy_files=strategy_file_entries(_meta_files(cfg)),
+        data_notes=derived_volume_note(catalog, fp),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(

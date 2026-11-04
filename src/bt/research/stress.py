@@ -12,6 +12,7 @@ from pydantic import JsonValue
 from bt.analytics.metrics import CurveStats, curve_stats
 from bt.core.errors import ConfigError, InvariantError
 from bt.data.catalog import Catalog, resolve_source
+from bt.engine.backtest import derived_volume_note
 from bt.research.curves import stitch_curves
 from bt.research.grid import MAX_RUNS, check_budget
 from bt.research.report import render_stress
@@ -63,6 +64,7 @@ class StressResult:
     access: ResearchAccess
     results: tuple[SimResult, ...]
     data_sha256: str
+    data_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +144,7 @@ def run_stress(
 
     jobs = [SimJob(base, s, access) for s in (BASELINE, *scenarios)]
     results = tuple(run_jobs(jobs, data_dir=data_dir, workers=workers))
-    draft = StressResult(None, access, results, fp.sha256)
+    draft = StressResult(None, access, results, fp.sha256, derived_volume_note(catalog, fp))
 
     names: list[JsonValue] = [s.name for s in scenarios]
     key: JsonValue = {"scenarios": names, "access": access}

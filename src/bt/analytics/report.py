@@ -145,6 +145,8 @@ def _header(
         )
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
+    for note in meta.data_notes:
+        out += _wrap(f"Data: {note}", width)
     return out
 
 

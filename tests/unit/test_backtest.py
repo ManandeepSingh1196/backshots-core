@@ -685,3 +685,22 @@ def test_sweep_workers_read_only_the_named_source(tmp_path: Path) -> None:
     unset = base.model_copy(update={"data": DataSection()})
     with pytest.raises(ConfigError, match=r"data\.source"):
         run_sweep(unset, grid, data_dir=tmp_path / "d", research_dir=tmp_path / "r2", workers=2)
+
+
+def test_report_states_derived_quote_volume(tmp_path: Path) -> None:
+    from bt.runs.reader import read_run
+
+    shutil.copytree(FIXTURE_DIR, tmp_path / "d")
+    manifest = json.loads((tmp_path / "d" / "manifest.json").read_text())
+    manifest["files"]["binance/spot/klines/1d/AAAUSDT.parquet"]["notes"] = {
+        "quote_volume": "derived"
+    }
+    (tmp_path / "d" / "manifest.json").write_text(json.dumps(manifest))
+    res = run_backtest(cfg(), data_dir=tmp_path / "d", runs_dir=tmp_path / "r")
+    text = (res.run_dir / "report.txt").read_text()
+    assert "Data: quote volume derived (not exchange-reported) for: AAAUSDT" in text
+    assert read_run(res.run_dir).meta.data_notes == (
+        "quote volume derived (not exchange-reported) for: AAAUSDT",
+    )
+    plain = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path / "p")
+    assert "derived" not in (plain.run_dir / "report.txt").read_text()
