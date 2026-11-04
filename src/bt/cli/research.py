@@ -1,4 +1,4 @@
-"""`bt sweep`, `walkforward`, `stress`, `gate`: research tooling (INTERFACES section 17.7).
+"""`bt sweep`, `walkforward`, `stress`, `gate`: research tooling.
 
 Every command checks its options before touching data, and never reaches the holdout set.
 """

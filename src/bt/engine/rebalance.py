@@ -124,7 +124,7 @@ def weights_to_orders(
     Spot: sells precede buys and each side is sorted by symbol; buys are scaled to fit the
     cash budget (cash + haircut sell proceeds - reserves of open buys); sells never exceed
     holdings net of pending sells; negative weights raise StrategyError.
-    Perps (INTERFACES 16.6): exits (reduce_only) and reduces come first, then grows, each
+    Perps: exits (reduce_only) and reduces come first, then grows, each
     sorted by symbol; a flip exits first and opens on a later bar. Grows are scaled so
     that, at ref prices, post-trade gross value is at most
     max(max_gross_leverage * equity, gross value before trading), counting positions left
@@ -352,7 +352,7 @@ def _perp_orders(
     cash_buffer: float,
     lev: float,
 ) -> tuple[list[Order], list[SkippedOrder]]:
-    """INTERFACES 16.6."""
+    """Perp rebalance orders: exits and reduces first, then grows."""
     refs: dict[str, float] = {}
     x0s: dict[str, float] = {}
     exits: list[tuple[_Cand, bool, bool]] = []  # (candidate, is_exit, reduce_only)

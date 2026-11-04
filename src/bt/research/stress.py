@@ -1,4 +1,4 @@
-"""Named stress scenarios and their re-runs (INTERFACES section 17.5)."""
+"""Named stress scenarios and their re-runs."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace

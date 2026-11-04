@@ -1,4 +1,4 @@
-"""Bounded parameter sweep with a deterministic output directory (INTERFACES section 17.5)."""
+"""Bounded parameter sweep with a deterministic output directory."""
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime

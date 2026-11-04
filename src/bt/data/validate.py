@@ -235,7 +235,7 @@ def validate_klines(df: pl.DataFrame, timeframe: Timeframe, dataset: str) -> Val
 
 
 def _inferred_gaps(d: pl.DataFrame, max_hours: int) -> list[Gap]:
-    """Gaps a shorter-interval segment hides from the 8h rule (INTERFACES §16.3).
+    """Gaps a shorter-interval segment hides from the 8h rule.
 
     Spacing i, in whole hours `h`, is a gap when `h <= max_hours`, `local >= 1` and
     `h >= 1.5 * local`, with `local` the larger neighbouring spacing (first and last spacing:

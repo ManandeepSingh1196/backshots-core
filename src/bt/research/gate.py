@@ -1,4 +1,4 @@
-"""Promotion gate evaluation (DESIGN §8, INTERFACES §17.6).
+"""Promotion gate evaluation.
 
 Pure: turns evidence into seven gate items and a verdict. The thresholds live
 here and nowhere else in ``bt.research``.
@@ -110,7 +110,7 @@ class GateItem:
 
 @dataclass(frozen=True, slots=True)
 class GateResult:
-    """Seven items in DESIGN §8 order, the verdict, and the scope of the evidence."""
+    """Seven items in gate order, the verdict, and the scope of the evidence."""
 
     items: tuple[GateItem, ...]
     verdict: Literal["pass", "fail"]

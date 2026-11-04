@@ -1,4 +1,4 @@
-"""BTC buy-and-hold benchmark (INTERFACES section 15.4): same timing and costs as buy_hold."""
+"""BTC buy-and-hold benchmark: same timing and costs as buy_hold."""
 
 import math
 from collections.abc import Sequence

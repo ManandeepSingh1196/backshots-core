@@ -1,4 +1,4 @@
-"""The engine loop: DESIGN section 5 event order, order validation with reservations,
+"""The engine loop: event order, order validation with reservations,
 the max-drawdown kill switch and the close at end of data."""
 
 import math
@@ -143,7 +143,7 @@ class _ReservingView:
     position(sym).qty == base qty - reserved sells (never below zero); everything else
     delegates to the base view.
     On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
-    base posted_margin, and reserve/credit_sale follow INTERFACES 16.7.
+    base posted_margin, and reserve/credit_sale follow the perp margin rules.
     """
 
     def __init__(
@@ -469,7 +469,7 @@ def run_engine(
     tax: TaxModel | None = None,
     lots: LotBook | None = None,
 ) -> EngineResult:
-    """Run the DESIGN section 5 loop over every step of `feed` and return the result.
+    """Run the event loop over every step of `feed` and return the result.
 
     `tax` and `lots` come together (the same objects the broker holds): each sale fill is then
     taxed at once, TDS is released at the first step after fiscal year-end, and the drawdown

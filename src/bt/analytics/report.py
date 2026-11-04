@@ -424,7 +424,7 @@ def render_report(
     *,
     width: int = 100,
 ) -> str:
-    """Render the DESIGN section 9 report as deterministic plain text (no ANSI, no clock)."""
+    """Render the report as deterministic plain text (no ANSI, no clock)."""
     if width < _MIN_WIDTH:
         raise ValueError(f"width must be >= {_MIN_WIDTH}, got {width}")
     ts: list[datetime] = equity["ts"].to_list()

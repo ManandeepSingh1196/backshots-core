@@ -1,7 +1,7 @@
-"""Plain-text research reports (INTERFACES section 17.7).
+"""Plain-text research reports.
 
 Every report shows fees, slippage, funding and tax lines, pre-tax and after-tax columns,
-the data set and the survivorship note (CLAUDE.md rule 3). While a result's tax model is
+the data set and the survivorship note. While a result's tax model is
 "none", after-tax cells show the pre-tax values and one note says so (TAX_NOT_MODELLED).
 """
 

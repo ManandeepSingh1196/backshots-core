@@ -18,7 +18,7 @@ from bt.strategy.context import BarHistory, HistoryView
 
 
 class DataFeed(Protocol):
-    """Swappable data edge (INTERFACES section 5)."""
+    """Swappable data edge."""
 
     def instruments(self) -> Sequence[Instrument]: ...
 
