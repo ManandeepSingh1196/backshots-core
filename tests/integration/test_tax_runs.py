@@ -6,6 +6,7 @@ numbers worked out by hand in the comments; the golden_m2 runs check structure.
 
 import hashlib
 import math
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -357,7 +358,7 @@ def plugin_data(root: Path, t0: datetime, prices: list[float]) -> Path:
     return root
 
 
-def plugin_config(base: dict[str, object], target: str = PLUGIN) -> RunConfig:
+def plugin_config(base: Mapping[str, object], target: str = PLUGIN) -> RunConfig:
     tax = {"model": "plugin", "target": target, "params": {"rate": 0.1}}
     return RunConfig.model_validate(
         {
