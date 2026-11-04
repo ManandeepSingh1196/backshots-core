@@ -206,6 +206,8 @@ def test_equal_weight_short_perps(tmp_path: Path) -> None:
     (d,) = visible(tmp_path / "runs")
     run = read_run(d)
     assert run.metrics["n_fills"] > 0
+    fills = run.trades.filter(pl.col("event") == "fill")
+    assert fills["side"][0] == "sell"  # opening fill of a short is a sell
     initial = 85000.0 / 85.0
     final = run.equity["equity_after_tax"][-1]
     assert final == pytest.approx(initial + float(run.trades["cash_flow"].sum()), abs=TOL)

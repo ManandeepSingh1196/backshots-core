@@ -129,6 +129,16 @@ def test_parity_equal_weight_nondefault_knobs(tmp_path: Path) -> None:
     assert_parity(load_config(None, EQUAL_WEIGHT), CROSSCHECK_DIR, tmp_path)
 
 
+def test_rebalance_band_reduces_fills(tmp_path: Path) -> None:
+    def n_fills(band: str, sub: str) -> float:
+        cfg = load_config(None, [*EQUAL_WEIGHT, f"engine.rebalance_band={band}"])
+        return read_run(
+            run_backtest(cfg, data_dir=CROSSCHECK_DIR, runs_dir=tmp_path / sub).run_dir
+        ).metrics["n_fills"]
+
+    assert n_fills("0.05", "a") < n_fills("0.0", "b")
+
+
 def test_required_keys_rejects_empty() -> None:
     with pytest.raises(AssertionError):
         assert_required_keys({})
