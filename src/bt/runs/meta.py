@@ -1,9 +1,11 @@
 """Run metadata: git state, package versions, timing and data coverage (meta.json)."""
 
+import hashlib
 import json
 import platform
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -32,6 +34,18 @@ def strategy_file_entries(files: tuple[tuple[str, str, str], ...]) -> tuple[Stra
     """(module, path, sha256 taken at load) as StrategyFile entries, sorted by path."""
     out = [StrategyFile(module=m, path=p, sha256=h) for m, p, h in files]
     return tuple(sorted(out, key=lambda f: (f.path, f.module)))
+
+
+def tax_plugin_file(target: str) -> tuple[str, str, str] | None:
+    """(module, resolved path, sha256) of the module a `package.module:factory` target names.
+
+    None when the module has no source file (built-in or namespace package)."""
+    module = target.split(":", 1)[0]
+    path = getattr(sys.modules.get(module), "__file__", None)
+    if not isinstance(path, str):
+        return None
+    resolved = Path(path).resolve()
+    return module, str(resolved), hashlib.sha256(resolved.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

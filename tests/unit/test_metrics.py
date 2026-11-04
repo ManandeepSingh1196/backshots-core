@@ -512,9 +512,10 @@ def test_tax_by_fiscal_year() -> None:
     assert len(rows) == 1
     assert rows[0][0] == 2024
     assert rows[0][1:] == pytest.approx((10.92, 2.70, 2.70), abs=1e-9)
-    bad = TaxEvent(D1, "A", "disposal", 1.0, 0.3)
-    with pytest.raises(InvariantError):
-        tax_by_fiscal_year([bad])
+    loose = TaxEvent(D1, "A", "disposal", 1.0, 0.3)
+    rows = tax_by_fiscal_year([loose, *_tax_result().taxes])
+    assert [r[0] for r in rows] == [2024, None]
+    assert rows[1][1:] == pytest.approx((0.3, 0.0, 0.0), abs=1e-12)
 
 
 def test_tax_keys() -> None:

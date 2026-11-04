@@ -1,7 +1,11 @@
 """Tax models: `NoTax` and the spot India VDA model (INTERFACES §18.4)."""
 
+import importlib
 import math
+import re
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from typing import Final, cast
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
@@ -14,9 +18,21 @@ from bt.core.tax import (
 )
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 
-__all__ = ["IndiaVDA", "LotBook", "NoTax", "TaxEvent", "TaxModel"]
+__all__ = [
+    "TAX_TARGET_PATTERN",
+    "IndiaVDA",
+    "LotBook",
+    "NoTax",
+    "TaxEvent",
+    "TaxModel",
+    "load_tax_plugin",
+]
 
-_PERP_MSG = "perp tax is not modelled: pending CA advice"
+_PERP_MSG = 'perp tax is not modelled; use tax = { model = "none" }'
+TAX_TARGET_PATTERN: Final = (
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+_PLUGIN_METHODS: Final = ("on_fill", "on_funding", "on_period_end", "sale_withholding")
 
 
 class NoTax:
@@ -149,3 +165,106 @@ class IndiaVDA:
         if self._fees_deductible:
             gain -= fee
         return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
+
+
+class _CheckedPlugin:
+    """Forwards to a plugin tax model and rejects any malformed output, naming the target.
+
+    Invariants: sale_withholding is a finite float >= 0; every event is a TaxEvent with finite
+    fields, tax >= 0 for disposal and tds_withheld, tax <= 0 for tds_released, and fy an int
+    (not a bool) or None; otherwise ConfigError naming the plugin target.
+    """
+
+    def __init__(self, target: str, inner: TaxModel) -> None:
+        self._target = target
+        self._inner = inner
+
+    def _bad(self, what: str) -> ConfigError:
+        return ConfigError(f"tax plugin {self._target!r}: {what}")
+
+    def _call(self, name: str, run: Callable[[], list[TaxEvent]]) -> list[TaxEvent]:
+        try:
+            raw = cast("object", run())
+        except Exception as exc:
+            raise self._bad(f"{name} raised {exc!r}") from exc
+        return self._events(name, raw)
+
+    def _events(self, name: str, raw: object) -> list[TaxEvent]:
+        if not isinstance(raw, list):
+            raise self._bad(f"{name} must return a list, got {type(raw).__name__}")
+        out: list[TaxEvent] = []
+        for item in cast("list[object]", raw):
+            if not isinstance(item, TaxEvent):
+                raise self._bad(f"{name} returned a non-TaxEvent {item!r}")
+            if not (math.isfinite(item.taxable_amount) and math.isfinite(item.tax)):
+                raise self._bad(f"{name} returned a non-finite event {item!r}")
+            if item.kind in ("disposal", "tds_withheld") and item.tax < 0.0:
+                raise self._bad(f"{name} returned a negative {item.kind} tax {item.tax!r}")
+            if item.kind == "tds_released" and item.tax > 0.0:
+                raise self._bad(f"{name} returned a positive tds_released tax {item.tax!r}")
+            fy = cast("object", item.fy)
+            if fy is not None and (isinstance(fy, bool) or not isinstance(fy, int)):
+                raise self._bad(f"{name} returned a non-int period label {fy!r}")
+            out.append(item)
+        return out
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        return self._call("on_fill", lambda: self._inner.on_fill(fill, lots, inst))
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+        return self._call("on_funding", lambda: self._inner.on_funding(symbol, ts, amount))
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+        return self._call("on_period_end", lambda: self._inner.on_period_end(ts))
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        try:
+            raw = cast(
+                "object", self._inner.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
+            )
+        except Exception as exc:
+            raise self._bad(f"sale_withholding raised {exc!r}") from exc
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int | float)
+            or not math.isfinite(raw)
+            or raw < 0.0
+        ):
+            raise self._bad(f"sale_withholding must be a finite number >= 0, got {raw!r}")
+        return float(raw)
+
+
+def load_tax_plugin(target: str, params: Mapping[str, object]) -> TaxModel:
+    """Build a tax model from `package.module:factory`, calling factory(**params).
+
+    Invariants: the module comes from importlib.import_module (sys.path is not changed); every
+    failure, and a result without callable on_fill, on_funding, on_period_end and
+    sale_withholding, raises ConfigError naming the target. Each call builds a fresh instance,
+    wrapped so that malformed runtime output also raises ConfigError naming the target.
+    """
+    if not re.match(TAX_TARGET_PATTERN, target):
+        raise ConfigError(f"tax plugin {target!r}: target must look like 'package.module:factory'")
+    module_name, attr = target.split(":")
+    try:
+        module = importlib.import_module(module_name)
+    except Exception as exc:
+        raise ConfigError(f"tax plugin {target!r}: cannot import {module_name!r}: {exc!r}") from exc
+    factory = getattr(module, attr, None)
+    if not callable(factory):
+        raise ConfigError(f"tax plugin {target!r}: {attr!r} is missing or not callable")
+    try:
+        model: object = factory(**params)
+    except Exception as exc:
+        raise ConfigError(f"tax plugin {target!r}: factory raised {exc!r}") from exc
+    for name in _PLUGIN_METHODS:
+        if not callable(getattr(model, name, None)):
+            raise ConfigError(f"tax plugin {target!r}: result has no callable {name}")
+    return _CheckedPlugin(target, cast("TaxModel", model))

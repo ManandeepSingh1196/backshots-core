@@ -8,7 +8,7 @@ from bt.core import tax as core_tax
 from bt.core.errors import ConfigError, InvariantError
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
-from bt.costs.tax import IndiaVDA, LotBook, NoTax, TaxEvent
+from bt.costs.tax import IndiaVDA, LotBook, NoTax, TaxEvent, load_tax_plugin
 from bt.portfolio.lots import FifoLotBook
 
 TOL = 1e-9
@@ -273,3 +273,52 @@ def test_no_tax_inert() -> None:
 def test_fifo_satisfies_lotbook() -> None:
     book: LotBook = FifoLotBook()
     assert book.qty("X") == 0.0
+
+
+# --- plugin loader ----------------------------------------------------------------------
+_MOD = "tests.support.tax_plugin"
+
+
+def test_load_tax_plugin_builds_a_fresh_model_each_time() -> None:
+    a = load_tax_plugin(f"{_MOD}:flat_tax", {"rate": 0.1})
+    b = load_tax_plugin(f"{_MOD}:flat_tax", {"rate": 0.1})
+    assert a is not b
+    assert a.on_period_end(datetime(2024, 1, 1, tzinfo=UTC)) == []
+
+
+@pytest.mark.parametrize(
+    ("target", "params"),
+    [
+        ("no-colon", {}),
+        (f"{_MOD}:", {}),
+        ("tests.support.no_such_module:f", {}),
+        (f"{_MOD}:no_such_attr", {}),
+        (f"{_MOD}:NOT_CALLABLE", {}),
+        (f"{_MOD}:broken_factory", {}),
+        (f"{_MOD}:flat_tax", {"wrong_kw": 1}),
+        (f"{_MOD}:flat_tax", {"rate": 5.0}),
+        (f"{_MOD}:not_a_model", {}),
+    ],
+)
+def test_load_tax_plugin_failures_are_config_errors(target: str, params: dict[str, object]) -> None:
+    with pytest.raises(ConfigError, match="tax plugin"):
+        load_tax_plugin(target, params)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["not_list", "not_event", "neg_disposal", "pos_release", "nan_event", "bool_fy", "str_fy"],
+)
+def test_plugin_bad_event_output_names_the_target(mode: str) -> None:
+    target = f"{_MOD}:bad_tax"
+    model = load_tax_plugin(target, {"mode": mode})
+    with pytest.raises(ConfigError, match=target):
+        model.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 1, 2)), FifoLotBook(), _inst())
+
+
+@pytest.mark.parametrize("mode", ["nan_withholding", "neg_withholding", "inf_withholding"])
+def test_plugin_bad_withholding_names_the_target(mode: str) -> None:
+    target = f"{_MOD}:bad_tax"
+    model = load_tax_plugin(target, {"mode": mode})
+    with pytest.raises(ConfigError, match=target):
+        model.sale_withholding("BTCUSDT", 1.0, 100.0, 0.0, FifoLotBook())

@@ -12,6 +12,9 @@ from bt.runs.config import (
     AssumedRampConfig,
     CostsSection,
     IndiaVdaConfig,
+    NoRampConfig,
+    NoTaxConfig,
+    PluginTaxConfig,
     RunConfig,
     config_to_toml,
     load_config,
@@ -112,7 +115,7 @@ def test_minimal_defaults(tmp_path: Path) -> None:
     assert c.universe.symbols == ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
     assert c.universe.kind == "spot"
     assert c.costs.slippage.bps == pytest.approx(5.0, abs=1e-12)
-    assert c.costs.tax == IndiaVdaConfig()
+    assert c.costs.tax == NoTaxConfig()
     assert c.engine.max_drawdown_kill == pytest.approx(0.40, abs=1e-12)
     assert c.engine.order_ttl_bars == 3
 
@@ -386,8 +389,8 @@ b = [20, 60]
 [costs]
 fees = "venue"
 slippage = { model = "fixed_bps", bps = 5.0 }
-tax = { model = "india_vda", rate = 0.3, cess = 0.04, perp_taxed_as_vda = true, funding_taxable = true, tds_rate = 0.01, fees_deductible = false }
-ramp = { model = "assumed", on_bps = 100.0, off_bps = 100.0, label = "INR<->USDT ramp: assumed 1% each way, unverified" }
+tax = { model = "none" }
+ramp = { model = "none" }
 
 [engine]
 rebalance_band = 0.02
@@ -396,7 +399,7 @@ global_max_leverage = 2.0
 max_drawdown_kill = 0.4
 gap_buffer = 0.005
 perp_leverage = 2.0
-"""  # noqa: E501
+"""
 
 
 def test_golden_toml(tmp_path: Path) -> None:
@@ -446,8 +449,15 @@ def test_perp_leverage_default_and_round_trip(tmp_path: Path) -> None:
         assert back == c2
 
 
-def test_ramp_default(tmp_path: Path) -> None:
-    c = _load(tmp_path, MINIMAL)
+def test_tax_and_ramp_default_to_none() -> None:
+    c = load_config(None, ["run.strategy=buy_hold", "run.start=2024-01-01", "run.end=2024-02-01"])
+    assert c.costs.tax.model == "none"
+    assert c.costs.ramp.model == "none"
+    assert c.costs.ramp == NoRampConfig()
+
+
+def test_ramp_assumed_on_request(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ['costs.ramp={model="assumed"}'])
     assert c.costs.ramp == AssumedRampConfig(
         on_bps=100.0, off_bps=100.0, label="INR<->USDT ramp: assumed 1% each way, unverified"
     )
@@ -475,10 +485,10 @@ def test_fees_deductible(tmp_path: Path) -> None:
 
 
 def test_perp_india_vda_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="pending CA"):
+    with pytest.raises(ConfigError, match="perp tax is not modelled"):
         _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
-    with pytest.raises(ConfigError, match="pending CA"):
-        _load(tmp_path, MINIMAL, ["universe.kind=perp"])
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp"])
+    assert c.costs.tax.model == "none"
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=none"])
     assert c.costs.tax.model == "none"
     c = _load(tmp_path, MINIMAL, ["universe.kind=spot", "costs.tax.model=india_vda"])
@@ -505,5 +515,27 @@ def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:
         assert RunConfig.model_validate(tomllib.loads(config_to_toml(c))) == c
 
 
-def test_costs_section_tax_defaults_to_india_vda() -> None:
-    assert CostsSection().tax == IndiaVdaConfig()
+def test_costs_section_tax_defaults_to_none() -> None:
+    assert CostsSection().tax == NoTaxConfig()
+    assert CostsSection().ramp == NoRampConfig()
+
+
+PLUGIN_SET = 'costs.tax={model="plugin",target="pkg.mod:make",params={rate=0.1,tags=["a"]}}'
+
+
+def test_plugin_tax_config_round_trips(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, [PLUGIN_SET])
+    assert isinstance(c.costs.tax, PluginTaxConfig)
+    assert c.costs.tax.target == "pkg.mod:make"
+    assert RunConfig.model_validate(tomllib.loads(config_to_toml(c))) == c
+
+
+@pytest.mark.parametrize("target", ["nocolon", "a.b:", ":f", "a-b:f", "a:b:c", "a..b:f"])
+def test_plugin_target_syntax_rejected(tmp_path: Path, target: str) -> None:
+    with pytest.raises(ConfigError):
+        _load(tmp_path, MINIMAL, [f'costs.tax={{model="plugin",target="{target}"}}'])
+
+
+def test_plugin_on_perp_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="perp tax is not modelled"):
+        _load(tmp_path, MINIMAL, ["universe.kind=perp", PLUGIN_SET])

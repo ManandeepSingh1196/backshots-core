@@ -19,7 +19,7 @@ from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
-from bt.costs.tax import IndiaVDA, NoTax
+from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
 from bt.data.catalog import Catalog
 from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
@@ -38,7 +38,13 @@ from bt.runs.fingerprint import (
     window_coverage,
 )
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
-from bt.runs.meta import RunMeta, git_info, package_versions, strategy_file_entries
+from bt.runs.meta import (
+    RunMeta,
+    git_info,
+    package_versions,
+    strategy_file_entries,
+    tax_plugin_file,
+)
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
 from bt.strategy.base import Strategy
 from bt.strategy.registry import build_params, get_strategy, loaded_strategy_files
@@ -110,13 +116,15 @@ class _TaxParts:
     lots: LotBook
 
 
-def _tax_model(cfg: RunConfig) -> NoTax | IndiaVDA:
+def _tax_model(cfg: RunConfig) -> TaxModel:
     """A fresh tax model for one engine pass (it is stateful, so never reused across passes)."""
     tax = cfg.costs.tax
     if tax.model == "none":
         return NoTax()
     if cfg.universe.kind == "perp":
         raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
+    if tax.model == "plugin":
+        return load_tax_plugin(tax.target, tax.params)
     return IndiaVDA(tax.rate, tax.cess, tax.tds_rate, fees_deductible=tax.fees_deductible)
 
 
@@ -148,13 +156,25 @@ def _ramp_fractions(cfg: RunConfig) -> RampFractions:
     return RampFractions(ramp.on_bps / 10_000, ramp.off_bps / 10_000)
 
 
+def _meta_files(cfg: RunConfig) -> tuple[tuple[str, str, str], ...]:
+    """Strategy source files plus the tax plugin's module file, as (module, path, sha256)."""
+    files = loaded_strategy_files(cfg.run.strategies)
+    tax = cfg.costs.tax
+    if tax.model == "plugin":
+        entry = tax_plugin_file(tax.target)
+        if entry is not None and entry not in files:
+            files = (*files, entry)
+    return files
+
+
 def _fy_metrics(result: EngineResult) -> dict[str, float]:
-    """Per-fiscal-year tax keys the report reads, in USDT."""
+    """Per-tax-period keys the report reads, in USDT."""
     out: dict[str, float] = {}
     for fy, tax, withheld, released in tax_by_fiscal_year(result.taxes):
-        out[f"tax_fy_{fy}_usdt"] = float(tax)
-        out[f"tds_withheld_fy_{fy}_usdt"] = float(withheld)
-        out[f"tds_released_fy_{fy}_usdt"] = float(released)
+        label = "none" if fy is None else str(fy)  # fy None: events outside any period
+        out[f"tax_period_{label}_usdt"] = float(tax)
+        out[f"tds_withheld_period_{label}_usdt"] = float(withheld)
+        out[f"tds_released_period_{label}_usdt"] = float(released)
     return out
 
 
@@ -306,7 +326,7 @@ def run_backtest(
         coverage=cov,
         killed_at=result.killed_at,
         liquidated=result.liquidated,
-        strategy_files=strategy_file_entries(loaded_strategy_files(cfg.run.strategies)),
+        strategy_files=strategy_file_entries(_meta_files(cfg)),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(

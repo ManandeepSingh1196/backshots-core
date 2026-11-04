@@ -4,7 +4,9 @@ The two-FY run uses a tiny synthetic catalog (zero fees, zero slippage, flat dai
 numbers worked out by hand in the comments; the golden_m2 runs check structure.
 """
 
+import hashlib
 import math
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -30,6 +32,7 @@ from bt.research.simulate import SimJob, run_jobs, simulate
 from bt.runs.config import NoTaxConfig, RunConfig, load_config
 from bt.runs.reader import read_run
 from bt.runs.writer import DETERMINISTIC_FILES
+from tests.support import tax_plugin
 from tests.support.buy_once import BuyOnce
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
@@ -187,7 +190,11 @@ def two_fy_config() -> RunConfig:
                     {"ZZZUSDT": 0.0},
                 ]
             },
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 0}, "tax": {"model": "india_vda"}},
+            "costs": {
+                "slippage": {"model": "fixed_bps", "bps": 0},
+                "tax": {"model": "india_vda"},
+                "ramp": {"model": "assumed"},
+            },
             "engine": {"gap_buffer": 0, "max_drawdown_kill": "off"},
         }
     )
@@ -197,12 +204,12 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     data = two_fy_data(tmp_path / "d")
     res = run_backtest(two_fy_config(), data_dir=data, runs_dir=tmp_path / "r")
     m = res.metrics
-    assert m["tax_fy_2024_usdt"] == pytest.approx(3.12, abs=TOL)
-    assert m["tds_withheld_fy_2024_usdt"] == pytest.approx(0.60, abs=TOL)
-    assert m["tds_released_fy_2024_usdt"] == pytest.approx(0.60, abs=TOL)
-    assert m["tax_fy_2025_usdt"] == pytest.approx(4.13712, abs=TOL)
-    assert m["tds_withheld_fy_2025_usdt"] == pytest.approx(0.663, abs=TOL)
-    assert m["tds_released_fy_2025_usdt"] == pytest.approx(0.0, abs=TOL)
+    assert m["tax_period_2024_usdt"] == pytest.approx(3.12, abs=TOL)
+    assert m["tds_withheld_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["tds_released_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["tax_period_2025_usdt"] == pytest.approx(4.13712, abs=TOL)
+    assert m["tds_withheld_period_2025_usdt"] == pytest.approx(0.663, abs=TOL)
+    assert m["tds_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(3.12 + 4.13712, abs=TOL)
     report = read_run(res.run_dir).report
     assert "2024-25  tax ₹265.20  TDS withheld ₹51.00  TDS released (for this FY) ₹51.00" in report
@@ -323,3 +330,126 @@ def test_orders_path_all_cash_buy_beside_taxed_sale_ends_at_hand_cash() -> None:
     assert res.equity[2].cash == pytest.approx(119.34, abs=TOL)
     assert res.equity[2].tds_held == pytest.approx(1.30, abs=TOL)
     assert pf.cash == pytest.approx(119.34, abs=TOL)
+
+
+# --- plugin tax models ------------------------------------------------------------------
+PLUGIN = "tests.support.tax_plugin:flat_tax"
+
+
+def plugin_data(root: Path, t0: datetime, prices: list[float]) -> Path:
+    n = len(prices)
+    frame = pl.DataFrame(
+        {
+            "ts": [t0 + timedelta(days=i) for i in range(n)],
+            "open": prices,
+            "high": prices,
+            "low": prices,
+            "close": prices,
+            "volume": [10.0] * n,
+            "quote_volume": [10.0 * p for p in prices],
+            "trades": [1] * n,
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    cat = Catalog(root)
+    ingested = datetime(2025, 5, 1, tzinfo=UTC)
+    cat.write_klines("spot", "1d", "ZZZUSDT", frame, ("t",), {}, ingested)
+    cat.write_instruments([zzz()], ingested)
+    return root
+
+
+def plugin_config(base: Mapping[str, object], target: str = PLUGIN) -> RunConfig:
+    tax = {"model": "plugin", "target": target, "params": {"rate": 0.1}}
+    return RunConfig.model_validate(
+        {
+            **base,
+            "universe": {"symbols": ["ZZZUSDT"], "kind": "spot"},
+            "costs": {"slippage": {"model": "fixed_bps", "bps": 0}, "tax": tax},
+            "engine": {"gap_buffer": 0, "max_drawdown_kill": "off"},
+        }
+    )
+
+
+# Buy 1 ZZZ at 100 (day 1 open), close_at_end sells at the last close 120: gain 20, tax 2.0.
+BUY_SELL_RUN = {
+    "run": {
+        "strategy": "test_buy_once",
+        "start": "2024-01-01",
+        "end": "2024-01-04",
+        "initial_equity_inr": 17000,
+        "inr_per_usdt": 85,
+    },
+    "params": {"buys": {"ZZZUSDT": 1.0}},
+}
+BUY_SELL_PRICES = [100.0, 100.0, 120.0, 120.0]
+
+
+def test_plugin_flat_tax_costs_exactly_the_hand_number(tmp_path: Path) -> None:
+    data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
+    res = run_backtest(plugin_config(BUY_SELL_RUN), data_dir=data, runs_dir=tmp_path / "r")
+    m = res.metrics
+    assert m["final_equity_usdt_pre_tax"] == pytest.approx(220.0, abs=TOL)
+    assert m["final_equity_usdt_after_tax"] == pytest.approx(218.0, abs=TOL)
+    assert m["cost_tax_usdt"] == pytest.approx(2.0, abs=TOL)
+    report = read_run(res.run_dir).report
+    assert f"tax: plugin {PLUGIN}" in report.splitlines()
+    assert "India FY" not in report
+
+
+def test_plugin_file_hash_in_meta(tmp_path: Path) -> None:
+    data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
+    res = run_backtest(plugin_config(BUY_SELL_RUN), data_dir=data, runs_dir=tmp_path / "r")
+    files = read_run(res.run_dir).meta.strategy_files
+    plugin_file = Path(tax_plugin.__file__).resolve()
+    (entry,) = [f for f in files if f.module == "tests.support.tax_plugin"]
+    assert entry.path == str(plugin_file)
+    assert entry.sha256 == hashlib.sha256(plugin_file.read_bytes()).hexdigest()
+
+
+# Calendar-year periods, hand numbers (no fees, no slippage, 100 USDT at start):
+#   12-20 target 0.5 -> buys 0.5 at 12-21 open 100 (cash 50).
+#   12-22 target 0   -> sells 0.5 at 12-23 open 120 (2023): gain 10, tax 1.0, cash 109.
+#   12-23 target 0.5 -> 12-24 buys q = floor(0.5 * 109 / 120 / 0.001) * 0.001 = 0.454 at 120.
+#   01-02 target 0   -> sells 0.454 at 01-03 open 150 (2024): gain 13.62, tax 1.362.
+CAL_PRICES = [100.0] * 3 + [120.0] * 11 + [150.0] * 8
+CAL_TARGETS = [0.5, 0.5, 0.0, 0.5] + [0.5] * 9 + [0.0] * 9
+CAL_RUN = {
+    "run": {
+        "strategy": "test_weights",
+        "start": "2023-12-20",
+        "end": "2024-01-10",
+        "initial_equity_inr": 8500,
+        "inr_per_usdt": 85,
+        "close_at_end": False,
+    },
+    "params": {"targets": [{"ZZZUSDT": w} for w in CAL_TARGETS]},
+}
+
+
+def test_plugin_calendar_year_periods(tmp_path: Path) -> None:
+    assert len(CAL_PRICES) == len(CAL_TARGETS) == 22
+    data = plugin_data(tmp_path / "d", datetime(2023, 12, 20, tzinfo=UTC), CAL_PRICES)
+    res = run_backtest(plugin_config(CAL_RUN), data_dir=data, runs_dir=tmp_path / "r")
+    m = res.metrics
+    assert m["tax_period_2023_usdt"] == pytest.approx(1.0, abs=TOL)
+    assert m["tax_period_2024_usdt"] == pytest.approx(1.362, abs=TOL)
+    assert m["cost_tax_usdt"] == pytest.approx(2.362, abs=TOL)
+    lines = read_run(res.run_dir).report.splitlines()
+    assert "tax period" in lines
+    assert "India FY" not in lines
+    assert any(ln.startswith("2023  tax") for ln in lines)
+    assert any(ln.startswith("2024  tax") for ln in lines)
+
+
+def test_untagged_events_land_in_the_none_row(tmp_path: Path) -> None:
+    data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
+    cfg = plugin_config(BUY_SELL_RUN, "tests.support.tax_plugin:untagged_flat_tax")
+    res = run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "r")
+    assert res.metrics["tax_period_none_usdt"] == pytest.approx(2.0, abs=TOL)
+    lines = read_run(res.run_dir).report.splitlines()
+    assert any(ln.startswith("none  tax") for ln in lines)
+
+
+def test_india_vda_report_labels_india_fy(tmp_path: Path) -> None:
+    res = run("india_vda", tmp_path)
+    assert "India FY" in read_run(res.run_dir).report.splitlines()

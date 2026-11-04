@@ -172,17 +172,20 @@ def test_equal_weight_runs_on_synthetic_perps(tmp_path: Path) -> None:
 
 
 def test_perp_needs_explicit_tax_none(tmp_path: Path) -> None:
+    # Old premise (the India VDA default made a perp run without tax=none fail) is gone: the
+    # default is now no tax, so only an explicit tax model is refused on perps.
     base = cli_args(FIXTURE_DIR, tmp_path / "runs")
     i = base.index("costs.tax.model=none")
-    missing = base[: i - 1] + base[i + 1 :]
-    res = runner.invoke(app, missing)
+    taxed = [*base[:i], "costs.tax.model=india_vda", *base[i + 1 :]]
+    res = runner.invoke(app, taxed)
     assert res.exit_code != 0
-    assert "pending CA" in res.output
+    assert "perp tax is not modelled" in res.output
     assert visible(tmp_path / "runs") == []
-    ok = runner.invoke(app, base)
+    default = base[: i - 1] + base[i + 1 :]
+    ok = runner.invoke(app, default)
     assert ok.exit_code == 0, ok.output
     (d,) = visible(tmp_path / "runs")
-    assert "pending (CA)" in read_run(d).report
+    assert "tax: none" in read_run(d).report.splitlines()
 
 
 def test_equal_weight_short_perps(tmp_path: Path) -> None:

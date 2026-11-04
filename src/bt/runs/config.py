@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from bt.core.errors import ConfigError, DataError
+from bt.costs.tax import TAX_TARGET_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
 from bt.strategy.registry import STRATEGY_NAME_PATTERN, build_params, get_strategy
 
@@ -158,6 +159,30 @@ class IndiaVdaConfig(BaseModel):
     fees_deductible: _Bool = False
 
 
+class PluginTaxConfig(BaseModel):
+    """A user tax model built by a factory. Invariants: frozen; target is
+    `package.module:factory` (TAX_TARGET_PATTERN); params are plain JSON values."""
+
+    model_config = _MODEL
+
+    model: Literal["plugin"] = "plugin"
+    target: str
+    params: dict[str, ParamValue] = {}
+
+    @field_validator("target")
+    @classmethod
+    def _check_target(cls, v: str) -> str:
+        if not re.match(TAX_TARGET_PATTERN, v):
+            raise ValueError(f"tax target must look like 'package.module:factory', got {v!r}")
+        return v
+
+    @field_validator("params", mode="before")
+    @classmethod
+    def _check_params(cls, v: object) -> object:
+        _check_json(v)
+        return v
+
+
 class NoRampConfig(BaseModel):
     """No rupee ramp cost. Invariants: frozen."""
 
@@ -192,10 +217,10 @@ class CostsSection(BaseModel):
 
     fees: Literal["venue"] = "venue"
     slippage: FixedBpsSlippage = FixedBpsSlippage()
-    tax: Annotated[NoTaxConfig | IndiaVdaConfig, Field(discriminator="model")] = IndiaVdaConfig()
-    ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = (
-        AssumedRampConfig()
+    tax: Annotated[NoTaxConfig | IndiaVdaConfig | PluginTaxConfig, Field(discriminator="model")] = (
+        NoTaxConfig()
     )
+    ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = NoRampConfig()
 
 
 class EngineSection(BaseModel):
@@ -263,10 +288,8 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_perp_tax(self) -> "RunConfig":
-        if self.universe.kind == "perp" and self.costs.tax.model == "india_vda":
-            raise ConfigError(
-                'perp tax is not modelled: pending CA advice; use tax = { model = "none" }'
-            )
+        if self.universe.kind == "perp" and self.costs.tax.model != "none":
+            raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
         return self
 
 
