@@ -8,6 +8,7 @@ import pytest
 from pydantic import BaseModel
 
 from bt.core.errors import BtError, ConfigError, RunError, StrategyError
+from bt.research.splits import Splits
 from bt.runs.config import (
     AssumedRampConfig,
     CostsSection,
@@ -598,3 +599,145 @@ def test_data_source_round_trips_and_is_in_the_dump(tmp_path: Path) -> None:
 def test_data_source_must_match_pattern(tmp_path: Path, bad: str) -> None:
     with pytest.raises(ConfigError):
         _load(tmp_path, MINIMAL, [f'data.source="{bad}"'])
+
+
+def _research_bad(tmp_path: Path, overrides: list[str]) -> None:
+    with pytest.raises(ConfigError):
+        _load(tmp_path, MINIMAL, overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # overlapping
+        [
+            'research.regimes=[{name="a", start=2020-01-01, end=2020-12-31},'
+            ' {name="b", start=2020-12-31, end=2021-12-31}]'
+        ],
+        # unsorted
+        [
+            'research.regimes=[{name="b", start=2021-01-01, end=2021-12-31},'
+            ' {name="a", start=2020-01-01, end=2020-12-31}]'
+        ],
+        # duplicate names
+        [
+            'research.regimes=[{name="a", start=2020-01-01, end=2020-12-31},'
+            ' {name="a", start=2021-01-01, end=2021-12-31}]'
+        ],
+        # empty name
+        ['research.regimes=[{name=" ", start=2020-01-01, end=2020-12-31}]'],
+        # start after end
+        ['research.regimes=[{name="a", start=2021-01-01, end=2020-12-31}]'],
+        ["research.regimes=[]"],
+        ["research.gate.min_positive_regimes=5"],  # 4 default regimes
+        ["research.splits.design_end=2025-12-31"],  # == validation_end
+        ["research.splits.design_end=2026-01-01"],
+        ["research.walk.train_months=0"],
+        ["research.walk.test_months=0"],
+        ["research.gate.max_oos_drawdown=0"],
+        ["research.gate.max_btc_correlation=1.5"],
+        ["research.gate.stability_tolerance=-0.1"],
+    ],
+)
+def test_research_config_errors(tmp_path: Path, overrides: list[str]) -> None:
+    _research_bad(tmp_path, overrides)
+
+
+def test_research_defaults_equal_todays_constants(tmp_path: Path) -> None:
+    from bt.research.gate import GATE_THRESHOLDS
+    from bt.research.gate_run import GatePlan
+    from bt.research.splits import DEFAULT_SPLITS, REGIMES
+    from bt.runs.config import gate_plan, gate_thresholds, regimes_of
+
+    c = _load(tmp_path, MINIMAL)
+    assert Splits.from_config(c) == DEFAULT_SPLITS
+    assert gate_thresholds(c) == GATE_THRESHOLDS
+    assert gate_plan(c) == GatePlan()
+    assert regimes_of(c) == REGIMES
+
+
+CUSTOM_SPLITS = [
+    "research.splits.design_end=2020-12-31",
+    "research.splits.validation_end=2021-12-31",
+]
+
+
+def test_custom_splits_load_with_default_regimes_and_walk(tmp_path: Path) -> None:
+    from bt.runs.config import gate_plan, regimes_of
+
+    c = _load(tmp_path, MINIMAL, CUSTOM_SPLITS)
+    assert Splits.from_config(c) == Splits(date(2020, 12, 31), date(2021, 12, 31))
+    with pytest.raises(ConfigError, match="walk_start"):
+        gate_plan(c)
+    with pytest.raises(ConfigError, match="regime"):
+        regimes_of(c)
+
+
+def test_gate_plan_without_a_fold_is_config_error(tmp_path: Path) -> None:
+    from bt.runs.config import gate_plan
+
+    c = _load(tmp_path, MINIMAL, ["research.walk.walk_start=2025-01-01"])
+    with pytest.raises(ConfigError, match="no walk-forward fold"):
+        gate_plan(c)
+
+
+def test_custom_regimes_and_walk_make_the_plan_valid(tmp_path: Path) -> None:
+    from bt.runs.config import gate_plan, gate_thresholds, regimes_of
+
+    c = _load(
+        tmp_path,
+        MINIMAL,
+        [
+            *CUSTOM_SPLITS,
+            'research.regimes=[{name="a", start=2019-01-01, end=2020-06-30},'
+            ' {name="b", start=2020-07-01, end=2021-12-31}]',
+            "research.walk.walk_start=2019-01-01",
+            "research.walk.train_months=12",
+            "research.walk.test_months=3",
+            "research.gate.min_positive_regimes=1",
+        ],
+    )
+    plan = gate_plan(c)
+    assert (plan.walk_start, plan.walk_end) == (date(2019, 1, 1), date(2021, 12, 31))
+    assert (plan.train_months, plan.test_months) == (12, 3)
+    assert [r.name for r in regimes_of(c)] == ["a", "b"]
+    th = gate_thresholds(c)
+    assert th.n_regimes == 2
+    assert th.min_positive_regimes == 1
+
+
+def test_gate_override_reaches_thresholds(tmp_path: Path) -> None:
+    from bt.runs.config import gate_thresholds
+
+    c = _load(tmp_path, MINIMAL, ["research.gate.min_oos_sharpe=0.5"])
+    assert gate_thresholds(c).min_oos_sharpe == pytest.approx(0.5, abs=1e-12)
+
+
+def test_custom_research_round_trips(tmp_path: Path) -> None:
+    c = _load(
+        tmp_path,
+        MINIMAL,
+        [
+            *CUSTOM_SPLITS,
+            'research.regimes=[{name="a \\"q\\"", start=2019-01-01, end=2020-06-30},'
+            ' {name="b", start=2020-07-01, end=2021-12-31}]',
+            "research.walk.walk_start=2019-01-01",
+            "research.walk.train_months=12",
+            "research.walk.test_months=3",
+            "research.gate.min_oos_sharpe=0.55",
+            "research.gate.max_oos_drawdown=0.2",
+            "research.gate.min_stress_sharpe=0.1",
+            "research.gate.max_btc_correlation=0.7",
+            "research.gate.stability_tolerance=0.25",
+            "research.gate.min_positive_regimes=2",
+        ],
+    )
+    text = config_to_toml(c)
+    back = RunConfig.model_validate(tomllib.loads(text))
+    assert back == c
+    assert back.research.regimes[0].name == 'a "q"'
+    assert config_to_toml(back) == text
+
+
+def test_research_is_always_in_config_toml(tmp_path: Path) -> None:
+    assert "[research]" in config_to_toml(_load(tmp_path, MINIMAL))
