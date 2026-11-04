@@ -1,6 +1,6 @@
 """M3 exit check: the same config gives byte-identical deterministic files (ticket T029).
 
-Never skip or xfail (CLAUDE.md section 8).
+Never skip or xfail.
 """
 
 import json

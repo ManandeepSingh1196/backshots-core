@@ -1,4 +1,4 @@
-"""Tax models: `NoTax` and the spot India VDA model (INTERFACES §18.4)."""
+"""Tax models: `NoTax` and the spot India VDA model."""
 
 import importlib
 import math

@@ -210,7 +210,7 @@ def _replay_order(result: EngineResult) -> list[tuple[int, int]]:
 
 
 def trade_replay(result: EngineResult) -> TradeReplay:
-    """Replay fills and liquidations in the section 16.8 row order, sign-aware per symbol.
+    """Replay fills and liquidations in row order, sign-aware per symbol.
 
     A fill's closing part realises (price - avg) * closing * sign(held); a flip counts one PnL
     and opens the rest at the fill price. A liquidation adds one PnL of -margin_lost and resets
@@ -344,7 +344,7 @@ def compute_metrics(
     pre_tax: EngineResult | None = None,
     ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
 ) -> dict[str, float]:
-    """Return every DESIGN section 8 metric as a flat dict of floats (NaN when undefined)."""
+    """Return every metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
     ts = [s.ts for s in snaps]
     after = [s.equity + s.tds_held for s in snaps]

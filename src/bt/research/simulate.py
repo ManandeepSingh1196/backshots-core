@@ -1,4 +1,4 @@
-"""In-memory spot simulation with stress scenarios (INTERFACES section 17.5)."""
+"""In-memory spot simulation with stress scenarios."""
 
 import math
 import multiprocessing

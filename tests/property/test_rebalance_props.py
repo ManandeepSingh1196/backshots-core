@@ -138,7 +138,7 @@ def test_rebalance_properties(
 
     before = sum(held[s] * refs[s] for s in SYMS)
     gross_after = sum(after[s] * refs[s] for s in SYMS)
-    # INTERFACES 15.5: with cap >= 1 the bound is exact. With cap < 1, positions the band or
+    # With cap >= 1 the bound is exact. With cap < 1, positions the band or
     # the min-notional filter leave alone can sit on top of the capped targets: at most one
     # such position per symbol except the one holding the target, each worth less than
     # max(band * equity, m), m = the largest minimum order value plus one qty step.
@@ -155,7 +155,7 @@ def test_order_type_is_plain() -> None:
     assert all(isinstance(o, Order) for o in orders)
 
 
-# ---- perps (INTERFACES 16.6) ----
+# ---- perps ----
 
 PSTEP = 0.01
 PRATE = 0.0005

@@ -76,7 +76,7 @@ def _reject(order: Order, reason: RejectReason) -> OrderAck:
 
 
 def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: PortfolioView) -> OrderAck:
-    """Perp steps 2-5 of INTERFACES 16.5; qty min and step checks are done by the caller."""
+    """Perp checks, steps 2-5; qty min and step checks are done by the caller."""
     qty = order.qty
     if not order.reduce_only and qty * p < inst.min_notional * (1 - QTY_REL_TOL):
         return _reject(order, "below_min_notional")

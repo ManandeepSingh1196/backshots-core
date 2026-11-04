@@ -306,7 +306,7 @@ def test_bad_buffer(buf: float) -> None:
 
 def test_mixed_kinds_rejected() -> None:
     # Replaces the M2 test_perp_rejected: perps are now supported (T047), so only a mix of
-    # spot and perp instruments is an error (INTERFACES 16.6).
+    # spot and perp instruments is an error.
     ctx = FakeCtx(insts={"A": _inst("A", kind=InstrumentKind.PERP), "B": _inst("B")})
     with pytest.raises(EngineError):
         run({"B": 0.5}, ctx)
@@ -349,7 +349,7 @@ def test_deterministic_and_ids() -> None:
 
 
 def test_gross_cap_counterexample_dust_stays() -> None:
-    """Cap 0.5: B buys to the capped target while sub-minimum dust in C stays (INTERFACES 15.5)."""
+    """Cap 0.5: B buys to the capped target while sub-minimum dust in C stays."""
     insts = {s: _inst(s) for s in "ABC"}
     ctx = FakeCtx(
         equity=10.001,
@@ -381,7 +381,7 @@ def test_gross_sum_overflow() -> None:
         run({"A": 1e308, "B": 1e308})
 
 
-# ---- perps (INTERFACES 16.6) ----
+# ---- perps ----
 
 
 def _perp(
@@ -679,7 +679,7 @@ def test_perp_plain_exit_keeps_min_notional() -> None:
     assert [k.reason for k in skipped] == ["below_min_notional"]
 
 
-# -- sale_withholding (spot tax, INTERFACES 18.0 item 5a) ----------------------------------
+# -- sale_withholding (spot tax) ----------------------------------
 
 
 def _tax_setup(lots_spec: Sequence[tuple[float, float]]) -> tuple[IndiaVDA, FifoLotBook]:

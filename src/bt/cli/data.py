@@ -258,8 +258,7 @@ def fetch(
                 )
     _report(console, rows)
     console.print(
-        "[dim]Universe is a fixed list of today's majors, so results carry survivorship "
-        "bias (DESIGN.md section 6).[/dim]"
+        "[dim]Universe is a fixed list of today's majors, so results carry survivorship bias.[/dim]"
     )
     if not all(r.report.ok for r in rows):
         raise typer.Exit(_EXIT_FAILED)

@@ -1,4 +1,4 @@
-"""Research output directory writer (INTERFACES section 17.5).
+"""Research output directory writer.
 
 The directory is built under `.<name>.tmp` and renamed into place, so a visible research
 directory is always complete. Every file except those in VOLATILE_FILES is a pure function

@@ -211,7 +211,7 @@ def _read_parquet(path: Path, expected: Mapping[str, pl.DataType]) -> pl.DataFra
 
 
 class Catalog:
-    """Owns one data root and the INTERFACES section 9 layout beneath it.
+    """Owns one data root and the directory layout beneath it.
 
     Invariants: every data path is built from a validated market, timeframe and
     venue symbol, so no path escapes the root; nothing here reads the system clock.

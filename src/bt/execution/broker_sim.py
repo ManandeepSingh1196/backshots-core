@@ -54,7 +54,7 @@ class _Run:
 
 
 class BrokerSim:
-    """Queues orders decided on bar t and fills them against bar t+1 (DESIGN section 5).
+    """Queues orders decided on bar t and fills them against bar t+1.
 
     Invariants: open orders keep submission order; an order id is accepted at most once
     ever; process() timestamps strictly increase; each order gets exactly ttl_bars

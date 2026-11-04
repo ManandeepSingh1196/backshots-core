@@ -1,4 +1,4 @@
-"""FIFO spot cost-basis book (INTERFACES §18.3)."""
+"""FIFO spot cost-basis book."""
 
 import math
 from datetime import datetime

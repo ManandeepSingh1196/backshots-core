@@ -1,4 +1,4 @@
-"""Atomic run-directory writer: RunArtifacts -> `<runs_dir>/<run_id>/` (DESIGN §9, INTERFACES §14.7)
+"""Atomic run-directory writer: RunArtifacts -> `<runs_dir>/<run_id>/`
 
 The directory is built under `.<run_id>.tmp` and renamed into place, so a visible run
 directory is always complete. Nothing existing is ever overwritten.

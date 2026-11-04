@@ -1,4 +1,4 @@
-"""Gate run: plan, containers and the nine-step evidence collection (INTERFACES section 17.6)."""
+"""Gate run: plan, containers and the nine-step evidence collection."""
 
 import itertools
 import math

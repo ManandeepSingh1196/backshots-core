@@ -1,4 +1,4 @@
-"""Walk-forward selection and stitched out-of-sample curve (INTERFACES section 17.5)."""
+"""Walk-forward selection and stitched out-of-sample curve."""
 
 import math
 from collections.abc import Mapping, Sequence

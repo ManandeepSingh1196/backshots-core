@@ -1,4 +1,4 @@
-"""run_backtest: RunConfig -> components -> M2 engine -> run directory (DESIGN sections 3, 6, 9)."""
+"""run_backtest: RunConfig -> components -> engine -> run directory."""
 
 import hashlib
 from collections.abc import Mapping, Sequence
@@ -106,7 +106,7 @@ def _derived_volume_note(catalog: Catalog, fp: DataFingerprint) -> tuple[str, ..
 
 
 def _check_perp_margin(insts: Sequence[Instrument], leverage: float) -> None:
-    """ConfigError when perp_leverage does not fit an instrument (INTERFACES 16.1)."""
+    """ConfigError when perp_leverage does not fit an instrument."""
     for i in insts:
         if leverage > i.max_leverage:
             raise ConfigError(
