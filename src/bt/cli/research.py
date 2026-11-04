@@ -18,7 +18,14 @@ from bt.cli.run import (
     _print_report,  # pyright: ignore[reportPrivateUsage]
     with_strategies,
 )
-from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
+from bt.core.errors import (
+    BtError,
+    ConfigError,
+    DataSplitError,
+    ResearchError,
+    RunError,
+    StrategyError,
+)
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
 from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
@@ -26,12 +33,11 @@ from bt.research.splits import ResearchAccess
 from bt.research.stress import SCENARIOS, get_scenario, run_stress
 from bt.research.sweep import run_sweep
 from bt.research.walkforward import run_walkforward
-from bt.runs.config import RunConfig, load_config, resolve_config
+from bt.runs.config import RunConfig, gate_plan, gate_thresholds, load_config, resolve_config
 from bt.runs.reader import read_run, resolve_run_ref
 
 _EXIT_FAILED = 1
 _EXIT_USAGE = 2
-_DEFAULT_PLAN = GatePlan()
 
 _ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Run config TOML.")]
 _SetOpt = Annotated[
@@ -74,7 +80,7 @@ def _execute(
     console = _console()
     try:
         text, run_dir = command()
-    except (ConfigError, DataSplitError, StrategyError, RunError) as e:
+    except (ConfigError, DataSplitError, StrategyError, RunError, ResearchError) as e:
         raise _fail(console, e, _EXIT_USAGE) from e
     except BtError as e:
         raise _fail(console, e, _EXIT_FAILED) from e
@@ -213,10 +219,18 @@ def gate_cmd(
     prior_trials: Annotated[
         int | None, typer.Option("--prior-trials", help="Trials already spent (required).")
     ] = None,
-    walk_start: Annotated[str, typer.Option("--walk-start")] = _DEFAULT_PLAN.walk_start.isoformat(),
-    walk_end: Annotated[str, typer.Option("--walk-end")] = _DEFAULT_PLAN.walk_end.isoformat(),
-    train_months: Annotated[int, typer.Option("--train-months")] = _DEFAULT_PLAN.train_months,
-    test_months: Annotated[int, typer.Option("--test-months")] = _DEFAULT_PLAN.test_months,
+    walk_start: Annotated[
+        str | None, typer.Option("--walk-start", help="Overrides research.walk.walk_start.")
+    ] = None,
+    walk_end: Annotated[
+        str | None, typer.Option("--walk-end", help="Overrides the walk end (validation_end).")
+    ] = None,
+    train_months: Annotated[
+        int | None, typer.Option("--train-months", help="Overrides research.walk.train_months.")
+    ] = None,
+    test_months: Annotated[
+        int | None, typer.Option("--test-months", help="Overrides research.walk.test_months.")
+    ] = None,
     workers: _WorkersOpt = 1,
     max_runs: _MaxRunsOpt = MAX_RUNS,
     data_dir: _DataDirOpt = Path("data"),
@@ -235,13 +249,14 @@ def gate_cmd(
 
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
-        plan = GatePlan(
-            _parse_day("--walk-start", walk_start),
-            _parse_day("--walk-end", walk_end),
-            train_months,
-            test_months,
-        )
         cfg = _load(config, set_values, strategies)
+        base = gate_plan(cfg)
+        plan = GatePlan(
+            base.walk_start if walk_start is None else _parse_day("--walk-start", walk_start),
+            base.walk_end if walk_end is None else _parse_day("--walk-end", walk_end),
+            base.train_months if train_months is None else train_months,
+            base.test_months if test_months is None else test_months,
+        )
         g = _load_grid(grid, max_runs)
         result = run_gate(
             cfg,
@@ -249,6 +264,7 @@ def gate_cmd(
             prior_trials=prior_trials,
             access=access,
             plan=plan,
+            thresholds=gate_thresholds(cfg),
             data_dir=data_dir,
             research_dir=runs_dir / "research",
             workers=workers,
