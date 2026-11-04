@@ -394,6 +394,9 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
     f.write_text(USER_STRATEGY + "\n# edited\n")
     for m in [m for m in sys.modules if m.startswith("bt_user_") and m.endswith(".t079_user")]:
         del sys.modules[m]  # a fresh process would import the edited file
+    from bt.strategy import registry
+
+    registry._REGISTRY.pop("t079_user")  # pyright: ignore[reportPrivateUsage]
     meta2 = run_once("r2")
     entries2 = cast("list[dict[str, str]]", meta2["strategy_files"])
     assert entries2[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
