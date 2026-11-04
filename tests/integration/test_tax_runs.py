@@ -5,16 +5,25 @@ numbers worked out by hand in the comments; the golden_m2 runs check structure.
 """
 
 import math
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from bt.core.types import Instrument, InstrumentKind
+from bt.core.events import EventLog
+from bt.core.types import Bar, Instrument, InstrumentKind, Order, Side
+from bt.costs.tax import IndiaVDA
 from bt.data.catalog import Catalog
 from bt.data.validate import KLINE_SCHEMA
 from bt.engine.backtest import run_backtest
+from bt.engine.loop import EngineConfig, run_engine
+from bt.execution.broker_sim import BrokerSim
+from bt.execution.fees import VenueFees
+from bt.execution.slippage import FixedBps
+from bt.portfolio.lots import FifoLotBook
+from bt.portfolio.portfolio import Portfolio
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import ParamGrid
 from bt.research.simulate import simulate
@@ -24,6 +33,8 @@ from bt.runs.writer import DETERMINISTIC_FILES
 from tests.support.buy_once import BuyOnce
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
+from tests.support.memory_feed import MemoryFeed
+from tests.support.scripted import ScriptedStrategy
 from tests.support.target_weights import TestWeights
 
 TOL = 1e-9
@@ -221,3 +232,50 @@ def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
     assert [i.status for i in out.result.items[1:]] != []
     assert all(i.status in ("pass", "fail") for i in out.result.items[1:])
     assert out.result.verdict in ("pass", "fail")
+
+
+# --- Orders path: a buy that spends all the cash, in the same step as a taxed sale ----------
+# BTC and ETH flat daily bars, zero fees and slippage, 200 USDT. Day 0: buy 1 BTC at 100 (cash
+# 100). Day 2: one Orders step sells 1 BTC at 130 and buys 2 ETH at 50 (cost 100: the buy
+# spends every USDT held at submit, so the running cash is 0 once it fills; the broker works in
+# order-id order, so the sale fills first). A buy that needs the sale to fund it is refused at
+# submit (insufficient_cash), so it cannot be tested on this path.
+#   cash: 100 + 130 (sale) - 9.36 (tax) - 1.30 (TDS held) - 100 (buy) = 119.34.
+def test_orders_path_buy_funded_by_same_step_sale_ends_at_hand_cash() -> None:
+    btc, eth = (
+        replace(zzz(), symbol=s + "USDT", venue_symbol=s + "USDT", base=s) for s in ("BTC", "ETH")
+    )
+    insts = (btc, eth)
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    px = {"BTCUSDT": [100.0, 100.0, 130.0, 130.0], "ETHUSDT": [50.0] * 4}
+    bars = [
+        Bar(s, t0 + timedelta(days=i), p, p, p, p, 1.0, 1.0)
+        for s, ps in px.items()
+        for i, p in enumerate(ps)
+    ]
+    script = {
+        t0: [Order("b", "BTCUSDT", Side.BUY, 1.0)],
+        t0 + timedelta(days=1): [
+            Order("a-sell", "BTCUSDT", Side.SELL, 1.0),
+            Order("b-buy", "ETHUSDT", Side.BUY, 2.0),
+        ],
+    }
+    log = EventLog()
+    pf = Portfolio(200.0, insts)
+    model, lots = IndiaVDA(), FifoLotBook()
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), insts, script),
+        MemoryFeed(insts, bars),
+        broker,
+        pf,
+        log,
+        EngineConfig(max_drawdown_kill=None, close_at_end=False),
+        tax=model,
+        lots=lots,
+    )
+    assert res.equity[1].cash == pytest.approx(100.0, abs=TOL)
+    assert [f.order_id for f in res.fills] == ["b", "a-sell", "b-buy"]
+    assert res.equity[2].cash == pytest.approx(119.34, abs=TOL)
+    assert res.equity[2].tds_held == pytest.approx(1.30, abs=TOL)
+    assert pf.cash == pytest.approx(119.34, abs=TOL)
