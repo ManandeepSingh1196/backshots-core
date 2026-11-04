@@ -67,8 +67,9 @@ def cfg(
                 "strategy": strategy,
                 "start": start,
                 "end": "2024-01-05",
-                "initial_equity_inr": 85000,
-                "inr_per_usdt": 85,
+                "initial_equity": 1000,
+                "report_currency": "INR",
+                "report_fx": 85,
                 **(run or {}),
             },
             "universe": {"symbols": list(symbols), "kind": kind},
@@ -628,8 +629,10 @@ def test_hash8_unchanged_without_data_source(tmp_path: Path) -> None:
 
     res = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path)
     meta = read_run(res.run_dir).meta
-    assert meta.hash8 == "9cc61ab6"  # re-pinned in T086: the [research] table joined config.toml
-    assert meta.config_sha256 == "33d22f6ca992bc726e460d8dcda46acf34a478b415b1537e0490aac65e304b96"
+    assert (
+        meta.hash8 == "5cb93804"
+    )  # re-pinned in T087: run.initial_equity, report_currency, report_fx replaced the INR keys
+    assert meta.config_sha256 == "def0cf6e3ba6a0213293cc68df2f9fa7589f9e9964e5608a950d26ef7a52095b"
     assert "data" not in (res.run_dir / "config.toml").read_text()
 
 

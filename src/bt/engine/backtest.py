@@ -279,7 +279,7 @@ def run_backtest(
     hash8 = run_hash(cfg, fp)[:8]
     config_sha256 = hashlib.sha256(canonical_json(cfg.model_dump(mode="json")).encode()).hexdigest()
 
-    initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
+    initial = cfg.run.initial_equity
     kill = cfg.engine.max_drawdown_kill
     ecfg = EngineConfig(
         cfg.run.close_at_end,
@@ -303,7 +303,7 @@ def run_backtest(
     result = one_pass(parts)
 
     metrics = compute_metrics(
-        result, tf, initial, cfg.run.inr_per_usdt, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+        result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
     )
     metrics.update(_fy_metrics(result))
     equity = equity_frame(result, tf, pre_tax=pre_tax)

@@ -28,8 +28,9 @@ def golden_config() -> RunConfig:
                 "strategy": "test_buy_once",
                 "start": "2024-01-01",
                 "end": "2024-01-05",
-                "initial_equity_inr": 85000,
-                "inr_per_usdt": 85,
+                "initial_equity": 1000,
+                "report_currency": "INR",
+                "report_fx": 85,
             },
             "universe": {"symbols": ["BBBUSDT", "AAAUSDT"], "kind": "spot"},
             "params": {"buys": {"AAAUSDT": 5.0}},
@@ -76,7 +77,7 @@ def test_metrics(run_dir: Path) -> None:
         "total_return_pre_tax": 0.05784006,
         "max_drawdown_after_tax": 0.0,
         "cost_fees_usdt": 1.07994,
-        "cost_fees_inr": 91.7949,
+        "cost_fees_report": 91.7949,
         "cost_slippage_usdt": 1.08,
         "cost_funding_usdt": 0.0,
         "cost_tax_usdt": 0.0,
@@ -89,7 +90,7 @@ def test_metrics(run_dir: Path) -> None:
         "n_bars": 5.0,
         "years": 4 / 365,
         "missing_bars": 1.0,
-        "final_equity_inr_after_tax": 89916.4051,
+        "final_equity_report_after_tax": 89916.4051,
         "killed": 0.0,
     }
     for key, want in exact.items():
@@ -133,7 +134,7 @@ def test_report(run_dir: Path) -> None:
     text = (run_dir / "report.txt").read_text(encoding="utf-8")
     assert "WARNING: BBBUSDT has 1 missing bar(s)" in text
     assert "Survivorship bias" in text
-    assert "₹91.79" in text
+    assert "91.79" in text
 
 
 def test_strategy_registered() -> None:

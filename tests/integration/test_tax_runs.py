@@ -52,8 +52,9 @@ def golden(tax: str) -> RunConfig:
                 "strategy": "test_buy_once",
                 "start": "2024-01-01",
                 "end": "2024-01-05",
-                "initial_equity_inr": 85000,
-                "inr_per_usdt": 85,
+                "initial_equity": 1000,
+                "report_currency": "INR",
+                "report_fx": 85,
             },
             "universe": {"symbols": ["BBBUSDT", "AAAUSDT"], "kind": "spot"},
             "params": {"buys": {"AAAUSDT": 5.0, "BBBUSDT": 100.0}},
@@ -176,8 +177,9 @@ def two_fy_config() -> RunConfig:
                 "strategy": "test_weights",
                 "start": "2025-03-29",
                 "end": "2025-04-03",
-                "initial_equity_inr": 8500,
-                "inr_per_usdt": 85,
+                "initial_equity": 100,
+                "report_currency": "INR",
+                "report_fx": 85,
                 "close_at_end": False,
             },
             "universe": {"symbols": ["ZZZUSDT"], "kind": "spot"},
@@ -212,8 +214,8 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     assert m["tds_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(3.12 + 4.13712, abs=TOL)
     report = read_run(res.run_dir).report
-    assert "2024-25  tax ₹265.20  TDS withheld ₹51.00  TDS released (for this FY) ₹51.00" in report
-    assert "2025-26  tax ₹351.66  TDS withheld ₹56.36  TDS released (for this FY) ₹0.00" in report
+    assert "2024-25  tax 265.20  TDS withheld 51.00  TDS released (for this FY) 51.00" in report
+    assert "2025-26  tax 351.66  TDS withheld 56.36  TDS released (for this FY) 0.00" in report
 
 
 def test_default_ramp_on_tax_none_rupee_keys(tmp_path: Path) -> None:
@@ -226,10 +228,10 @@ def test_default_ramp_on_tax_none_rupee_keys(tmp_path: Path) -> None:
     cfg = cfg.model_copy(update={"costs": cfg.costs.model_copy(update={"tax": NoTaxConfig()})})
     m = run_backtest(cfg, data_dir=two_fy_data(tmp_path / "d"), runs_dir=tmp_path / "r").metrics
     assert m["ramp_on_frac"] == pytest.approx(0.01, abs=TOL)
-    assert m["final_equity_inr_after_tax"] == pytest.approx(10517.90, abs=1e-6)
-    assert m["rupees_in_inr"] == pytest.approx(8585.858585858, abs=1e-6)
-    assert m["rupees_out_inr_after_tax"] == pytest.approx(10412.721, abs=1e-6)
-    assert m["cost_ramp_inr"] == pytest.approx(191.0376, abs=1e-4)
+    assert m["final_equity_report_after_tax"] == pytest.approx(10517.90, abs=1e-6)
+    assert m["rupees_in_report"] == pytest.approx(8585.858585858, abs=1e-6)
+    assert m["rupees_out_report_after_tax"] == pytest.approx(10412.721, abs=1e-6)
+    assert m["cost_ramp_report"] == pytest.approx(191.0376, abs=1e-4)
     assert m["return_after_ramp_after_tax"] == pytest.approx(0.2127757, abs=1e-6)
 
 
@@ -376,8 +378,9 @@ BUY_SELL_RUN = {
         "strategy": "test_buy_once",
         "start": "2024-01-01",
         "end": "2024-01-04",
-        "initial_equity_inr": 17000,
-        "inr_per_usdt": 85,
+        "initial_equity": 200,
+        "report_currency": "INR",
+        "report_fx": 85,
     },
     "params": {"buys": {"ZZZUSDT": 1.0}},
 }
@@ -418,8 +421,9 @@ CAL_RUN = {
         "strategy": "test_weights",
         "start": "2023-12-20",
         "end": "2024-01-10",
-        "initial_equity_inr": 8500,
-        "inr_per_usdt": 85,
+        "initial_equity": 100,
+        "report_currency": "INR",
+        "report_fx": 85,
         "close_at_end": False,
     },
     "params": {"targets": [{"ZZZUSDT": w} for w in CAL_TARGETS]},

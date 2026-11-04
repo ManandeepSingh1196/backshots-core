@@ -51,8 +51,9 @@ def make_config(end: str = "2024-01-05") -> RunConfig:
                 "strategy": "rpttest",
                 "start": "2024-01-01",
                 "end": end,
-                "initial_equity_inr": 85000,
-                "inr_per_usdt": 85,
+                "initial_equity": 1000,
+                "report_currency": "INR",
+                "report_fx": 85,
             },
             "universe": {"symbols": ["AAAUSDT", "BBBUSDT"]},
             "params": {"a": 3},
@@ -98,27 +99,27 @@ def make_metrics() -> dict[str, float]:
                 f"max_drawdown_{sfx}": -0.01,
                 f"max_drawdown_days_{sfx}": 2.0,
                 f"calmar_{sfx}": 4.0,
-                f"final_equity_inr_{sfx}": 89916.4051,
+                f"final_equity_report_{sfx}": 89916.4051,
             }
         )
     m.update(
         {
             "initial_equity_usdt": 1000.0,
-            "initial_equity_inr": 85000.0,
+            "initial_equity_report": 85000.0,
             "n_bars": 5.0,
-            "cost_fees_inr": 91.7949,
+            "cost_fees_report": 91.7949,
             "cost_fees_usdt": 1.07994,
             "cost_fees_frac": 0.00107994,
-            "cost_slippage_inr": 91.8,
+            "cost_slippage_report": 91.8,
             "cost_slippage_usdt": 1.08,
             "cost_slippage_frac": 0.00108,
-            "cost_funding_inr": 0.0,
+            "cost_funding_report": 0.0,
             "cost_funding_usdt": 0.0,
             "cost_funding_frac": 0.0,
-            "cost_tax_inr": 0.0,
+            "cost_tax_report": 0.0,
             "cost_tax_usdt": 0.0,
             "cost_tax_frac": 0.0,
-            "cost_total_inr": 183.5949,
+            "cost_total_report": 183.5949,
             "cost_total_usdt": 2.15994,
             "cost_total_frac": 0.00215994,
             "traded_notional_usdt": 2000.0,
@@ -190,9 +191,9 @@ def test_contents() -> None:
     assert sum("5.78%" in ln for ln in lines if ln.startswith("Total return")) == 1
     total = next(ln for ln in lines if ln.startswith("Total return"))
     assert total.count("5.78%") == 2
-    for s in ("₹91.79", "1.08", "0.108%", "₹89,916.41", "n/a", SURVIVORSHIP_NOTE):
+    for s in ("91.79", "1.08", "0.108%", "89,916.41", "n/a", SURVIVORSHIP_NOTE):
         assert s in text
-    assert "capital ₹85,000.00 = 1,000.00 USDT @ 85 INR/USDT" in lines
+    assert "capital 1,000.00 USDT = 85,000.00 INR @ 85 INR/USDT" in lines
     assert "strategy rpttest  params a=3" in lines
     assert "code 0123456789  hash abcd1234" in lines
 
@@ -205,7 +206,7 @@ def test_section_order() -> None:
         "Costs",
         "Activity",
         "Yearly returns",
-        "Equity curve (after tax, ₹)",
+        "Equity curve (after tax, INR)",
         "Warnings",
     ]
     pos = [text.index("\n" + t if i else t) for i, t in enumerate(titles)]
@@ -218,7 +219,7 @@ def test_cost_table_rows() -> None:
         assert sum(ln.startswith(label) for ln in lines) >= 1
     for label in ("Funding", "Tax"):
         row = next(ln for ln in lines if ln.startswith(label + " "))
-        assert "₹0.00" in row
+        assert "0.00" in row
         assert "0.000%" in row
 
 
@@ -360,7 +361,7 @@ def perp_metrics() -> dict[str, float]:
             "liquidated": 1.0,
             "n_liquidations": 2.0,
             "liquidation_loss_usdt": 499.5,
-            "liquidation_loss_inr": 42457.5,
+            "liquidation_loss_report": 42457.5,
             "missing_funding": 3.0,
             "maint_margin_rate": 0.025,
         }
@@ -415,20 +416,20 @@ def vda_metrics() -> dict[str, float]:
     m.update(
         {
             "cost_tax_usdt": 10.92,
-            "cost_tax_inr": 928.2,
+            "cost_tax_report": 928.2,
             "cost_tax_frac": 0.01092,
             "tax_effective_rate": 0.312,
             "tds_held_end_usdt": 0.0,
-            "tds_held_end_inr": 0.0,
+            "tds_held_end_report": 0.0,
             "tax_period_2024_usdt": 10.92,
             "tds_withheld_period_2024_usdt": 2.70,
             "tds_released_period_2024_usdt": 2.70,
-            "cost_ramp_inr": 2210.10101,
-            "rupees_in_inr": 101010.10101,
+            "cost_ramp_report": 2210.10101,
+            "rupees_in_report": 101010.10101,
             "ramp_on_frac": 0.01,
             "ramp_off_frac": 0.01,
-            "rupees_out_inr_pre_tax": 118800.0,
-            "rupees_out_inr_after_tax": 117000.5,
+            "rupees_out_report_pre_tax": 118800.0,
+            "rupees_out_report_after_tax": 117000.5,
             "return_after_ramp_pre_tax": 0.17612,
             "return_after_ramp_after_tax": 0.158,
         }
@@ -439,9 +440,9 @@ def vda_metrics() -> dict[str, float]:
 def test_india_vda_tax_block() -> None:
     text = render(vda_metrics(), config=tax_config())
     lines = text.splitlines()
-    assert "₹928.20" in text
+    assert "928.20" in text
     fy = [ln for ln in lines if ln.startswith("2024-25")]
-    assert fy == ["2024-25  tax ₹928.20  TDS withheld ₹229.50  TDS released (for this FY) ₹229.50"]
+    assert fy == ["2024-25  tax 928.20  TDS withheld 229.50  TDS released (for this FY) 229.50"]
     assert "2025-26" not in text
     assert TAX_NOTE in " ".join(text.split())
     assert "pre-tax" in text
@@ -450,11 +451,11 @@ def test_india_vda_tax_block() -> None:
 
 def test_ramp_line_label_and_rupees() -> None:
     text = render(vda_metrics(), config=tax_config())
-    assert "INR<->USDT ramp: assumed 1% each way, unverified" in text
-    assert "₹2,210.10" in text
+    assert "fiat<->USDT ramp: assumed 1% each way, unverified" in text
+    assert "2,210.10" in text
     assert "Result before ramp" in text
     assert "Result after ramp" in text
-    assert "₹118,800.00" in text
+    assert "118,800.00" in text
 
 
 def test_ramp_none_line() -> None:
@@ -500,12 +501,23 @@ def test_perp_tax_none_reads_like_spot_none() -> None:
 def test_zero_costs_print_zero_not_blank() -> None:
     text = render(vda_metrics(), config=tax_config())
     row = next(ln for ln in text.splitlines() if ln.startswith("Funding"))
-    assert "₹0.00" in row
+    assert "0.00" in row
 
 
 def test_tax_row_is_zero_when_untaxed() -> None:
     for cfg in (tax_config("none"), tax_config("none", "perp")):
         text = render(vda_metrics(), config=cfg, width=80)
         row = next(ln for ln in text.splitlines() if ln.startswith("Tax "))
-        assert "₹0.00" in row
+        assert "0.00" in row
         assert "pending" not in text
+
+
+def test_default_report_currency_is_usdt() -> None:
+    cfg = RunConfig.model_validate(
+        {"run": {"strategy": "rpttest", "start": "2024-01-01", "end": "2024-01-05"}}
+    )
+    assert cfg.run.report_currency == "USDT"
+    assert cfg.run.report_fx == pytest.approx(1.0, abs=1e-12)
+    text = render(config=cfg)
+    assert "= 85,000.00 INR" not in text
+    assert "USDT/USDT" in text

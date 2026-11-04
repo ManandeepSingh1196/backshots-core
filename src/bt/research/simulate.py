@@ -219,7 +219,7 @@ def simulate(
     start, end = _window(cfg)
 
     bps = cfg.costs.slippage.bps * scenario.slippage_mult
-    initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
+    initial = cfg.run.initial_equity
     kill = cfg.engine.max_drawdown_kill
     ecfg = EngineConfig(
         cfg.run.close_at_end,
@@ -251,7 +251,7 @@ def simulate(
     result = one_pass(parts)
 
     metrics = compute_metrics(
-        result, tf, initial, cfg.run.inr_per_usdt, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+        result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
     )
     metrics.update(_fy_metrics(result))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
@@ -321,6 +321,6 @@ def benchmark_curve(
     bars = _bench_bars(catalog, cfg, bench)
     if bench is None or bars is None:
         return None
-    initial = cfg.run.initial_equity_inr / cfg.run.inr_per_usdt
+    initial = cfg.run.initial_equity
     curve = _bench_curve(bars, bench, cfg, BASELINE, initial)
     return bars["ts"].to_list(), curve

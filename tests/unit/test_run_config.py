@@ -65,8 +65,9 @@ strategy = "cfgtest"
 start = "2020-01-01"
 end = "2023-12-31"
 timeframe = "1d"
-initial_equity_inr = 100000
-inr_per_usdt = 85.0
+initial_equity = 1000.0
+report_currency = "INR"
+report_fx = 85.0
 close_at_end = true
 seed = 7
 
@@ -110,8 +111,9 @@ def _load(tmp_path: Path, text: str, overrides: list[str] | None = None) -> RunC
 def test_minimal_defaults(tmp_path: Path) -> None:
     c = _load(tmp_path, MINIMAL)
     assert c.run.timeframe == "1d"
-    assert c.run.initial_equity_inr == pytest.approx(100000.0, abs=1e-9)
-    assert c.run.inr_per_usdt == pytest.approx(85.0, abs=1e-9)
+    assert c.run.initial_equity == pytest.approx(10_000.0, abs=1e-9)
+    assert c.run.report_currency == "USDT"
+    assert c.run.report_fx == pytest.approx(1.0, abs=1e-9)
     assert c.run.seed == 7
     assert c.universe.symbols == ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
     assert c.universe.kind == "spot"
@@ -212,10 +214,13 @@ def _bad(tmp_path: Path, text: str, overrides: list[str] | None = None) -> None:
     [
         ["run.start=2024-02-01"],
         ['run.timeframe="1h"'],
-        ["run.initial_equity_inr=0"],
-        ["run.inr_per_usdt=true"],
-        ["run.inr_per_usdt=nan"],
-        ["run.inr_per_usdt=inf"],
+        ["run.initial_equity=0"],
+        ["run.report_fx=true"],
+        ["run.report_fx=nan"],
+        ["run.report_fx=inf"],
+        ["run.report_fx=0"],
+        ['run.report_currency="usd"'],
+        ['run.report_currency="TOOLONG"'],
         ["run.seed=-1"],
         ["run.seed=true"],
         ["run.seed=1.5"],
@@ -386,8 +391,9 @@ strategies = []
 start = 2024-01-01
 end = 2024-01-05
 timeframe = "1d"
-initial_equity_inr = 100000.0
-inr_per_usdt = 85.0
+initial_equity = 10000.0
+report_currency = "USDT"
+report_fx = 1.0
 close_at_end = true
 seed = 7
 
@@ -455,7 +461,7 @@ def test_errors_are_bt_errors() -> None:
     assert issubclass(RunError, BtError)
 
 
-@pytest.mark.parametrize("key", ["run.initial_equity_inr", "costs.slippage.bps"])
+@pytest.mark.parametrize("key", ["run.initial_equity", "costs.slippage.bps"])
 def test_huge_int_is_config_error(tmp_path: Path, key: str) -> None:
     _bad(tmp_path, MINIMAL, [f"{key}=" + "9" * 400])
 
@@ -496,7 +502,7 @@ def test_tax_and_ramp_default_to_none() -> None:
 def test_ramp_assumed_on_request(tmp_path: Path) -> None:
     c = _load(tmp_path, MINIMAL, ['costs.ramp={model="assumed"}'])
     assert c.costs.ramp == AssumedRampConfig(
-        on_bps=100.0, off_bps=100.0, label="INR<->USDT ramp: assumed 1% each way, unverified"
+        on_bps=100.0, off_bps=100.0, label="fiat<->USDT ramp: assumed 1% each way, unverified"
     )
 
 
@@ -741,3 +747,9 @@ def test_custom_research_round_trips(tmp_path: Path) -> None:
 
 def test_research_is_always_in_config_toml(tmp_path: Path) -> None:
     assert "[research]" in config_to_toml(_load(tmp_path, MINIMAL))
+
+
+@pytest.mark.parametrize("key", ["initial_equity_inr=100000", "inr_per_usdt=85"])
+def test_removed_inr_keys_are_config_errors(tmp_path: Path, key: str) -> None:
+    with pytest.raises(ConfigError, match="initial_equity"):
+        _load(tmp_path, MINIMAL, [f"run.{key}"])

@@ -28,8 +28,9 @@ START = datetime(2023, 1, 1, tzinfo=UTC)
 SETS = [
     "run.start=2024-01-01",
     "run.end=2024-01-05",
-    "run.initial_equity_inr=85000",
-    "run.inr_per_usdt=85",
+    "run.initial_equity=1000",
+    'run.report_currency="INR"',
+    "run.report_fx=85",
     'universe.symbols=["AAAUSDT"]',
     "universe.kind=perp",
     "params.targets=[{AAAUSDT-PERP=1.0}]",
@@ -145,7 +146,9 @@ def test_equal_weight_runs_on_synthetic_perps(tmp_path: Path) -> None:
     sets = [
         "run.start=2023-01-01",
         "run.end=2023-07-19",
-        "run.initial_equity_inr=85000",
+        "run.initial_equity=1000",
+        'run.report_currency="INR"',
+        "run.report_fx=85",
         'universe.symbols=["BTCUSDT", "ETHUSDT"]',
         "universe.kind=perp",
         "params.gross=1.0",
@@ -195,7 +198,9 @@ def test_equal_weight_short_perps(tmp_path: Path) -> None:
     sets = [
         "run.start=2023-01-01",
         "run.end=2023-01-30",  # first 30 bars
-        "run.initial_equity_inr=85000",
+        "run.initial_equity=1000",
+        'run.report_currency="INR"',
+        "run.report_fx=85",
         'universe.symbols=["BTCUSDT", "ETHUSDT"]',
         "universe.kind=perp",
         "params.gross=-0.5",

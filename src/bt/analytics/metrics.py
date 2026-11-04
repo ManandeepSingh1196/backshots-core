@@ -314,24 +314,24 @@ def _pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[f
 
 def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFractions) -> None:
     last = result.equity[-1]
-    inr = m["inr_per_usdt"]
+    fx = m["report_fx"]
     disposals = [e for e in result.taxes if e.kind == "disposal"]
     gains = math.fsum(e.taxable_amount for e in disposals if e.taxable_amount > 0)
     m["tds_held_end_usdt"] = float(last.tds_held)
-    m["tds_held_end_inr"] = float(last.tds_held * inr)
+    m["tds_held_end_report"] = float(last.tds_held * fx)
     m["tax_effective_rate"] = float(m["cost_tax_usdt"] / gains) if gains > 0 else _NAN
     m["n_disposals"] = float(len(disposals))
     m["n_loss_disposals"] = float(sum(e.taxable_amount <= 0 for e in disposals))
     m["ramp_on_frac"] = float(ramp.on)
     m["ramp_off_frac"] = float(ramp.off)
-    rupees_in = m["initial_equity_inr"] / (1.0 - ramp.on)
-    m["rupees_in_inr"] = float(rupees_in)
-    m["cost_ramp_inr"] = float(
-        rupees_in - m["initial_equity_inr"] + m["final_equity_inr_after_tax"] * ramp.off
+    rupees_in = m["initial_equity_report"] / (1.0 - ramp.on)
+    m["rupees_in_report"] = float(rupees_in)
+    m["cost_ramp_report"] = float(
+        rupees_in - m["initial_equity_report"] + m["final_equity_report_after_tax"] * ramp.off
     )
     for sfx in ("pre_tax", "after_tax"):
-        out = m[f"final_equity_inr_{sfx}"] * (1.0 - ramp.off)
-        m[f"rupees_out_inr_{sfx}"] = float(out)
+        out = m[f"final_equity_report_{sfx}"] * (1.0 - ramp.off)
+        m[f"rupees_out_report_{sfx}"] = float(out)
         m[f"return_after_ramp_{sfx}"] = float(out / rupees_in - 1.0)
 
 
@@ -339,7 +339,7 @@ def compute_metrics(
     result: EngineResult,
     timeframe: Timeframe,
     initial_equity: float,
-    inr_per_usdt: float,
+    report_fx: float,
     *,
     pre_tax: EngineResult | None = None,
     ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
@@ -356,13 +356,13 @@ def compute_metrics(
         for fld in fields(st):
             m[f"{fld.name}_{sfx}"] = float(getattr(st, fld.name))
         m[f"final_equity_usdt_{sfx}"] = float(curve[-1])
-        m[f"final_equity_inr_{sfx}"] = float(curve[-1] * inr_per_usdt)
+        m[f"final_equity_report_{sfx}"] = float(curve[-1] * report_fx)
 
     n = len(snaps)
     years = (n - 1) * _TIMEFRAME_DAYS[timeframe] / _DAYS_PER_YEAR
     m["initial_equity_usdt"] = float(initial_equity)
-    m["initial_equity_inr"] = float(initial_equity * inr_per_usdt)
-    m["inr_per_usdt"] = float(inr_per_usdt)
+    m["initial_equity_report"] = float(initial_equity * report_fx)
+    m["report_fx"] = float(report_fx)
     m["n_bars"] = float(n)
     m["years"] = float(years)
     m["missing_bars"] = 0.0
@@ -376,11 +376,11 @@ def compute_metrics(
     }
     for name, usdt in lines.items():
         m[f"cost_{name}_usdt"] = float(usdt)
-        m[f"cost_{name}_inr"] = float(usdt * inr_per_usdt)
+        m[f"cost_{name}_report"] = float(usdt * report_fx)
         m[f"cost_{name}_frac"] = float(usdt / initial_equity)
     total = math.fsum(lines.values())
     m["cost_total_usdt"] = float(total)
-    m["cost_total_inr"] = float(total * inr_per_usdt)
+    m["cost_total_report"] = float(total * report_fx)
     m["cost_total_frac"] = float(total / initial_equity)
 
     _add_tax_and_ramp(m, result, ramp)
@@ -409,7 +409,7 @@ def compute_metrics(
     lost = math.fsum(liq.margin_lost for liq in result.liquidations)
     m["n_liquidations"] = float(len(result.liquidations))
     m["liquidation_loss_usdt"] = float(lost)
-    m["liquidation_loss_inr"] = float(lost * inr_per_usdt)
+    m["liquidation_loss_report"] = float(lost * report_fx)
     m["missing_funding"] = 0.0  # run_backtest overwrites it from the funding data
 
     for key in BENCHMARK_KEYS:  # M4: run_backtest overwrites via analytics/benchmark.py

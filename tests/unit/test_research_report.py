@@ -398,7 +398,7 @@ def test_stress_golden_text() -> None:
             "splits (default): design to 2023-12-31, validation to 2025-12-31, "
             "holdout from 2026-01-01",
             "tax: tax not modelled; after-tax = pre-tax",
-            "ramp: INR<->USDT ramp: assumed 1% each way, unverified "
+            "ramp: fiat<->USDT ramp: assumed 1% each way, unverified "
             "(on 100 bps, off 100 bps; reports only)",
             "",
             "Sharpe by scenario (delta from baseline)",
@@ -440,7 +440,7 @@ def all_renders_taxed() -> dict[str, str]:
 def test_every_renderer_has_ramp_line_and_cost_lines() -> None:
     for renders in (all_renders(), all_renders_taxed()):
         for name, text in renders.items():
-            assert "INR<->USDT ramp: assumed 1% each way, unverified" in text, name
+            assert "fiat<->USDT ramp: assumed 1% each way, unverified" in text, name
             for word in ("fees", "slippage", "funding", "tax"):
                 assert word in text, (name, word)
 

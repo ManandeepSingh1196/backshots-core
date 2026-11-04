@@ -25,8 +25,9 @@ CONFIG = """
 strategy = "test_buy_once"
 start = 2024-01-01
 end = 2024-01-05
-initial_equity_inr = 85000
-inr_per_usdt = 85
+initial_equity = 1000
+report_currency = "INR"
+report_fx = 85
 
 [universe]
 symbols = ["BBBUSDT", "AAAUSDT"]
@@ -103,9 +104,11 @@ def test_overrides_and_positional_strategy(tmp_path: Path) -> None:
             "--set",
             "params.buys={AAAUSDT=5.0}",
             "--set",
-            "run.initial_equity_inr=85000",
+            "run.initial_equity=1000",
             "--set",
-            "run.inr_per_usdt=85",
+            'run.report_currency="INR"',
+            "--set",
+            "run.report_fx=85",
             "--set",
             "costs.slippage.bps=10",
             "--set",
@@ -123,7 +126,7 @@ def test_overrides_and_positional_strategy(tmp_path: Path) -> None:
     assert data.equity["equity_after_tax"].to_list() == pytest.approx(
         [1000.0, 1028.97949, 1038.97949, 1048.97949, 1057.84006], abs=TOL
     )
-    assert data.metrics["final_equity_inr_after_tax"] == pytest.approx(89916.4051, abs=1e-4)
+    assert data.metrics["final_equity_report_after_tax"] == pytest.approx(89916.4051, abs=1e-4)
     assert data.metrics["missing_bars"] == pytest.approx(0.0, abs=TOL)
 
 
@@ -247,8 +250,9 @@ def _spot_args(tmp: Path, *extra: str) -> list[str]:
         "run.end=2024-01-05",
         'universe.symbols=["AAAUSDT"]',
         "params.buys={AAAUSDT=5.0}",
-        "run.initial_equity_inr=85000",
-        "run.inr_per_usdt=85",
+        "run.initial_equity=1000",
+        'run.report_currency="INR"',
+        "run.report_fx=85",
         "costs.slippage.bps=10",
         *extra,
     ]
