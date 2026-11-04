@@ -1,10 +1,11 @@
 """`bt data`: fetch, check and instruments commands. Side effects live in the private factories."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, cast, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import typer
@@ -15,6 +16,7 @@ from rich.table import Table
 from bt.core.errors import DataError
 from bt.data.catalog import Catalog
 from bt.data.fetch_ccxt import CcxtExchange, make_exchange
+from bt.data.importer import FundingColumns, KlineColumns, TsUnit, import_funding, import_klines
 from bt.data.ingest import (
     DEFAULT_START,
     DEFAULT_SYMBOLS,
@@ -262,12 +264,141 @@ def fetch(
         raise typer.Exit(_EXIT_FAILED)
 
 
+def _parse_catalog(console: Console, data_dir: Path, source: str) -> Catalog:
+    try:
+        return Catalog(data_dir, source)
+    except DataError as e:
+        raise _usage_error(console, str(e)) from e
+
+
+def _parse_ts_unit(console: Console, raw: str | None) -> TsUnit | None:
+    if raw is None:
+        return None
+    if raw not in get_args(TsUnit):
+        raise _usage_error(
+            console, f"invalid --ts-unit {raw!r}: expected one of {get_args(TsUnit)}"
+        )
+    return cast(TsUnit, raw)
+
+
+def _parse_tz(console: Console, raw: str | None) -> str | None:
+    if raw is not None:
+        try:
+            ZoneInfo(raw)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as e:
+            raise _usage_error(console, f"invalid --tz {raw!r}: expected an IANA name") from e
+    return raw
+
+
+def _parse_columns(console: Console, raw: str | None, allowed: tuple[str, ...]) -> dict[str, str]:
+    """Parse `ts=time,open=o,...`; an unknown target key or malformed pair is a usage error."""
+    out: dict[str, str] = {}
+    for pair in _split(raw or ""):
+        key, sep, value = pair.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not value:
+            raise _usage_error(console, f"invalid --columns entry {pair!r}: expected target=name")
+        if key not in allowed:
+            raise _usage_error(console, f"unknown column target {key!r}: expected one of {allowed}")
+        out[key] = value
+    return out
+
+
+def _import_outcome(console: Console, dataset: str, run: Callable[[], IngestResult]) -> None:
+    row = _attempt(console, dataset, run)
+    _print_details(console, [row])
+    if not row.report.ok:
+        raise typer.Exit(_EXIT_FAILED)
+
+
+_PathArg = Annotated[Path, typer.Argument(help="CSV or Parquet file to import.")]
+_SourceOpt = Annotated[str, typer.Option("--source", help="Source name to store the data under.")]
+_TsUnitOpt = Annotated[
+    str | None, typer.Option("--ts-unit", help="Unit of numeric timestamps: s, ms or us.")
+]
+_TzOpt = Annotated[
+    str | None, typer.Option("--tz", help="IANA zone for naive timestamps, e.g. Asia/Kolkata.")
+]
+
+
+@data_app.command("import")
+def import_(
+    path: _PathArg,
+    symbol: Annotated[str, typer.Option("--symbol", help="Symbol, e.g. BTCUSDT.")],
+    market: Annotated[str, typer.Option("--market", help="spot or perp.")],
+    timeframe: Annotated[str, typer.Option("--timeframe", help="1d or 4h.")],
+    source: _SourceOpt,
+    columns: Annotated[
+        str | None, typer.Option("--columns", help="Mapping like ts=time,open=o,close=c.")
+    ] = None,
+    ts_unit: _TsUnitOpt = None,
+    tz: _TzOpt = None,
+    data_dir: _DataDirOpt = Path("data"),
+) -> None:
+    """Import your own OHLCV file into the catalog under a source name."""
+    console = _console()
+    sym = _parse_symbols(console, symbol)
+    if len(sym) != 1:
+        raise _usage_error(console, "give exactly one --symbol")
+    mkt = _parse_markets(console, market)
+    tf = _parse_timeframes(console, timeframe)
+    if len(mkt) != 1 or len(tf) != 1:
+        raise _usage_error(console, "give exactly one --market and one --timeframe")
+    catalog = _parse_catalog(console, data_dir, source)
+    mapping = _parse_columns(console, columns, tuple(f.name for f in fields(KlineColumns)))
+    unit, zone = _parse_ts_unit(console, ts_unit), _parse_tz(console, tz)
+    cols = KlineColumns(**mapping)
+    _import_outcome(
+        console,
+        f"{mkt[0]}/klines/{tf[0]}/{sym[0]}",
+        lambda: import_klines(
+            catalog, path, mkt[0], tf[0], sym[0], columns=cols, ts_unit=unit, tz=zone, now=_now()
+        ),
+    )
+
+
+@data_app.command("import-funding")
+def import_funding_(
+    path: _PathArg,
+    symbol: Annotated[str, typer.Option("--symbol", help="Perp symbol, e.g. BTCUSDT.")],
+    source: _SourceOpt,
+    columns: Annotated[
+        str | None, typer.Option("--columns", help="Mapping like ts=time,rate=r,mark_price=m.")
+    ] = None,
+    ts_unit: _TsUnitOpt = None,
+    tz: _TzOpt = None,
+    data_dir: _DataDirOpt = Path("data"),
+) -> None:
+    """Import your own funding-rate file for a perp symbol."""
+    console = _console()
+    sym = _parse_symbols(console, symbol)
+    if len(sym) != 1:
+        raise _usage_error(console, "give exactly one --symbol")
+    catalog = _parse_catalog(console, data_dir, source)
+    mapping = _parse_columns(console, columns, tuple(f.name for f in fields(FundingColumns)))
+    unit, zone = _parse_ts_unit(console, ts_unit), _parse_tz(console, tz)
+    cols = FundingColumns(**mapping)
+    _import_outcome(
+        console,
+        f"perp/funding/{sym[0]}",
+        lambda: import_funding(
+            catalog, path, sym[0], columns=cols, ts_unit=unit, tz=zone, now=_now()
+        ),
+    )
+
+
 @data_app.command()
-def check(data_dir: _DataDirOpt = Path("data")) -> None:
+def check(
+    source: Annotated[
+        str | None, typer.Option("--source", help="Check only this source (default all).")
+    ] = None,
+    data_dir: _DataDirOpt = Path("data"),
+) -> None:
     """Re-validate stored data against the manifest and list gaps."""
     console = _console()
+    catalog = _parse_catalog(console, data_dir, "binance" if source is None else source)
     try:
-        reports = check_catalog(Catalog(data_dir))
+        reports = check_catalog(catalog, source)
     except DataError as e:
         console.print(f"[red]error: {escape(str(e))}[/red]")
         raise typer.Exit(_EXIT_FAILED) from e
