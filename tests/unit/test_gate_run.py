@@ -285,3 +285,44 @@ def test_selection_does_not_move_verdict(tmp_path: Path, monkeypatch: pytest.Mon
     assert math.isclose(a.evidence.oos_sharpe.pre_tax, a.fixed.stats_pre_tax.sharpe, abs_tol=1e-12)
     assert b.evidence.oos_sharpe.pre_tax != b.evidence.selection_sharpe.pre_tax
     assert BASELINE.name == a.fixed.scenario
+
+
+TWO_REGIMES = (
+    'research.regimes=[{name="h1", start=2023-01-01, end=2023-06-30},'
+    ' {name="h2", start=2023-07-01, end=2023-12-31}]'
+)
+
+
+def test_two_custom_regimes_give_two_rows_and_n_regimes_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bt.runs.config import gate_thresholds
+
+    install(monkeypatch, Script())
+    c = cfg(TWO_REGIMES, "research.gate.min_positive_regimes=1")
+    th = gate_thresholds(c)
+    assert th.n_regimes == 2
+    r = go(tmp_path, c, thresholds=th)
+    assert [x.name for x in r.regimes] == ["h1", "h2"]
+    assert len(r.evidence.regime_returns) == 2
+    assert r.thresholds.n_regimes == 2
+
+
+def test_regimes_after_validation_end_refused_before_data(tmp_path: Path) -> None:
+    c = cfg(
+        "research.splits.design_end=2022-06-30",
+        "research.splits.validation_end=2022-12-31",
+        "run.start=2022-01-01",
+        "run.end=2022-12-31",
+    )
+    with pytest.raises(ConfigError, match="regime"):
+        run_gate(
+            c,
+            GRID,
+            prior_trials=1,
+            access="validation",
+            plan=GatePlan(dt.date(2022, 1, 1), dt.date(2022, 12, 31), 3, 1),
+            data_dir=MISSING,
+            research_dir=tmp_path,
+        )
+    assert not any(tmp_path.iterdir())

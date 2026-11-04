@@ -15,9 +15,10 @@ from bt.research.simulate import (
     SimResult,
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
+    check_slice_coverage,
     run_jobs,
 )
-from bt.research.splits import ResearchAccess, check_research_access
+from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.research.store import write_research
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import canonical_json, data_fingerprint
@@ -72,7 +73,10 @@ def run_sweep(
     max_runs: int = MAX_RUNS,
 ) -> SweepResult:
     """Run every grid point and write one research directory; returns the result with its path."""
-    check_research_access(config.run.start, config.run.end, access)
+    check_research_access(
+        config.run.start, config.run.end, access, splits=Splits.from_config(config)
+    )
+    check_slice_coverage(config, access, data_dir)
     configs = expand_grid(grid, config, max_runs)
     base = resolve_config(config)
     started_at = _utcnow()

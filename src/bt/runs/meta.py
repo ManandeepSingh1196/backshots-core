@@ -7,13 +7,14 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Final, cast
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import BtError, InvariantError, RunError
+from bt.research.splits import Splits
 from bt.runs.fingerprint import SymbolCoverage
 
 _SCHEMA: Final = 1
@@ -68,6 +69,7 @@ class RunMeta:
     liquidated: bool
     strategy_files: tuple[StrategyFile, ...] = ()
     data_notes: tuple[str, ...] = ()
+    splits: Splits | None = None
 
     def __post_init__(self) -> None:
         started = ensure_utc(self.started_at, "started_at")
@@ -165,6 +167,13 @@ def meta_to_json(meta: RunMeta) -> str:
     }
     if meta.data_notes:  # absent when empty, so older runs and their meta.json are unchanged
         obj["data_notes"] = list(meta.data_notes)
+    if meta.splits is not None:  # absent on runs written before splits were configurable
+        obj["splits"] = {
+            "design_end": meta.splits.design_end.isoformat(),
+            "validation_end": meta.splits.validation_end.isoformat(),
+            "holdout_start": meta.splits.holdout_start.isoformat(),
+            "default": meta.splits.is_default,
+        }
     return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 
 
@@ -235,6 +244,16 @@ def _strategy_file(raw: object) -> StrategyFile:
     )
 
 
+def _splits(raw: object) -> Splits | None:
+    if raw is None:
+        return None
+    o = _obj(raw, "splits")
+    return Splits(
+        date.fromisoformat(_str(o["design_end"], "splits.design_end")),
+        date.fromisoformat(_str(o["validation_end"], "splits.validation_end")),
+    )
+
+
 def meta_from_json(text: str) -> RunMeta:
     """Inverse of meta_to_json; any malformed input raises RunError."""
     try:
@@ -264,6 +283,7 @@ def meta_from_json(text: str) -> RunMeta:
             data_notes=tuple(
                 _str(n, "data_notes[]") for n in _list(d.get("data_notes", []), "data_notes")
             ),
+            splits=_splits(d.get("splits")),
         )
     except (KeyError, TypeError, ValueError, RecursionError, BtError) as exc:
         raise RunError(f"cannot parse meta.json: {exc!r}") from exc

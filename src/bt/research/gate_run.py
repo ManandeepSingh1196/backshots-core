@@ -34,10 +34,18 @@ from bt.research.grid import (
     stability_check,
 )
 from bt.research.report import render_gate
-from bt.research.simulate import BASELINE, SimJob, SimResult, benchmark_curve, run_jobs
+from bt.research.simulate import (
+    BASELINE,
+    SimJob,
+    SimResult,
+    benchmark_curve,
+    check_slice_coverage,
+    run_jobs,
+)
 from bt.research.splits import (
     VALIDATION_END,
     ResearchAccess,
+    Splits,
     check_research_access,
     walk_forward_folds,
 )
@@ -54,7 +62,7 @@ from bt.research.walkforward import (
     _in_window,  # pyright: ignore[reportPrivateUsage]
     run_walkforward,
 )
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, regimes_of, resolve_config
 from bt.runs.fingerprint import canonical_json
 
 _KIND = "gate"
@@ -209,9 +217,11 @@ def run_gate(
 ) -> GateRun:
     """Run the whole validation plan within its stated bound and return the evaluated gate."""
     # steps 1-3: nothing below reads data until these pass
-    check_research_access(plan.walk_start, plan.walk_end, access)
-    check_research_access(config.run.start, config.run.end, access)
-    check_research_access(config.run.start, plan.walk_end, access)
+    splits = Splits.from_config(config)
+    check_research_access(plan.walk_start, plan.walk_end, access, splits=splits)
+    check_research_access(config.run.start, config.run.end, access, splits=splits)
+    check_research_access(config.run.start, plan.walk_end, access, splits=splits)
+    regime_defs = regimes_of(config)
     folds = walk_forward_folds(plan.walk_start, plan.walk_end, plan.train_months, plan.test_months)
     base = resolve_config(config)
     chosen = grid_index(grid, base)
@@ -220,6 +230,7 @@ def run_gate(
     n_folds = len(folds)
     n_expected = plan_runs(grid.size, n_folds, len(GATE_SCENARIOS))
     check_budget(n_expected, max_runs)
+    check_slice_coverage(config, access, data_dir)
     started_at = _utcnow()
     tf = base.run.timeframe
 
@@ -272,7 +283,9 @@ def run_gate(
     regime_sim = run_jobs([SimJob(regime_cfg, access=access)], data_dir=data_dir, workers=workers)[
         0
     ]
-    regimes = regime_table(regime_sim.ts, regime_sim.equity_pre_tax, regime_sim.equity_after_tax)
+    regimes = regime_table(
+        regime_sim.ts, regime_sim.equity_pre_tax, regime_sim.equity_after_tax, regime_defs
+    )
 
     # step 8: deflated Sharpe of the fixed config, after-tax
     n_trials = prior_trials + grid.size

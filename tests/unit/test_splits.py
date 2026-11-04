@@ -7,12 +7,15 @@ from hypothesis import strategies as st
 
 from bt.core.errors import ConfigError, DataSplitError, ResearchError
 from bt.research.splits import (
+    DEFAULT_SPLITS,
     REGIMES,
     VALIDATION_END,
+    Splits,
     add_months,
     check_research_access,
     check_window,
     dataset_of,
+    splits_lines,
     walk_forward_folds,
 )
 
@@ -140,3 +143,57 @@ def test_fold_properties(start: date, train: int, test: int, span: int) -> None:
         assert f.test_start <= f.test_end <= end
     for a, b in pairwise(folds):
         assert b.test_start == a.test_end + one
+
+
+CUSTOM = Splits(D(2020, 12, 31), D(2021, 12, 31))
+
+
+def test_default_splits_are_todays_constants() -> None:
+    assert Splits(D(2023, 12, 31), D(2025, 12, 31)) == DEFAULT_SPLITS
+    assert DEFAULT_SPLITS.validation_start == D(2024, 1, 1)
+    assert DEFAULT_SPLITS.holdout_start == D(2026, 1, 1)
+    assert DEFAULT_SPLITS.is_default
+    assert dataset_of(D(2026, 1, 1)) == "holdout"
+    assert dataset_of(D(2026, 1, 1), splits=DEFAULT_SPLITS) == "holdout"
+
+
+@pytest.mark.parametrize(
+    ("design_end", "validation_end"),
+    [(D(2021, 12, 31), D(2021, 12, 31)), (D(2022, 1, 1), D(2021, 12, 31))],
+)
+def test_splits_need_design_before_validation(design_end: date, validation_end: date) -> None:
+    with pytest.raises(ConfigError):
+        Splits(design_end, validation_end)
+
+
+def test_dataset_of_custom_splits() -> None:
+    assert dataset_of(D(2020, 12, 31), splits=CUSTOM) == "design"
+    assert dataset_of(D(2021, 1, 1), splits=CUSTOM) == "validation"
+    assert dataset_of(D(2021, 12, 31), splits=CUSTOM) == "validation"
+    assert dataset_of(D(2022, 1, 1), splits=CUSTOM) == "holdout"
+    assert dataset_of(D(2022, 1, 1)) == "design"  # the defaults still apply without splits
+
+
+def test_check_window_custom_splits_boundaries() -> None:
+    check_window(S, D(2020, 12, 31), "design", splits=CUSTOM)
+    with pytest.raises(DataSplitError):
+        check_window(S, D(2021, 1, 1), "design", splits=CUSTOM)
+    check_window(S, D(2021, 12, 31), "validation", splits=CUSTOM)
+    with pytest.raises(DataSplitError, match="holdout"):
+        check_window(S, D(2022, 1, 1), "validation", splits=CUSTOM)
+    check_window(S, D(2022, 1, 1), "holdout", splits=CUSTOM)
+    with pytest.raises(DataSplitError):
+        check_research_access(S, D(2022, 1, 1), "validation", splits=CUSTOM)
+    with pytest.raises(DataSplitError):
+        check_research_access(S, D(2021, 12, 31), "holdout", splits=CUSTOM)  # pyright: ignore[reportArgumentType]
+
+
+def test_splits_lines_default_and_custom() -> None:
+    (line,) = splits_lines(DEFAULT_SPLITS)
+    assert line == (
+        "splits (default): design to 2023-12-31, validation to 2025-12-31, holdout from 2026-01-01"
+    )
+    custom = splits_lines(CUSTOM)
+    assert custom[0].startswith("splits (custom): design to 2020-12-31, validation to 2021-12-31")
+    assert "holdout from 2022-01-01" in custom[0]
+    assert "declared by the user" in custom[1]

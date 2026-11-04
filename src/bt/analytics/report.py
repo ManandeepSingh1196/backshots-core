@@ -13,6 +13,7 @@ import polars as pl
 
 from bt.analytics.metrics import yearly_returns
 from bt.data.validate import TIMEFRAME_DELTA
+from bt.research.splits import Splits, splits_lines
 from bt.runs.config import RunConfig
 from bt.runs.meta import RunMeta
 
@@ -145,6 +146,8 @@ def _header(
             "liquidation at bar extremes of trade prices",
             width,
         )
+    for line in splits_lines(Splits.from_config(config)):
+        out += _wrap(line, width)
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
     for note in meta.data_notes:

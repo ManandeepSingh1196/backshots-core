@@ -64,7 +64,14 @@ ENTRIES: dict[str, Entry] = {
 }
 NO_DEFAULT_ACCESS = {"run_gate"}
 # take a RunConfig but never read market data: pure grid and key maths, and the research-dir writer
-NO_DATA_ACCESS = {"grid_index", "research_hash", "write_research", "expand_grid"}
+# check_slice_coverage reads only the catalog manifest, never a bar
+NO_DATA_ACCESS = {
+    "grid_index",
+    "research_hash",
+    "write_research",
+    "expand_grid",
+    "check_slice_coverage",
+}
 
 
 def cfg(start: str, end: str) -> RunConfig:
@@ -248,3 +255,50 @@ def test_run_holdout_flag_passes_with_warning(tmp_path: Path) -> None:
         "WARNING: holdout is single-use per strategy version; "
         "record this run in docs/research-log.md" in res.output.replace("\n", "")
     )
+
+
+CUSTOM_SPLITS = [
+    "research.splits.design_end=2020-12-31",
+    "research.splits.validation_end=2021-12-31",
+]
+
+
+def custom_cfg(start: str, end: str) -> RunConfig:
+    return load_config(None, [*BASE, *CUSTOM_SPLITS, f"run.start={start}", f"run.end={end}"])
+
+
+@pytest.mark.parametrize("name", list(ENTRIES))
+@pytest.mark.parametrize("access", ["design", "validation", "holdout"])
+def test_custom_splits_guard_refuses_holdout_day(
+    name: str, access: str, tmp_path: Path, spies: list[str]
+) -> None:
+    # validation_end + 1 day is the first holdout day under the custom splits
+    with pytest.raises(DataSplitError):
+        ENTRIES[name](custom_cfg("2020-06-01", "2022-01-01"), tmp_path / "missing", access)
+    assert spies == []
+
+
+@pytest.mark.parametrize("name", list(ENTRIES))
+def test_custom_splits_design_access_stops_at_design_end(
+    name: str, tmp_path: Path, spies: list[str]
+) -> None:
+    with pytest.raises(DataSplitError):
+        ENTRIES[name](custom_cfg("2020-06-01", "2021-01-01"), tmp_path / "missing", "design")
+    assert spies == []
+
+
+def test_run_backtest_custom_splits_refuses_before_reading(
+    tmp_path: Path, spies: list[str]
+) -> None:
+    from bt.engine.backtest import run_backtest
+
+    with pytest.raises(DataSplitError):
+        run_backtest(custom_cfg("2021-01-01", "2022-01-01"), data_dir=tmp_path / "missing")
+    assert spies == []
+
+
+def test_default_guard_unchanged_for_custom_config_fields(tmp_path: Path, spies: list[str]) -> None:
+    # a window the custom splits would allow but the defaults hold in the design set
+    with pytest.raises(DataSplitError):
+        ENTRIES["simulate"](cfg("2023-01-01", "2024-01-01"), tmp_path / "missing", "design")
+    assert spies == []

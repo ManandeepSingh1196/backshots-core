@@ -10,7 +10,7 @@ from rich.markup import escape
 from bt.analytics.report import WARNING_PREFIX, render_report
 from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
 from bt.engine.backtest import run_backtest
-from bt.research.splits import check_window
+from bt.research.splits import Splits, check_window
 from bt.runs.config import RunConfig, load_config, resolve_config
 from bt.runs.fingerprint import canonical_json
 from bt.runs.reader import read_run, resolve_run_ref
@@ -89,7 +89,12 @@ def run_cmd(
     except BtError as e:
         raise _fail(console, e, _EXIT_FAILED) from e
     try:
-        check_window(cfg.run.start, cfg.run.end, "holdout" if holdout else "validation")
+        check_window(
+            cfg.run.start,
+            cfg.run.end,
+            "holdout" if holdout else "validation",
+            splits=Splits.from_config(cfg),
+        )
     except (ConfigError, DataSplitError) as e:
         raise _fail(console, e, _EXIT_USAGE) from e
     if holdout:

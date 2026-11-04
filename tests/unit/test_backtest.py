@@ -628,8 +628,8 @@ def test_hash8_unchanged_without_data_source(tmp_path: Path) -> None:
 
     res = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path)
     meta = read_run(res.run_dir).meta
-    assert meta.hash8 == "132f81be"  # re-pinned in T085: engine.signal_delay_bars joined the config
-    assert meta.config_sha256 == "427585f5806b21443e9328c32d5db90f9554b78ca46fac7efd0585052a03d625"
+    assert meta.hash8 == "9cc61ab6"  # re-pinned in T086: the [research] table joined config.toml
+    assert meta.config_sha256 == "33d22f6ca992bc726e460d8dcda46acf34a478b415b1537e0490aac65e304b96"
     assert "data" not in (res.run_dir / "config.toml").read_text()
 
 
@@ -654,7 +654,9 @@ def test_data_source_reads_only_that_source(tmp_path: Path) -> None:
     assert data.metrics["final_equity_usdt_pre_tax"] == pytest.approx(
         base.metrics["final_equity_usdt_pre_tax"], abs=TOL
     )
-    assert data.meta.hash8 != "132f81be"  # data.source is part of the config hash
+    assert (
+        data.meta.hash8 != read_run(base.run_dir).meta.hash8
+    )  # data.source is part of the config hash
     assert data.meta.data_sha256 != read_run(base.run_dir).meta.data_sha256  # paths differ
 
 

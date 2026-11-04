@@ -30,7 +30,7 @@ from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps, SlippageModel
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
-from bt.research.splits import check_window
+from bt.research.splits import Splits, check_window
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import (
     DataFingerprint,
@@ -248,7 +248,12 @@ def run_backtest(
     The window is checked against the data split before any data is read: it may not reach the
     holdout set unless `allow_holdout` is True."""
     cfg = resolve_config(config)
-    check_window(cfg.run.start, cfg.run.end, "holdout" if allow_holdout else "validation")
+    check_window(
+        cfg.run.start,
+        cfg.run.end,
+        "holdout" if allow_holdout else "validation",
+        splits=Splits.from_config(cfg),
+    )
     if cfg.costs.tax.model != "none" and cfg.universe.kind == "perp":
         raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
 
@@ -353,6 +358,7 @@ def run_backtest(
         liquidated=result.liquidated,
         strategy_files=strategy_file_entries(_meta_files(cfg)),
         data_notes=_derived_volume_note(catalog, fp),
+        splits=Splits.from_config(cfg),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(

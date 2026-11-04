@@ -9,7 +9,7 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Final, cast, get_args
 
@@ -263,6 +263,25 @@ class Catalog:
         except (KeyError, TypeError, ValueError, OSError) as e:
             raise DataError(f"cannot parse manifest {path}: {e!r}") from e
         return {e.path: e for e in entries}
+
+    def date_range(
+        self, market: Market, timeframe: Timeframe, symbols: Sequence[str]
+    ) -> tuple[date, date] | None:
+        """UTC dates of the first and last bar stored for `symbols`; None if none is stored."""
+        manifest = self.manifest()
+        entries = [
+            e
+            for s in symbols
+            if (
+                e := manifest.get(
+                    self.klines_path(market, timeframe, s).relative_to(self._root).as_posix()
+                )
+            )
+            is not None
+        ]
+        if not entries:
+            return None
+        return min(e.first_ts for e in entries).date(), max(e.last_ts for e in entries).date()
 
     def write_klines(
         self,
