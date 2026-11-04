@@ -10,11 +10,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import bt.research
-from bt.core.errors import ResearchError
+from bt.core.errors import ConfigError, ResearchError
 from bt.research.gate import (
-    GATE_TAX_MODELS,
     GATE_THRESHOLDS,
-    GATE_THRESHOLDS_CONFIRMED,
     GateEvidence,
     GateResult,
     GateThresholds,
@@ -67,17 +65,52 @@ def _no_tax(**kw: object) -> GateEvidence:
     return replace(E, tax_model="none", **kw)  # type: ignore[arg-type]
 
 
-def test_never_pass_without_tax() -> None:
-    for ev in (
-        _no_tax(),
-        _no_tax(oos_sharpe=_m(99.0, 99.0)),
-        _no_tax(oos_sharpe=Measure(1.0, 1.0)),
-    ):
-        r = evaluate_gate(ev)
-        s = _status(r)
-        assert all(v == "pending" for k, v in s.items() if k != "no_liquidation")
-        assert "pass" not in s.values()
-        assert r.verdict == "pending"
+def test_tax_none_is_judged_not_pending() -> None:
+    # The pending rule was India-specific; under none after-tax == pre-tax and items are judged.
+    good = evaluate_gate(_no_tax(**_same(oos_sharpe=1.0)))
+    assert _status(good)["oos_sharpe"] == "pass"
+    assert good.verdict == "pass"
+    bad = evaluate_gate(_no_tax(**_same(oos_sharpe=0.5)))
+    assert _status(bad)["oos_sharpe"] == "fail"
+    assert bad.verdict == "fail"
+
+
+def _same(oos_sharpe: float) -> dict[str, Measure]:
+    return {"oos_sharpe": Measure(oos_sharpe, oos_sharpe)}
+
+
+def test_none_sharpe_boundary_inclusive() -> None:
+    at = evaluate_gate(_no_tax(**_same(0.80)))
+    below = evaluate_gate(_no_tax(**_same(0.7999)))
+    assert _status(at)["oos_sharpe"] == "pass"
+    assert _status(below)["oos_sharpe"] == "fail"
+
+
+def test_custom_thresholds_flip_item() -> None:
+    ev = replace(E, oos_sharpe=_m(0.6))
+    assert _status(evaluate_gate(ev))["oos_sharpe"] == "fail"
+    r = evaluate_gate(ev, GateThresholds(min_oos_sharpe=0.5))
+    assert _status(r)["oos_sharpe"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"min_positive_regimes": 5, "n_regimes": 4},
+        {"min_positive_regimes": -1},
+        {"max_oos_drawdown": 0.0},
+        {"max_oos_drawdown": 1.01},
+        {"stability_tolerance": -0.1},
+        {"n_regimes": 0, "min_positive_regimes": 0},
+        {"max_btc_correlation": 1.1},
+        {"max_btc_correlation": -1.1},
+        {"min_oos_sharpe": NAN},
+        {"min_stress_sharpe": math.inf},
+    ],
+)
+def test_bad_thresholds_raise(kw: dict[str, float]) -> None:
+    with pytest.raises(ConfigError):
+        GateThresholds(**kw)  # type: ignore[arg-type]
 
 
 _f = st.floats(allow_nan=True, allow_infinity=True)
@@ -95,7 +128,7 @@ _meas = st.builds(Measure, _f, _f)
     regs=st.tuples(_meas, _meas, _meas, _meas),
     n_perp=st.integers(0, 10),
 )
-def test_hypothesis_no_tax_pending(
+def test_hypothesis_verdict_is_pass_or_fail(
     oos: Measure,
     dd: Measure,
     sel: Measure,
@@ -108,17 +141,16 @@ def test_hypothesis_no_tax_pending(
 ) -> None:
     ev = GateEvidence("none", 10, n_perp, 0, oos, dd, sel, stress, btc, corr, stab, regs)
     r = evaluate_gate(ev)
-    assert r.verdict == "pending"
+    assert r.verdict in {"pass", "fail"}
+    assert r.verdict == ("fail" if any(i.status == "fail" for i in r.items) else "pass")
     for i in r.items[1:]:
-        assert i.status == "pending"
-        assert isinstance(i.pre_tax_ok, bool)
+        assert i.status in {"pass", "fail"}
 
 
-@pytest.mark.parametrize("model", ["India_VDA", "", "flat"])
-def test_bad_tax_model_raises(model: str) -> None:
-    with pytest.raises(ResearchError):
-        evaluate_gate(replace(E, tax_model=model))
-    assert GATE_TAX_MODELS == ("india_vda",)
+@pytest.mark.parametrize("model", ["India_VDA", "", "flat", "my_plugin"])
+def test_any_tax_model_accepted(model: str) -> None:
+    r = evaluate_gate(replace(E, tax_model=model))
+    assert r.verdict == "pass"
 
 
 @pytest.mark.parametrize("tax", ["none", "india_vda"])
@@ -127,16 +159,6 @@ def test_selection_sharpe_ignored(tax: str, sel: float) -> None:
     base = evaluate_gate(replace(E, tax_model=tax))
     other = evaluate_gate(replace(E, tax_model=tax, selection_sharpe=Measure(sel, sel)))
     assert base == other
-
-
-def test_pending_carries_reading() -> None:
-    lo = evaluate_gate(_no_tax(oos_sharpe=Measure(0.5, 5.0))).items[1]
-    assert lo.value == pytest.approx(0.5, abs=1e-12)
-    assert lo.pre_tax_ok is False
-    assert lo.status == "pending"
-    hi = evaluate_gate(_no_tax(oos_sharpe=Measure(1.2, 0.0))).items[1]
-    assert hi.value == pytest.approx(1.2, abs=1e-12)
-    assert hi.pre_tax_ok is True
 
 
 def test_exact_boundaries_pass() -> None:
@@ -209,12 +231,6 @@ def test_perp_runs_pass_and_scope() -> None:
     assert r.scope == "spot and perps"
 
 
-def test_fail_beats_pending() -> None:
-    r = evaluate_gate(_no_tax(n_liquidated_runs=1))
-    assert r.verdict == "fail"
-    assert _status(r)["oos_sharpe"] == "pending"
-
-
 def test_bad_shapes_raise() -> None:
     with pytest.raises(ResearchError):
         evaluate_gate(replace(E, regime_returns=_regimes(0.1, 0.1, 0.1)))
@@ -266,4 +282,3 @@ def test_default_thresholds() -> None:
     t = GATE_THRESHOLDS
     assert t == GateThresholds(0.8, 0.35, 0.4, 0.5, 0.30, 3, 4)
     assert math.isclose(t.stability_tolerance, 0.30, abs_tol=1e-12)
-    assert GATE_THRESHOLDS_CONFIRMED is True

@@ -20,6 +20,7 @@ from bt.research.gate import (
     GateEvidence,
     GateItem,
     GateResult,
+    GateThresholds,
     Measure,
     evaluate_gate,
 )
@@ -77,7 +78,8 @@ class GateRun:
     """Everything a gate run produced.
 
     Invariants: frozen; run_dir is None only on a draft and a returned result always has an
-    existing directory; oos_costs is fixed.costs; result judges only the fixed config.
+    existing directory; oos_costs is fixed.costs; result judges only the fixed config, under
+    the thresholds recorded here.
     """
 
     run_dir: Path | None
@@ -94,6 +96,7 @@ class GateRun:
     oos_costs: Mapping[str, float]
     n_trials: int
     any_killed: bool
+    thresholds: GateThresholds = GATE_THRESHOLDS
 
 
 def plan_runs(n_configs: int, n_folds: int, n_scenarios: int) -> int:
@@ -136,7 +139,6 @@ def _items_frame(items: Sequence[GateItem]) -> pl.DataFrame:
             "status": pl.Series("status", [i.status for i in items], dtype=pl.String),
             "value": pl.Series("value", [i.value for i in items], dtype=pl.Float64),
             "threshold": pl.Series("threshold", [i.threshold for i in items], dtype=pl.String),
-            "pre_tax_ok": pl.Series("pre_tax_ok", [i.pre_tax_ok for i in items], dtype=pl.Boolean),
             "note": pl.Series("note", [i.note for i in items], dtype=pl.String),
         }
     )
@@ -150,7 +152,6 @@ def _summary(run: GateRun, plan: GatePlan, prior_trials: int, grid: ParamGrid) -
             "status": i.status,
             "value": _json_float(i.value),
             "threshold": i.threshold,
-            "pre_tax_ok": i.pre_tax_ok,
         }
         for i in run.result.items
     ]
@@ -200,6 +201,7 @@ def run_gate(
     prior_trials: int,
     access: ResearchAccess,
     plan: GatePlan = GatePlan(),  # noqa: B008 - frozen
+    thresholds: GateThresholds = GATE_THRESHOLDS,
     data_dir: Path = Path("data"),
     research_dir: Path = Path("runs/research"),
     workers: int = 1,
@@ -242,7 +244,7 @@ def run_gate(
     )
     pre_scores = [_score(r, "sharpe_pre_tax") for r in sweep]
     post_scores = [_score(r, "sharpe_after_tax") for r in sweep]
-    tol = GATE_THRESHOLDS.stability_tolerance
+    tol = thresholds.stability_tolerance
     stab_pre = stability_check(grid, pre_scores, chosen, tol)
     stab_post = stability_check(grid, post_scores, chosen, tol)
 
@@ -312,7 +314,7 @@ def run_gate(
         stability_passed=Measure(float(stab_pre.passed), float(stab_post.passed)),
         regime_returns=tuple(Measure(r.return_pre_tax, r.return_after_tax) for r in regimes),
     )
-    result = evaluate_gate(evidence)
+    result = evaluate_gate(evidence, thresholds)
     draft = GateRun(
         run_dir=None,
         access=access,
@@ -320,7 +322,7 @@ def run_gate(
         evidence=evidence,
         result=result,
         deflated=dsr,
-        stability=stab_pre if evidence.tax_model == "none" else stab_post,
+        stability=stab_post,
         walkforward=wf,
         fixed=fixed,
         stressed=stressed,
@@ -328,6 +330,7 @@ def run_gate(
         oos_costs=fixed.costs,
         n_trials=n_trials,
         any_killed=n_killed > 0,
+        thresholds=thresholds,
     )
     axes: list[JsonValue] = [[name, list(values)] for name, values in grid.axes]
     key: JsonValue = {

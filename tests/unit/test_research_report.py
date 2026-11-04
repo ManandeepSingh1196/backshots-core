@@ -1,6 +1,7 @@
 """Research report renderers on hand-built fixtures (ticket T062); no engine runs."""
 
 import math
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -13,9 +14,8 @@ from bt.research.curves import RegimeRow
 from bt.research.deflated import DeflatedSharpe
 from bt.research.gate import (
     GateEvidence,
-    GateItem,
-    GateItemId,
     GateResult,
+    GateThresholds,
     Measure,
     evaluate_gate,
 )
@@ -130,6 +130,8 @@ def meas(pre: float, post: float) -> Measure:
 
 
 def evidence(tax: str, pre: float = 1.11, post: float = SENTINEL) -> GateEvidence:
+    if tax == "none":
+        post = pre  # by construction: with no tax model after-tax equals pre-tax
     return GateEvidence(
         tax_model=tax,
         n_runs=30,
@@ -223,46 +225,43 @@ def test_tax_none_prints_pending_never_the_after_tax_sentinel() -> None:
     assert "777.00%" not in wf_text
 
 
-def test_gate_tax_none_is_pending_not_a_pass() -> None:
-    text = render_gate(gate_run("none"))
-    lines = text.splitlines()
+def _gate_lines(tax: str, **kw: object) -> list[str]:
+    return render_gate(gate_run(tax, **kw)).splitlines()  # type: ignore[arg-type]
+
+
+def test_gate_tax_none_is_judged_and_flagged_on_the_verdict_line() -> None:
+    lines = _gate_lines("none")
     items = [ln for ln in lines if ln[:2] in {f"{i}." for i in range(1, 8)}]
     assert len(items) == 7
-    assert all("PASS" not in ln for ln in items)
-    assert "Verdict: PENDING" in lines
-    assert "This is not a pass." in lines
+    assert all("PENDING" not in ln for ln in items)
+    verdict = [ln for ln in lines if ln.startswith("Verdict:")]
+    assert len(verdict) == 1
+    assert "tax model: none" in verdict[0]
+    assert "not modelled; after-tax = pre-tax" in verdict[0]
     assert "N/A" in items[0]
     assert "scope: spot only" in lines
-    assert all("PENDING" in ln for ln in items[1:])
+    assert "This is not a pass." not in lines
 
 
-def test_gate_prints_thresholds_unconfirmed_line_when_unconfirmed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(report_mod, "GATE_THRESHOLDS_CONFIRMED", False)
-    assert "Thresholds are unconfirmed" in render_gate(gate_run())
+def test_gate_other_tax_model_name_on_verdict_line() -> None:
+    run = replace(gate_run("india_vda"), tax_model="my_plugin")
+    lines = render_gate(run).splitlines()
+    verdict = next(ln for ln in lines if ln.startswith("Verdict:"))
+    assert "tax model: my_plugin" in verdict
+    assert "not modelled" not in verdict
 
 
-def test_gate_thresholds_line_absent_by_default() -> None:
-    assert "Thresholds are unconfirmed" not in render_gate(gate_run())
+def test_gate_no_unconfirmed_line_and_defaults_header() -> None:
+    text = render_gate(gate_run())
+    assert "unconfirmed" not in text.lower()
+    assert "gate thresholds: defaults" in text.splitlines()
+    assert "gate thresholds: custom" not in text
 
 
-def test_gate_counts_pending_items_missing_on_pre_tax() -> None:
-    def item(i: GateItemId, ok: bool) -> GateItem:
-        return GateItem(i, "pending", 0.1, ">= 0.80", ok, "pre-tax reading")
-
-    items = (
-        GateItem("no_liquidation", "n/a", 0.0, "== 0", None, "spot"),
-        item("oos_sharpe", False),
-        item("oos_max_drawdown", True),
-        item("stress_sharpe", False),
-        item("btc_relative", True),
-        item("stability", True),
-        item("regimes", True),
-    )
-    result = GateResult(items, "pending", "spot only")
-    text = render_gate(gate_run(result=result))
-    assert "2 pending item(s) already miss on pre-tax numbers" in text
+def test_gate_custom_thresholds_header() -> None:
+    custom = GateThresholds(min_oos_sharpe=0.5)
+    run = replace(gate_run(), thresholds=custom)
+    assert "gate thresholds: custom" in render_gate(run).splitlines()
 
 
 def test_gate_india_vda_uses_after_tax_numbers() -> None:
@@ -288,7 +287,7 @@ def test_gate_india_vda_uses_after_tax_numbers() -> None:
     assert "value 1.234" in sharpe
     assert "FAIL" in dd
     assert "value 0.500" in dd
-    assert "Verdict: FAIL" in lines
+    assert any(ln.startswith("Verdict: FAIL") for ln in lines)
     assert TAX_PENDING not in text
     assert "Verdict: PENDING" not in text
 
