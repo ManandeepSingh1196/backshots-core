@@ -16,6 +16,7 @@ from bt.research.store import VOLATILE_FILES
 from bt.research.stress import SCENARIOS, get_scenario, run_stress, stress_folds
 from bt.runs.config import RunConfig, load_config, resolve_config
 from tests.golden.test_golden_run import golden_config
+from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
 
@@ -74,6 +75,7 @@ def test_workers_parity(tmp_path: Path) -> None:
         None,
         [
             "run.strategy=ma_cross",
+            f'run.strategies=["{EXAMPLES_SOURCE}"]',
             "run.start=2023-01-01",
             "run.end=2023-12-31",
             'universe.symbols=["BTCUSDT"]',

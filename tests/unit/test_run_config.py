@@ -366,6 +366,7 @@ def test_special_values_round_trip(tmp_path: Path) -> None:
 
 GOLDEN = """[run]
 strategy = "cfgtest"
+strategies = []
 start = 2024-01-01
 end = 2024-01-05
 timeframe = "1d"

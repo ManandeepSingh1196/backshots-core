@@ -31,6 +31,7 @@ from bt.runs.config import NoTaxConfig, RunConfig, load_config
 from bt.runs.reader import read_run
 from bt.runs.writer import DETERMINISTIC_FILES
 from tests.support.buy_once import BuyOnce
+from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
 from tests.support.memory_feed import MemoryFeed
@@ -232,6 +233,7 @@ def test_india_vda_simulate_worker_parity() -> None:
             None,
             [
                 "run.strategy=ma_cross",
+                f'run.strategies=["{EXAMPLES_SOURCE}"]',
                 "run.start=2023-01-01",
                 "run.end=2023-12-31",
                 'universe.symbols=["BTCUSDT", "ETHUSDT"]',

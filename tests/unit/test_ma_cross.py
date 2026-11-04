@@ -14,7 +14,7 @@ from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.portfolio import Portfolio
 from bt.strategy.registry import build_params, get_strategy
-from strategies.ma_cross import MACross, MACrossParams
+from tests.support.examples import MACross, MACrossParams
 from tests.support.memory_feed import MemoryFeed
 
 TOL = 1e-9

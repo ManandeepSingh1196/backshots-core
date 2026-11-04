@@ -10,7 +10,15 @@ from bt.core.types import Instrument
 from bt.strategy import registry
 from bt.strategy.base import Intent, NoAction, Strategy
 from bt.strategy.context import Context
-from bt.strategy.registry import build_params, get_strategy, list_strategies, register
+from bt.strategy.registry import (
+    build_params,
+    get_strategy,
+    list_strategies,
+    load_strategy_sources,
+    loaded_strategy_files,
+    register,
+)
+from tests.support.examples import EXAMPLES_PREFIX
 
 
 class Hold(Strategy):
@@ -27,8 +35,10 @@ class Hold2(Hold):
 
 
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(registry, "_REGISTRY", {})
+    monkeypatch.setattr(registry, "_LOADED", {})
+    monkeypatch.chdir(tmp_path)
 
 
 def test_register_and_lookup() -> None:
@@ -41,8 +51,7 @@ def _list_no_discover() -> list[tuple[str, type[Strategy]]]:
     return sorted(registry._REGISTRY.items())  # pyright: ignore[reportPrivateUsage]
 
 
-def test_list_strategies_includes_registered(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(registry, "_discover", lambda: None)
+def test_list_strategies_includes_registered() -> None:
     register("hold")(Hold)
     assert list_strategies() == [("hold", Hold)]
 
@@ -88,17 +97,6 @@ def test_name_collision_and_reregister() -> None:
     assert {"hold": Hold} == registry._REGISTRY  # pyright: ignore[reportPrivateUsage]
 
 
-def _make_pkg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str]) -> None:
-    pkg = tmp_path / "strategies"
-    pkg.mkdir()
-    (pkg / "__init__.py").write_text("")
-    for name, body in files.items():
-        (pkg / name).write_text(textwrap.dedent(body))
-    monkeypatch.syspath_prepend(str(tmp_path))  # pyright: ignore[reportUnknownMemberType]
-    for m in [m for m in sys.modules if m == "strategies" or m.startswith("strategies.")]:
-        monkeypatch.delitem(sys.modules, m, raising=False)
-
-
 ALPHA = """
     from pydantic import BaseModel
     from bt.strategy.base import NoAction, Strategy
@@ -112,31 +110,6 @@ ALPHA = """
         def on_bar(self, ctx):
             return NoAction()
 """
-
-
-def test_discovery_skips_private(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _make_pkg(
-        tmp_path,
-        monkeypatch,
-        {"alpha.py": ALPHA, "_private.py": "raise RuntimeError('private imported')\n"},
-    )
-    assert get_strategy("alpha").__name__ == "Alpha"
-    assert [n for n, _ in list_strategies()] == ["alpha"]
-    assert "strategies._private" not in sys.modules
-
-
-def test_discovery_import_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _make_pkg(tmp_path, monkeypatch, {"broken.py": "raise RuntimeError('boom')\n"})
-    with pytest.raises(StrategyError, match=r"strategies\.broken"):
-        list_strategies()
-
-
-def test_discovery_missing_package(monkeypatch: pytest.MonkeyPatch) -> None:
-    for m in [m for m in sys.modules if m == "strategies" or m.startswith("strategies.")]:
-        monkeypatch.delitem(sys.modules, m, raising=False)
-    monkeypatch.setitem(sys.modules, "strategies", None)  # makes import raise ImportError
-    with pytest.raises(StrategyError, match="strategies"):
-        list_strategies()
 
 
 def test_get_strategy_missing() -> None:
@@ -161,36 +134,107 @@ def test_instrument_import_unused() -> None:
     assert Instrument is not None
 
 
-def test_discovery_nested_missing_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _make_pkg(tmp_path, monkeypatch, {})
-    (tmp_path / "strategies" / "__init__.py").write_text("import nonexistent_xyz\n")
-    with pytest.raises(StrategyError, match="nonexistent_xyz") as ei:
-        list_strategies()
-    assert "repo root" not in str(ei.value)
-
-
-def test_discovery_init_runtime_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _make_pkg(tmp_path, monkeypatch, {})
-    (tmp_path / "strategies" / "__init__.py").write_text('raise RuntimeError("bad init")\n')
-    with pytest.raises(StrategyError, match="bad init") as ei:
-        list_strategies()
-    assert isinstance(ei.value.__cause__, RuntimeError)
-    assert "repo root" not in str(ei.value)
-
-
-def test_discovery_missing_package_mentions_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
-    for m in [m for m in sys.modules if m == "strategies" or m.startswith("strategies.")]:
-        monkeypatch.delitem(sys.modules, m, raising=False)
-    monkeypatch.setitem(sys.modules, "strategies", None)
-    with pytest.raises(StrategyError, match="repo root"):
-        list_strategies()
-
-
 def test_leak_check_helper() -> None:
     from tests.conftest import leaked_strategies
 
     main_cls = type("Stray", (), {"__module__": "__main__"})
-    real_cls = type("BuyHold", (), {"__module__": "strategies.buy_hold"})
+    real_cls = type("BuyHold", (), {"__module__": f"{EXAMPLES_PREFIX}.buy_hold"})
     assert leaked_strategies({"stray": main_cls}) == ["stray"]
     assert leaked_strategies({"buy_hold": real_cls}) == []
     assert leaked_strategies({"test_buy_once": main_cls}) == []
+
+
+def _alpha(name: str = "alpha", cls: str = "Alpha") -> str:
+    return textwrap.dedent(ALPHA).replace('"alpha"', f'"{name}"').replace("Alpha", cls)
+
+
+def _dir(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
+    d = tmp_path / name
+    d.mkdir()
+    for fname, body in files.items():
+        (d / fname).write_text(body)
+    return d
+
+
+def test_directory_source_skips_private_and_keeps_sys_path(tmp_path: Path) -> None:
+    d = _dir(
+        tmp_path,
+        "user",
+        {"alpha.py": _alpha(), "_private.py": "raise RuntimeError('private imported')\n"},
+    )
+    before = list(sys.path)
+    assert [n for n, _ in list_strategies([str(d)])] == ["alpha"]
+    assert sys.path == before
+    assert not any(m.startswith("bt_user_") and m.endswith("._private") for m in sys.modules)
+
+
+def test_file_source(tmp_path: Path) -> None:
+    d = _dir(tmp_path, "user", {"alpha.py": _alpha(), "beta.py": _alpha("beta", "Beta")})
+    assert [n for n, _ in list_strategies([str(d / "alpha.py")])] == ["alpha"]
+
+
+def test_dotted_module_and_package_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _dir(tmp_path, "site", {})  # not the cwd, so the package name is not an existing dir
+    pkg = _dir(site, "mypkg_t079", {"__init__.py": "", "one.py": _alpha("one", "One")})
+    (pkg / "_hidden.py").write_text("raise RuntimeError('hidden')\n")
+    (site / "solo_t079.py").write_text(_alpha("solo", "Solo"))
+    monkeypatch.syspath_prepend(str(site))  # pyright: ignore[reportUnknownMemberType]
+    monkeypatch.delitem(sys.modules, "mypkg_t079", raising=False)
+    monkeypatch.delitem(sys.modules, "mypkg_t079.one", raising=False)
+    monkeypatch.delitem(sys.modules, "solo_t079", raising=False)
+    assert [n for n, _ in list_strategies(["solo_t079"])] == ["solo"]
+    assert [n for n, _ in list_strategies(["mypkg_t079"])] == ["one", "solo"]
+    modules = {m for m, _, _ in loaded_strategy_files(["mypkg_t079"])}
+    assert modules == {"mypkg_t079", "mypkg_t079.one"}
+
+
+def test_reload_is_noop_and_conflict_raises(tmp_path: Path) -> None:
+    d1 = _dir(tmp_path, "u1", {"alpha.py": _alpha()})
+    d2 = _dir(tmp_path, "u2", {"alpha.py": _alpha()})
+    load_strategy_sources([str(d1)])
+    load_strategy_sources([str(d1)])
+    assert [n for n, _ in list_strategies([str(d1)])] == ["alpha"]
+    with pytest.raises(StrategyError, match="alpha"):
+        load_strategy_sources([str(d2)])
+
+
+def test_missing_and_bad_sources(tmp_path: Path) -> None:
+    missing = tmp_path / "nowhere"
+    with pytest.raises(StrategyError, match="nowhere"):
+        load_strategy_sources([str(missing)])
+    with pytest.raises(StrategyError, match="not_a_module"):
+        load_strategy_sources(["not_a_module_t079"])
+    with pytest.raises(StrategyError, match="invalid strategy source"):
+        load_strategy_sources(["bad name!"])
+    load_strategy_sources([])  # no ./strategies and no importable package: no error
+
+
+def test_import_failure_names_file(tmp_path: Path) -> None:
+    d = _dir(tmp_path, "user", {"broken.py": "raise RuntimeError('boom')\n"})
+    with pytest.raises(StrategyError, match=r"broken\.py"):
+        load_strategy_sources([str(d)])
+
+
+def test_default_source_is_cwd_strategies_dir(tmp_path: Path) -> None:
+    _dir(tmp_path, "strategies", {"alpha.py": _alpha()})
+    assert [n for n, _ in list_strategies()] == ["alpha"]
+
+
+def test_get_strategy_loads_sources_on_miss(tmp_path: Path) -> None:
+    d = _dir(tmp_path, "user", {"alpha.py": _alpha()})
+    assert get_strategy("alpha", [str(d)]).__name__ == "Alpha"
+
+
+def test_hash_is_of_bytes_executed_not_current_bytes(tmp_path: Path) -> None:
+    import hashlib
+
+    from bt.runs.meta import strategy_file_entries
+
+    f = _dir(tmp_path, "user", {"alpha.py": _alpha()}) / "alpha.py"
+    original = f.read_bytes()
+    load_strategy_sources([str(f)])
+    f.write_text(f.read_text() + "\n# edited after import\n")
+    (entry,) = strategy_file_entries(loaded_strategy_files([str(f)]))
+    assert entry.sha256 == hashlib.sha256(original).hexdigest()
+    assert entry.sha256 != hashlib.sha256(f.read_bytes()).hexdigest()
+    assert entry.path == str(f.resolve())

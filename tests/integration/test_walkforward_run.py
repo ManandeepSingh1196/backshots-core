@@ -17,10 +17,12 @@ from bt.research.splits import walk_forward_folds
 from bt.research.store import VOLATILE_FILES
 from bt.research.walkforward import SELECTION_METRIC, run_walkforward, select_best
 from bt.runs.config import RunConfig, load_config
+from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 
 BASE = [
     "run.strategy=ma_cross",
+    f'run.strategies=["{EXAMPLES_SOURCE}"]',
     "run.start=2023-01-01",
     "run.end=2023-12-31",
     'universe.symbols=["BTCUSDT", "ETHUSDT"]',

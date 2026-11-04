@@ -38,10 +38,10 @@ from bt.runs.fingerprint import (
     window_coverage,
 )
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
-from bt.runs.meta import RunMeta, git_info, package_versions
+from bt.runs.meta import RunMeta, git_info, package_versions, strategy_file_entries
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
 from bt.strategy.base import Strategy
-from bt.strategy.registry import build_params, get_strategy
+from bt.strategy.registry import build_params, get_strategy, loaded_strategy_files
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +214,7 @@ def run_backtest(
         _check_perp_margin(insts, cfg.engine.perp_leverage)
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
-    strategy_cls = get_strategy(cfg.run.strategy)
+    strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
     warmup = strategy_cls(params, insts).warmup_bars()
 
@@ -306,6 +306,7 @@ def run_backtest(
         coverage=cov,
         killed_at=result.killed_at,
         liquidated=result.liquidated,
+        strategy_files=strategy_file_entries(loaded_strategy_files(cfg.run.strategies)),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(

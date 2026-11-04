@@ -207,7 +207,7 @@ def simulate(
     insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
-    strategy_cls = get_strategy(cfg.run.strategy)
+    strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
 
     def build_strategy() -> Strategy:

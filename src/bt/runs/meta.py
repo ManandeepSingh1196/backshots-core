@@ -20,6 +20,21 @@ _PACKAGES: Final = ("backshots", "numpy", "polars", "pyarrow", "pydantic")
 
 
 @dataclass(frozen=True, slots=True)
+class StrategyFile:
+    """A strategy file used by a run. Invariant: sha256 is lowercase hex of the file bytes."""
+
+    module: str
+    path: str
+    sha256: str
+
+
+def strategy_file_entries(files: tuple[tuple[str, str, str], ...]) -> tuple[StrategyFile, ...]:
+    """(module, path, sha256 taken at load) as StrategyFile entries, sorted by path."""
+    out = [StrategyFile(module=m, path=p, sha256=h) for m, p, h in files]
+    return tuple(sorted(out, key=lambda f: (f.path, f.module)))
+
+
+@dataclass(frozen=True, slots=True)
 class RunMeta:
     """Provenance of one run. Invariants: datetimes are UTC; finished_at >= started_at;
     hash8 is 8 lowercase hex chars; all hashes are lowercase hex; versions sorted by name."""
@@ -37,6 +52,7 @@ class RunMeta:
     coverage: tuple[SymbolCoverage, ...]
     killed_at: datetime | None
     liquidated: bool
+    strategy_files: tuple[StrategyFile, ...] = ()
 
     def __post_init__(self) -> None:
         started = ensure_utc(self.started_at, "started_at")
@@ -128,6 +144,9 @@ def meta_to_json(meta: RunMeta) -> str:
         ],
         "killed_at": _dt_json(meta.killed_at),
         "liquidated": meta.liquidated,
+        "strategy_files": [
+            {"module": f.module, "path": f.path, "sha256": f.sha256} for f in meta.strategy_files
+        ],
     }
     return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 
@@ -190,6 +209,15 @@ def _coverage(raw: object) -> SymbolCoverage:
     )
 
 
+def _strategy_file(raw: object) -> StrategyFile:
+    d = _obj(raw, "strategy_files entry")
+    return StrategyFile(
+        module=_str(d["module"], "module"),
+        path=_str(d["path"], "path"),
+        sha256=_str(d["sha256"], "sha256"),
+    )
+
+
 def meta_from_json(text: str) -> RunMeta:
     """Inverse of meta_to_json; any malformed input raises RunError."""
     try:
@@ -213,6 +241,9 @@ def meta_from_json(text: str) -> RunMeta:
             coverage=tuple(_coverage(c) for c in _list(d["coverage"], "coverage")),
             killed_at=_opt_dt(d["killed_at"], "killed_at"),
             liquidated=_bool(d["liquidated"], "liquidated"),
+            strategy_files=tuple(
+                _strategy_file(f) for f in _list(d.get("strategy_files", []), "strategy_files")
+            ),
         )
     except (KeyError, TypeError, ValueError, RecursionError, BtError) as exc:
         raise RunError(f"cannot parse meta.json: {exc!r}") from exc

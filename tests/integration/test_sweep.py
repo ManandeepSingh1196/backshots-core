@@ -17,10 +17,13 @@ from bt.research.store import VOLATILE_FILES
 from bt.research.sweep import run_sweep
 from bt.runs.config import RunConfig, load_config
 from bt.runs.fingerprint import canonical_json
+from bt.strategy import registry
+from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 
 BASE = [
     "run.strategy=ma_cross",
+    f'run.strategies=["{EXAMPLES_SOURCE}"]',
     "run.start=2023-01-01",
     "run.end=2023-12-31",
     'universe.symbols=["BTCUSDT", "ETHUSDT"]',
@@ -135,3 +138,35 @@ def test_run_jobs_failure_leaves_nothing(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(ConfigError):
         run_sweep(base(), GRID, data_dir=CROSSCHECK_DIR, research_dir=out)
     assert not out.exists() or list(out.iterdir()) == []
+
+
+def test_sweep_workers_run_user_strategy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registry, "_REGISTRY", dict(registry._REGISTRY))  # pyright: ignore[reportPrivateUsage]
+    d = tmp_path / "user"
+    d.mkdir()
+    (d / "t079_sweep.py").write_text(
+        "from bt.strategy.registry import register\n"
+        "from bt.strategy.base import NoAction, Strategy\n"
+        "from pydantic import BaseModel\n\n"
+        '@register("t079_sweep")\n'
+        "class T079Sweep(Strategy):\n"
+        "    class Params(BaseModel):\n"
+        "        fast: int = 5\n\n"
+        "    def on_bar(self, ctx):\n"
+        "        return NoAction()\n"
+    )
+    cfg = load_config(
+        None,
+        [
+            "run.strategy=t079_sweep",
+            f'run.strategies=["{d}"]',
+            "run.start=2023-01-01",
+            "run.end=2023-12-31",
+            'universe.symbols=["BTCUSDT"]',
+            "universe.kind=spot",
+        ],
+    )
+    grid = ParamGrid(axes=(("fast", (5, 8)),))
+    r = run_sweep(cfg, grid, data_dir=CROSSCHECK_DIR, research_dir=tmp_path / "r", workers=2)
+    assert len(r.results) == 2
+    assert [x.config.params["fast"] for x in r.results] == [5, 8]

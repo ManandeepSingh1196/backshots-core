@@ -74,6 +74,7 @@ class RunSection(BaseModel):
     model_config = _MODEL
 
     strategy: str
+    strategies: tuple[str, ...] = ()
     start: _Day
     end: _Day
     timeframe: Timeframe = "1d"
@@ -345,7 +346,7 @@ _PARAMS_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonV
 
 def resolve_config(config: RunConfig) -> RunConfig:
     """Canonical form: params filled from the strategy's defaults, symbols sorted."""
-    cls = get_strategy(config.run.strategy)
+    cls = get_strategy(config.run.strategy, config.run.strategies)
     dumped = build_params(cls, config.params).model_dump(mode="json")
     _check_json(dumped)
     try:
