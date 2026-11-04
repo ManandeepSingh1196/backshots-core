@@ -451,7 +451,7 @@ def test_india_vda_tax_block() -> None:
     assert "after-tax" in text
 
 
-def test_ramp_line_label_and_rupees() -> None:
+def test_ramp_line_label_and_amounts() -> None:
     text = render(vda_metrics(), config=tax_config())
     assert "fiat<->USDT ramp: assumed 1% each way, unverified" in text
     assert "2,210.10" in text
