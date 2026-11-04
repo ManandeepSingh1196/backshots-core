@@ -35,8 +35,9 @@ TEMPLATE = """
 strategy = "test_weights"
 start = 2024-01-01
 end = 2024-01-05
-initial_equity_inr = 85000
-inr_per_usdt = 85
+initial_equity = 1000
+report_currency = "INR"
+report_fx = 85
 
 [universe]
 symbols = ["{venue}"]

@@ -208,16 +208,16 @@ def test_compute_metrics_hand_built() -> None:
     m = compute_metrics(_result(), "1d", 1000.0, 85.0)
     exp = {
         "cost_fees_usdt": 1.5,
-        "cost_fees_inr": 127.5,
+        "cost_fees_report": 127.5,
         "cost_fees_frac": 0.0015,
-        "cost_slippage_inr": 42.5,
+        "cost_slippage_report": 42.5,
         "cost_total_usdt": 2.0,
-        "cost_total_inr": 170.0,
+        "cost_total_report": 170.0,
         "cost_funding_usdt": 0.0,
-        "cost_funding_inr": 0.0,
+        "cost_funding_report": 0.0,
         "cost_funding_frac": 0.0,
         "cost_tax_usdt": 0.0,
-        "cost_tax_inr": 0.0,
+        "cost_tax_report": 0.0,
         "cost_tax_frac": 0.0,
         "n_fills": 4.0,
         "n_buys": 2.0,
@@ -227,7 +227,7 @@ def test_compute_metrics_hand_built() -> None:
         "traded_notional_usdt": 430.0,
         "exposure_time": 0.5,
         "avg_gross_leverage": 0.25,
-        "final_equity_inr_after_tax": 85170.0,
+        "final_equity_report_after_tax": 85170.0,
         "n_orders": 3.0,
         "n_rejected": 1.0,
         "n_canceled": 1.0,
@@ -236,8 +236,8 @@ def test_compute_metrics_hand_built() -> None:
         "liquidated": 0.0,
         "n_bars": 4.0,
         "initial_equity_usdt": 1000.0,
-        "initial_equity_inr": 85000.0,
-        "inr_per_usdt": 85.0,
+        "initial_equity_report": 85000.0,
+        "report_fx": 85.0,
         "missing_bars": 0.0,
     }
     for k, v in exp.items():
@@ -271,30 +271,30 @@ _CURVE_FIELDS = [
     "max_drawdown_days",
     "calmar",
     "final_equity_usdt",
-    "final_equity_inr",
+    "final_equity_report",
 ]
 _EXPECTED_KEYS = (
     {f"{f}_{s}" for f in _CURVE_FIELDS for s in ("pre_tax", "after_tax")}
     | {
         f"{f}_{s}"
-        for f in ("rupees_out_inr", "return_after_ramp")
+        for f in ("fiat_out_report", "return_after_ramp")
         for s in ("pre_tax", "after_tax")
     }
     | {
         "tds_held_end_usdt",
-        "tds_held_end_inr",
+        "tds_held_end_report",
         "tax_effective_rate",
         "n_disposals",
         "n_loss_disposals",
         "ramp_on_frac",
         "ramp_off_frac",
-        "rupees_in_inr",
-        "cost_ramp_inr",
+        "fiat_in_report",
+        "cost_ramp_report",
     }
     | {
         "initial_equity_usdt",
-        "initial_equity_inr",
-        "inr_per_usdt",
+        "initial_equity_report",
+        "report_fx",
         "n_bars",
         "years",
         "missing_bars",
@@ -302,13 +302,13 @@ _EXPECTED_KEYS = (
     | {
         f"cost_{c}_{u}"
         for c in ("fees", "slippage", "funding", "tax", "total")
-        for u in ("usdt", "inr", "frac")
+        for u in ("usdt", "report", "frac")
     }
     | {"traded_notional_usdt", "turnover_annual", "exposure_time", "avg_gross_leverage"}
     | {"n_fills", "n_buys", "n_sells", "win_rate", "avg_trade_pnl_usdt"}
     | {"n_orders", "n_rejected", "n_canceled", "n_skipped"}
     | {"killed", "liquidated"}
-    | {"n_liquidations", "liquidation_loss_usdt", "liquidation_loss_inr", "missing_funding"}
+    | {"n_liquidations", "liquidation_loss_usdt", "liquidation_loss_report", "missing_funding"}
     | {
         "benchmark_total_return",
         "benchmark_cagr",
@@ -439,7 +439,7 @@ def test_liquidation_without_sell() -> None:
     assert m["win_rate"] == pytest.approx(0.0, abs=1e-12)
     assert m["n_liquidations"] == 1.0
     assert m["liquidation_loss_usdt"] == pytest.approx(499.5, abs=1e-9)
-    assert m["liquidation_loss_inr"] == pytest.approx(42457.5, abs=1e-6)
+    assert m["liquidation_loss_report"] == pytest.approx(42457.5, abs=1e-6)
     assert m["cost_total_usdt"] == pytest.approx(0.0, abs=1e-12)  # a loss, not a cost
     assert m["missing_funding"] == 0.0
 
@@ -485,16 +485,16 @@ def _tax_result(tds: float = 0.0, eq: float = 1049.01) -> EngineResult:
 def test_ramp_hand_numbers() -> None:
     r = _result([1000.0, 1411.7647058823, 1411.7647058823])
     m = compute_metrics(r, "1d", 1176.4705882353, 85.0, ramp=RampFractions(0.01, 0.01))
-    assert m["initial_equity_inr"] == pytest.approx(100000.0, abs=1e-6)
-    assert m["rupees_in_inr"] == pytest.approx(101010.10101, abs=1e-4)
-    assert m["rupees_out_inr_after_tax"] == pytest.approx(118800.0, abs=1e-4)
-    assert m["cost_ramp_inr"] == pytest.approx(2210.10101, abs=1e-4)
+    assert m["initial_equity_report"] == pytest.approx(100000.0, abs=1e-6)
+    assert m["fiat_in_report"] == pytest.approx(101010.10101, abs=1e-4)
+    assert m["fiat_out_report_after_tax"] == pytest.approx(118800.0, abs=1e-4)
+    assert m["cost_ramp_report"] == pytest.approx(2210.10101, abs=1e-4)
     assert m["return_after_ramp_after_tax"] == pytest.approx(0.17612, abs=1e-5)
     assert m["ramp_on_frac"] == 0.01
     z = compute_metrics(r, "1d", 1176.4705882353, 85.0)
-    assert z["rupees_in_inr"] == pytest.approx(100000.0, abs=1e-6)
-    assert z["rupees_out_inr_after_tax"] == pytest.approx(120000.0, abs=1e-4)
-    assert z["cost_ramp_inr"] == pytest.approx(0.0, abs=1e-6)
+    assert z["fiat_in_report"] == pytest.approx(100000.0, abs=1e-6)
+    assert z["fiat_out_report_after_tax"] == pytest.approx(120000.0, abs=1e-4)
+    assert z["cost_ramp_report"] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_after_tax_curve_adds_tds_and_shadow_is_pre_tax() -> None:
@@ -521,9 +521,9 @@ def test_tax_by_fiscal_year() -> None:
 def test_tax_keys() -> None:
     m = compute_metrics(_tax_result(tds=1.30), "1d", 1000.0, 85.0)
     assert m["cost_tax_usdt"] == pytest.approx(10.92, abs=1e-12)
-    assert m["cost_tax_inr"] == pytest.approx(928.20, abs=1e-9)
+    assert m["cost_tax_report"] == pytest.approx(928.20, abs=1e-9)
     assert m["tds_held_end_usdt"] == pytest.approx(1.30, abs=1e-12)
-    assert m["tds_held_end_inr"] == pytest.approx(110.5, abs=1e-9)
+    assert m["tds_held_end_report"] == pytest.approx(110.5, abs=1e-9)
     assert m["n_disposals"] == 2.0
     assert m["n_loss_disposals"] == 1.0
     assert m["tax_effective_rate"] == pytest.approx(0.312, abs=1e-12)
@@ -545,3 +545,13 @@ def test_tax_free_result_pre_tax_equals_after_tax() -> None:
     assert m["final_equity_usdt_pre_tax"] == m["final_equity_usdt_after_tax"]
     assert m["cost_tax_usdt"] == 0.0
     assert m["n_disposals"] == 0.0
+
+
+def test_report_values_are_quote_values_times_fx() -> None:
+    usd = compute_metrics(_result(), "1d", 1000.0, 1.0)
+    inr = compute_metrics(_result(), "1d", 1000.0, 85.0)
+    assert usd["final_equity_report_after_tax"] == pytest.approx(
+        usd["final_equity_usdt_after_tax"], abs=1e-9
+    )
+    assert inr["cost_total_report"] == pytest.approx(85.0 * inr["cost_total_usdt"], abs=1e-9)
+    assert inr["initial_equity_report"] == pytest.approx(85_000.0, abs=1e-9)

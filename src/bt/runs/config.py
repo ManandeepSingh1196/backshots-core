@@ -87,10 +87,30 @@ class RunSection(BaseModel):
     start: _Day
     end: _Day
     timeframe: Timeframe = "1d"
-    initial_equity_inr: Annotated[_Num, Field(gt=0)] = 100_000.0
-    inr_per_usdt: Annotated[_Num, Field(gt=0)] = 85.0
+    initial_equity: Annotated[_Num, Field(gt=0)] = 10_000.0
+    report_currency: str = "USDT"
+    report_fx: Annotated[_Num, Field(gt=0)] = 1.0
     close_at_end: _Bool = True
     seed: Annotated[_Int, Field(ge=0)] = 7
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_inr_keys(cls, data: object) -> object:
+        keys = cast("dict[str, object]", data) if isinstance(data, dict) else {}
+        old = sorted(k for k in ("initial_equity_inr", "inr_per_usdt") if k in keys)
+        if old:
+            raise ConfigError(
+                f"run.{', run.'.join(old)} removed: use run.initial_equity (quote "
+                "currency), run.report_currency and run.report_fx"
+            )
+        return cast("object", data)
+
+    @field_validator("report_currency")
+    @classmethod
+    def _check_report_currency(cls, v: str) -> str:
+        if not re.fullmatch(r"[A-Z]{3,5}", v):
+            raise ValueError("report_currency must match ^[A-Z]{3,5}$")
+        return v
 
     @field_validator("strategy")
     @classmethod
@@ -110,6 +130,8 @@ class RunSection(BaseModel):
     def _check_window(self) -> "RunSection":
         if self.start > self.end:
             raise ValueError(f"start {self.start} is after end {self.end}")
+        if self.report_currency == "USDT" and self.report_fx != 1.0:
+            raise ValueError("report_currency USDT is the quote currency: report_fx must be 1")
         return self
 
 
@@ -192,7 +214,7 @@ class PluginTaxConfig(BaseModel):
 
 
 class NoRampConfig(BaseModel):
-    """No rupee ramp cost. Invariants: frozen."""
+    """No fiat ramp cost. Invariants: frozen."""
 
     model_config = _MODEL
 
@@ -200,7 +222,7 @@ class NoRampConfig(BaseModel):
 
 
 class AssumedRampConfig(BaseModel):
-    """Assumed INR<->USDT ramp cost, reports only. Invariants: frozen; 0 <= on_bps, off_bps <
+    """Assumed fiat<->USDT ramp cost, reports only. Invariants: frozen; 0 <= on_bps, off_bps <
     10_000; label non-empty after strip."""
 
     model_config = _MODEL
@@ -208,7 +230,7 @@ class AssumedRampConfig(BaseModel):
     model: Literal["assumed"] = "assumed"
     on_bps: Annotated[_Num, Field(ge=0, lt=10_000)] = 100.0
     off_bps: Annotated[_Num, Field(ge=0, lt=10_000)] = 100.0
-    label: str = "INR<->USDT ramp: assumed 1% each way, unverified"
+    label: str = "fiat<->USDT ramp: assumed 1% each way, unverified"
 
     @field_validator("label")
     @classmethod

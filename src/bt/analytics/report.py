@@ -54,8 +54,10 @@ def _num(x: float, fmt: str) -> str:
     return format(x, fmt) if _fin(x) else _NA
 
 
-def _inr(x: float) -> str:
-    return f"₹{x:,.2f}" if _fin(x) else _NA
+def _money(x: float, currency: str = "") -> str:
+    if not _fin(x):
+        return _NA
+    return f"{x:,.2f} {currency}" if currency else f"{x:,.2f}"
 
 
 def _usdt(x: float) -> str:
@@ -124,8 +126,9 @@ def _header(
     )
     out += _wrap(f"universe {', '.join(config.universe.symbols)} ({config.universe.kind})", width)
     out += _wrap(
-        f"capital ₹{run.initial_equity_inr:,.2f} = {_usdt(metrics['initial_equity_usdt'])} USDT"
-        f" @ {run.inr_per_usdt:g} INR/USDT",
+        f"capital {_usdt(metrics['initial_equity_usdt'])} USDT"
+        f" = {_money(metrics['initial_equity_report'])} {run.report_currency}"
+        f" @ {run.report_fx:g} {run.report_currency}/USDT",
         width,
     )
     out += _wrap(
@@ -171,8 +174,8 @@ def _performance(config: RunConfig, m: Mapping[str, float], width: int) -> list[
             v = m[f"{key}_pre_tax" if untaxed and sfx == "after_tax" else f"{key}_{sfx}"]
             if fmt == "pct":
                 cells.append(_pct(v))
-            elif fmt == "inr":
-                cells.append(_inr(v))
+            elif fmt == "money":
+                cells.append(_money(v))
             else:
                 cells.append(_num(v, fmt))
         b = ""
@@ -189,7 +192,7 @@ def _performance(config: RunConfig, m: Mapping[str, float], width: int) -> list[
         row("Max drawdown", "max_drawdown", "pct", "max_drawdown"),
         row("Max DD length (days)", "max_drawdown_days", ".0f"),
         row("Calmar", "calmar", ".2f"),
-        row("Final equity ₹", "final_equity_inr", "inr"),
+        row(f"Final equity {config.run.report_currency}", "final_equity_report", "money"),
     ]
     out = ["Performance"]
     out += _table(["metric", "pre-tax", "after-tax", "BTC buy&hold"], rows)
@@ -210,28 +213,28 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
         ("Total", "total"),
     ):
         if k == "tax" and untaxed:  # no model: the cost is zero by definition
-            rows.append([label, _inr(0.0), _usdt(0.0), _pct(0.0, 3)])
+            rows.append([label, _money(0.0), _usdt(0.0), _pct(0.0, 3)])
             continue
         rows.append(
             [
                 label,
-                _inr(_g(m, f"cost_{k}_inr")),
+                _money(_g(m, f"cost_{k}_report")),
                 _usdt(_g(m, f"cost_{k}_usdt")),
                 _pct(_g(m, f"cost_{k}_frac"), 3),
             ]
         )
-    ramp_inr = _g(m, "cost_ramp_inr")
-    initial_inr = _g(m, "initial_equity_inr")
+    ramp_rep = _g(m, "cost_ramp_report")
+    initial_rep = _g(m, "initial_equity_report")
     rows.append(
         [
             "Ramp (not in total)",
-            _inr(ramp_inr),
-            _usdt(ramp_inr / config.run.inr_per_usdt),
-            _pct(ramp_inr / initial_inr, 3) if initial_inr > 0 else _NA,
+            _money(ramp_rep),
+            _usdt(ramp_rep / config.run.report_fx),
+            _pct(ramp_rep / initial_rep, 3) if initial_rep > 0 else _NA,
         ]
     )
     out = ["Costs"]
-    out += _table(["cost", "₹", "USDT", "% of initial"], rows)
+    out += _table(["cost", config.run.report_currency, "USDT", "% of initial"], rows)
     return out
 
 
@@ -245,7 +248,8 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     out = ["Tax"]
     if _untaxed(config):
         return [*out, TAX_NOT_MODELLED]
-    inr = config.run.inr_per_usdt
+    fx = config.run.report_fx
+    cur = config.run.report_currency
     india = config.costs.tax.model == "india_vda"
     by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
@@ -259,14 +263,14 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     for fy in sorted(by_fy, key=lambda k: (k is None, k or 0)):
         row = by_fy[fy]
         out.append(
-            f"{_fy_label(fy, india)}  tax {_inr(row.get('tax', math.nan) * inr)}"
-            f"  TDS withheld {_inr(row.get('tds_withheld', math.nan) * inr)}"
-            f"  TDS released (for this FY) {_inr(row.get('tds_released', math.nan) * inr)}"
+            f"{_fy_label(fy, india)}  tax {_money(row.get('tax', math.nan) * fx, cur)}"
+            f"  TDS withheld {_money(row.get('tds_withheld', math.nan) * fx, cur)}"
+            f"  TDS released (for this FY) {_money(row.get('tds_released', math.nan) * fx, cur)}"
         )
     if not india:
         return out
     out += _wrap(
-        f"TDS held at the end: {_inr(_g(m, 'tds_held_end_inr'))} "
+        f"TDS held at the end: {_money(_g(m, 'tds_held_end_report'), cur)} "
         f"({_usdt(_g(m, 'tds_held_end_usdt'))} USDT), counted in after-tax equity as a receivable",
         width,
     )
@@ -277,26 +281,28 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
 def _ramp_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
     ramp = config.costs.ramp
     untaxed = _untaxed(config)
+    cur = config.run.report_currency
     out = ["Ramp (reports only; not in the curves)"]
     out += _wrap(NO_RAMP_LINE if ramp.model == "none" else ramp.label, width)
     if ramp.model == "assumed":
         out.append(f"on {ramp.on_bps:g} bps, off {ramp.off_bps:g} bps")
     out.append(
-        f"ramp cost: {_inr(_g(m, 'cost_ramp_inr'))}  (rupees in {_inr(_g(m, 'rupees_in_inr'))})"
+        f"ramp cost: {_money(_g(m, 'cost_ramp_report'), cur)}"
+        f"  (amount in {_money(_g(m, 'fiat_in_report'), cur)})"
     )
 
     def cell(sfx: str, key: str, fmt: str) -> str:
         v = _g(m, f"{key}_pre_tax" if untaxed and sfx == "after_tax" else f"{key}_{sfx}")
-        return _inr(v) if fmt == "inr" else _pct(v)
+        return _money(v) if fmt == "money" else _pct(v)
 
     rows = [
         [
-            "Result before ramp (₹)",
-            *[cell(s, "final_equity_inr", "inr") for s in ("pre_tax", "after_tax")],
+            f"Result before ramp ({config.run.report_currency})",
+            *[cell(s, "final_equity_report", "money") for s in ("pre_tax", "after_tax")],
         ],
         [
-            "Result after ramp (₹)",
-            *[cell(s, "rupees_out_inr", "inr") for s in ("pre_tax", "after_tax")],
+            f"Result after ramp ({config.run.report_currency})",
+            *[cell(s, "fiat_out_report", "money") for s in ("pre_tax", "after_tax")],
         ],
         [
             "Return after ramp",
@@ -330,9 +336,15 @@ def _yearly(ts: list[datetime], pre: list[float], after: list[float]) -> list[st
     return ["Yearly returns", *_table(["year", "pre-tax", "after-tax"], rows)]
 
 
-def _chart(ts: list[datetime], curve_inr: list[float], width: int, untaxed: bool) -> list[str]:
-    out = ["Equity curve (pre-tax = after-tax, ₹)" if untaxed else "Equity curve (after tax, ₹)"]
-    chart = _ascii_equity(curve_inr, width)
+def _chart(
+    ts: list[datetime], curve_rep: list[float], width: int, untaxed: bool, currency: str
+) -> list[str]:
+    out = [
+        f"Equity curve (pre-tax = after-tax, {currency})"
+        if untaxed
+        else f"Equity curve (after tax, {currency})"
+    ]
+    chart = _ascii_equity(curve_rep, width)
     out += chart.split("\n")
     first, last = ts[0].strftime("%Y-%m-%d"), ts[-1].strftime("%Y-%m-%d")
     out.append((first + " " * max(width - len(first) - len(last), 1) + last).rstrip())
@@ -418,7 +430,7 @@ def render_report(
     ts: list[datetime] = equity["ts"].to_list()
     pre: list[float] = equity["equity_pre_tax"].to_list()
     after: list[float] = equity["equity_after_tax"].to_list()
-    inr = config.run.inr_per_usdt
+    fx = config.run.report_fx
     untaxed = _untaxed(config)
     sections = [
         _header(config, metrics, meta, width),
@@ -428,7 +440,13 @@ def render_report(
         _ramp_block(config, metrics, width),
         _activity(metrics, width),
         _yearly(ts, pre, pre if untaxed else after),
-        _chart(ts, [v * inr for v in (pre if untaxed else after)], width, untaxed),
+        _chart(
+            ts,
+            [v * fx for v in (pre if untaxed else after)],
+            width,
+            untaxed,
+            config.run.report_currency,
+        ),
         _warnings(config, metrics, ts, meta, width),
     ]
     lines: list[str] = []

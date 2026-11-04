@@ -332,7 +332,7 @@ def test_benchmark_curve_matches_run_window() -> None:
     assert out is not None
     ts, curve = out
     assert len(ts) == len(curve) == 306  # 2023-03-01 .. 2023-12-31
-    assert curve[0] == pytest.approx(cfg.run.initial_equity_inr / cfg.run.inr_per_usdt, rel=TOL)
+    assert curve[0] == pytest.approx(cfg.run.initial_equity, rel=TOL)
 
 
 def test_benchmark_curve_none_without_btc() -> None:

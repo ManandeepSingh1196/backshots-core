@@ -168,7 +168,7 @@ def test_pre_tax_pass_and_total_tax() -> None:
     assert pre.equity[-1].equity - after == pytest.approx(9.36, abs=TOL)
 
 
-def test_tax_paid_and_fiscal_year_table_in_usdt_and_rupees() -> None:
+def test_tax_paid_and_fiscal_year_table_in_usdt_and_report_currency() -> None:
     res, _ = _run(taxed=True)
     assert res.equity[-1].tax_paid == pytest.approx(9.36, abs=TOL)
     table = tax_by_fiscal_year(res.taxes)
