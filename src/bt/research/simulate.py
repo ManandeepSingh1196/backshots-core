@@ -153,9 +153,10 @@ def _bench_curve(
 def check_slice_coverage(config: RunConfig, access: ResearchAccess, data_dir: Path) -> None:
     """Raise ResearchError if the active splits leave the slice `access` uses without data.
 
-    The slice is the design set (up to design_end) or the validation set (the days after
-    design_end up to validation_end), judged by the catalog's first and last bar of the
-    universe. A catalog without the universe's data is left to the data errors that follow.
+    The slice is the design set (up to design_end) or, when the window reaches past design_end
+    under validation access, the validation set (the days after design_end up to
+    validation_end). Judged by the catalog's first and last bar of the universe. A catalog
+    without the universe's data is left to the data errors that follow.
     """
     splits = Splits.from_config(config)
     cfg = resolve_config(config)
@@ -167,7 +168,7 @@ def check_slice_coverage(config: RunConfig, access: ResearchAccess, data_dir: Pa
     if rng is None:
         return
     first, last = rng
-    if access == "design":
+    if access == "design" or cfg.run.end <= splits.design_end:  # the window stays in design
         name, lo, hi = "design", None, splits.design_end
         empty = first > hi
     else:
