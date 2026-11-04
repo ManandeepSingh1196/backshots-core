@@ -11,7 +11,6 @@ from pydantic import BaseModel
 from bt.analytics.metrics import BENCHMARK_KEYS
 from bt.analytics.report import (
     NO_RAMP_LINE,
-    PERP_TAX_PENDING,
     PRE_TAX_NOTE,
     SURVIVORSHIP_NOTE,
     TAX_NOTE,
@@ -484,15 +483,13 @@ def test_spot_tax_none_all_after_tax_cells_pending() -> None:
     assert "Tax: perps not modelled" not in text
 
 
-def test_perp_after_tax_pending_ca() -> None:
+def test_perp_tax_none_reads_like_spot_none() -> None:
     text = render(vda_metrics(), config=tax_config("none", "perp"))
-    assert PERP_TAX_PENDING == "pending (CA)"
-    assert "Tax: perps not modelled, pending CA advice" in text.splitlines()
+    assert "tax: none" in text.splitlines()
     for label in ("Total return", "Sharpe", "Final equity"):
         row = next(ln for ln in text.splitlines() if ln.startswith(label))
-        assert row.split("|")[2].strip() == PERP_TAX_PENDING
-    assert "Tax: " + PERP_TAX_PENDING in text
-    assert TAX_PENDING not in text
+        assert row.split("|")[2].strip() == TAX_PENDING
+    assert "CA" not in text.replace("CAGR", "")
 
 
 def test_zero_costs_print_zero_not_blank() -> None:
@@ -504,7 +501,7 @@ def test_zero_costs_print_zero_not_blank() -> None:
 def test_tax_row_kept_when_pending() -> None:
     for cfg, want in (
         (tax_config("none"), TAX_PENDING),
-        (tax_config("none", "perp"), PERP_TAX_PENDING),
+        (tax_config("none", "perp"), TAX_PENDING),
     ):
         text = render(vda_metrics(), config=cfg, width=80)
         row = next(ln for ln in text.splitlines() if ln.startswith("Tax "))

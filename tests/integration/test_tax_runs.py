@@ -187,7 +187,11 @@ def two_fy_config() -> RunConfig:
                     {"ZZZUSDT": 0.0},
                 ]
             },
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 0}, "tax": {"model": "india_vda"}},
+            "costs": {
+                "slippage": {"model": "fixed_bps", "bps": 0},
+                "tax": {"model": "india_vda"},
+                "ramp": {"model": "assumed"},
+            },
             "engine": {"gap_buffer": 0, "max_drawdown_kill": "off"},
         }
     )

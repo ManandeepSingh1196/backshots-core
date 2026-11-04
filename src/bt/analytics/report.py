@@ -20,8 +20,6 @@ SURVIVORSHIP_NOTE: Final = (
     "Survivorship bias: fixed universe of today's majors; dead coins excluded."
 )
 TAX_PENDING: Final = "pending (tax model none)"
-PERP_TAX_PENDING: Final = "pending (CA)"
-PERP_TAX_HEADER: Final = "Tax: perps not modelled, pending CA advice"
 PRE_TAX_NOTE: Final = (
     "Pre-tax = a separate run with tax off; it keeps more cash, so its trade sizes differ."
 )
@@ -38,7 +36,7 @@ _MIN_WIDTH: Final = 80
 _CHART_HEIGHT: Final = 12
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
-_FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_fy_(\d+)_usdt$")
+_FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_fy_(\d+|none)_usdt$")
 _ANSI: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DAY: Final = timedelta(days=1)
 
@@ -69,8 +67,6 @@ def _count(x: float) -> str:
 
 def _pending(config: RunConfig) -> str | None:
     """The after-tax placeholder for this run, or None when a tax model is on."""
-    if config.universe.kind == "perp":
-        return PERP_TAX_PENDING
     return TAX_PENDING if config.costs.tax.model == "none" else None
 
 
@@ -136,6 +132,10 @@ def _header(
         f"  tax={cost.tax.model}",
         width,
     )
+    tax = cost.tax
+    out += _wrap(
+        f"tax: {tax.model} {tax.target}" if tax.model == "plugin" else f"tax: {tax.model}", width
+    )
     if config.universe.kind == "perp":
         maint = _pct(metrics.get("maint_margin_rate", math.nan), 1)
         out += _wrap(
@@ -143,8 +143,6 @@ def _header(
             "liquidation at bar extremes of trade prices",
             width,
         )
-    if config.universe.kind == "perp":
-        out.append(PERP_TAX_HEADER)
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
     return out
@@ -234,8 +232,10 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
     return out
 
 
-def _fy_label(fy: int) -> str:
-    return f"{fy}-{(fy + 1) % 100:02d}"
+def _fy_label(fy: int | None, india: bool) -> str:
+    if fy is None:
+        return "none"
+    return f"{fy}-{(fy + 1) % 100:02d}" if india else str(fy)
 
 
 def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
@@ -244,19 +244,25 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     if pend is not None:
         return [*out, f"Tax: {pend}"]
     inr = config.run.inr_per_usdt
-    by_fy: dict[int, dict[str, float]] = {}
+    india = config.costs.tax.model == "india_vda"
+    by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
         hit = _FY_KEY.match(key)
         if hit:
-            by_fy.setdefault(int(hit.group(2)), {})[hit.group(1)] = val
+            label = None if hit.group(2) == "none" else int(hit.group(2))
+            by_fy.setdefault(label, {})[hit.group(1)] = val
     out.append(f"effective rate {_pct(_g(m, 'tax_effective_rate'))} of gains")
-    for fy in sorted(by_fy):
+    if by_fy:
+        out.append("India FY" if india else "tax period")
+    for fy in sorted(by_fy, key=lambda k: (k is None, k or 0)):
         row = by_fy[fy]
         out.append(
-            f"{_fy_label(fy)}  tax {_inr(row.get('tax', math.nan) * inr)}"
+            f"{_fy_label(fy, india)}  tax {_inr(row.get('tax', math.nan) * inr)}"
             f"  TDS withheld {_inr(row.get('tds_withheld', math.nan) * inr)}"
             f"  TDS released (for this FY) {_inr(row.get('tds_released', math.nan) * inr)}"
         )
+    if not india:
+        return out
     out += _wrap(
         f"TDS held at the end: {_inr(_g(m, 'tds_held_end_inr'))} "
         f"({_usdt(_g(m, 'tds_held_end_usdt'))} USDT), counted in after-tax equity as a receivable",

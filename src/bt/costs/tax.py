@@ -1,7 +1,11 @@
 """Tax models: `NoTax` and the spot India VDA model (INTERFACES §18.4)."""
 
+import importlib
 import math
+import re
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Final, cast
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
@@ -14,9 +18,21 @@ from bt.core.tax import (
 )
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 
-__all__ = ["IndiaVDA", "LotBook", "NoTax", "TaxEvent", "TaxModel"]
+__all__ = [
+    "TAX_TARGET_PATTERN",
+    "IndiaVDA",
+    "LotBook",
+    "NoTax",
+    "TaxEvent",
+    "TaxModel",
+    "load_tax_plugin",
+]
 
 _PERP_MSG = "perp tax is not modelled: pending CA advice"
+TAX_TARGET_PATTERN: Final = (
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+_PLUGIN_METHODS: Final = ("on_fill", "on_funding", "on_period_end", "sale_withholding")
 
 
 class NoTax:
@@ -149,3 +165,30 @@ class IndiaVDA:
         if self._fees_deductible:
             gain -= fee
         return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
+
+
+def load_tax_plugin(target: str, params: Mapping[str, object]) -> TaxModel:
+    """Build a tax model from `package.module:factory`, calling factory(**params).
+
+    Invariants: the module comes from importlib.import_module (sys.path is not changed); every
+    failure, and a result without callable on_fill, on_funding, on_period_end and
+    sale_withholding, raises ConfigError naming the target. Each call builds a fresh instance.
+    """
+    if not re.match(TAX_TARGET_PATTERN, target):
+        raise ConfigError(f"tax plugin {target!r}: target must look like 'package.module:factory'")
+    module_name, attr = target.split(":")
+    try:
+        module = importlib.import_module(module_name)
+    except Exception as exc:
+        raise ConfigError(f"tax plugin {target!r}: cannot import {module_name!r}: {exc!r}") from exc
+    factory = getattr(module, attr, None)
+    if not callable(factory):
+        raise ConfigError(f"tax plugin {target!r}: {attr!r} is missing or not callable")
+    try:
+        model: object = factory(**params)
+    except Exception as exc:
+        raise ConfigError(f"tax plugin {target!r}: factory raised {exc!r}") from exc
+    for name in _PLUGIN_METHODS:
+        if not callable(getattr(model, name, None)):
+            raise ConfigError(f"tax plugin {target!r}: result has no callable {name}")
+    return cast("TaxModel", model)

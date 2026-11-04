@@ -50,6 +50,7 @@ def cfg(tax: str = "none", fast: int = 5) -> RunConfig:
             'universe.symbols=["BTCUSDT"]',
             "universe.kind=spot",
             f'costs.tax.model="{tax}"',
+            'costs.ramp={model="assumed"}',
             f"params.fast={fast}",
         ],
     )

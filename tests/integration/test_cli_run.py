@@ -258,14 +258,23 @@ def _spot_args(tmp: Path, *extra: str) -> list[str]:
     return args
 
 
-def test_minimal_spot_config_is_taxed_by_default(tmp_path: Path) -> None:
+def test_minimal_spot_config_is_untaxed_by_default(tmp_path: Path) -> None:
     res = runner.invoke(app, _spot_args(tmp_path))
+    assert res.exit_code == 0, res.output
+    (d,) = visible(tmp_path / "runs")
+    assert 'tax = { model = "none" }' in (d / "config.toml").read_text()
+    assert "tax: none" in read_run(d).report.splitlines()
+
+
+def test_india_vda_spot_run_is_taxed(tmp_path: Path) -> None:
+    res = runner.invoke(app, _spot_args(tmp_path, "costs.tax.model=india_vda"))
     assert res.exit_code == 0, res.output
     (d,) = visible(tmp_path / "runs")
     assert 'model = "india_vda"' in (d / "config.toml").read_text()
     report = read_run(d).report
     assert "pending (tax model none)" not in report
     assert "TDS" in report
+    assert "tax: india_vda" in report.splitlines()
 
 
 EW_ARGS = [

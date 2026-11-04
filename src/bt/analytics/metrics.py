@@ -278,15 +278,15 @@ class RampFractions:
                 raise InvariantError(f"RampFractions.{name} must be in [0, 1), got {v!r}")
 
 
-def tax_by_fiscal_year(taxes: Sequence[TaxEvent]) -> list[tuple[int, float, float, float]]:
-    """(fy, disposal tax, TDS withheld, TDS released for that fy) in USDT, sorted by fy.
+def tax_by_fiscal_year(
+    taxes: Sequence[TaxEvent],
+) -> list[tuple[int | None, float, float, float]]:
+    """(period, disposal tax, TDS withheld, TDS released for that period) in USDT, by period.
 
-    A release is filed under the FY it releases from (event.fy), not the FY of its ts; an event
-    whose fy is None raises InvariantError."""
-    rows: dict[int, list[float]] = {}
+    The period is the model's own label (event.fy). A release is filed under the period it
+    releases from (event.fy), not the one of its ts. Events with fy None form one row, last."""
+    rows: dict[int | None, list[float]] = {}
     for e in taxes:
-        if e.fy is None:
-            raise InvariantError(f"tax event {e.kind} at {e.ts} has no fiscal year")
         row = rows.setdefault(e.fy, [0.0, 0.0, 0.0])
         if e.kind in ("disposal", "funding"):
             row[0] += e.tax
@@ -294,7 +294,9 @@ def tax_by_fiscal_year(taxes: Sequence[TaxEvent]) -> list[tuple[int, float, floa
             row[1] += e.tax
         else:
             row[2] += -e.tax
-    return [(fy, r[0], r[1], r[2]) for fy, r in sorted(rows.items())]
+    keys = sorted(k for k in rows if k is not None)
+    order: list[int | None] = [*keys, *([None] if None in rows else [])]
+    return [(k, rows[k][0], rows[k][1], rows[k][2]) for k in order]
 
 
 def _pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[float]:
