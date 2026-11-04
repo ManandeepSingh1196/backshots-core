@@ -214,8 +214,14 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     assert m["tds_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(3.12 + 4.13712, abs=TOL)
     report = read_run(res.run_dir).report
-    assert "2024-25  tax 265.20  TDS withheld 51.00  TDS released (for this FY) 51.00" in report
-    assert "2025-26  tax 351.66  TDS withheld 56.36  TDS released (for this FY) 0.00" in report
+    assert (
+        "2024-25  tax 265.20 INR  TDS withheld 51.00 INR  TDS released (for this FY) 51.00 INR"
+        in report
+    )
+    assert (
+        "2025-26  tax 351.66 INR  TDS withheld 56.36 INR  TDS released (for this FY) 0.00 INR"
+        in report
+    )
 
 
 def test_default_ramp_on_tax_none_fiat_keys(tmp_path: Path) -> None:
