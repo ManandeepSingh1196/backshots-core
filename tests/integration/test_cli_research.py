@@ -238,7 +238,7 @@ def test_walkforward_empty_validation_slice_is_research_error(tmp_path: Path, gr
             "walkforward",
             "--grid",
             str(grid),
-            *split_args(*sets, end="2024-06-30"),
+            *split_args(*sets, end="2024-12-31"),
             "--dataset",
             "validation",
             *common(tmp_path),
