@@ -498,3 +498,23 @@ def test_canary_with_signal_delay_2_earns_nothing() -> None:
     feed = mem()
     with pytest.raises(LookAheadError):
         execute(DelayedStrategy(SneakyStrategy(Strategy.Params(), [INST], feed), 2), feed)
+
+
+def test_canary_with_signal_delay_2_through_config() -> None:
+    # Same canary, but the delay arrives via engine.signal_delay_bars and the _engine_pass path.
+    cfg = golden_config().model_copy(update={"engine": EngineSection(signal_delay_bars=2)})
+    seen: list[Strategy] = []
+    orig = bt_backtest.DelayedStrategy
+
+    def spy(inner: Strategy, n: int) -> Strategy:
+        seen.append(inner)
+        assert n == 2
+        return orig(inner, n)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(bt_backtest, "DelayedStrategy", spy)
+        res = simulate(cfg, data_dir=FIXTURE_DIR, access="validation")
+    assert seen
+    base = run_golden(BASELINE)
+    assert res.equity_after_tax != base.equity_after_tax
+    assert res.metrics["n_fills"] == base.metrics["n_fills"]

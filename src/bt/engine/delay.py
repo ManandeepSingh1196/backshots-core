@@ -1,4 +1,4 @@
-"""Signal delay: a strategy wrapper that submits each intent some bars late (INTERFACES-core C7)."""
+"""Signal delay: a strategy wrapper that submits each intent some bars late."""
 
 from collections import deque
 
