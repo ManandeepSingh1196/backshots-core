@@ -303,3 +303,22 @@ def test_load_tax_plugin_builds_a_fresh_model_each_time() -> None:
 def test_load_tax_plugin_failures_are_config_errors(target: str, params: dict[str, object]) -> None:
     with pytest.raises(ConfigError, match="tax plugin"):
         load_tax_plugin(target, params)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["not_list", "not_event", "neg_disposal", "pos_release", "nan_event", "bool_fy", "str_fy"],
+)
+def test_plugin_bad_event_output_names_the_target(mode: str) -> None:
+    target = f"{_MOD}:bad_tax"
+    model = load_tax_plugin(target, {"mode": mode})
+    with pytest.raises(ConfigError, match=target):
+        model.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 1, 2)), FifoLotBook(), _inst())
+
+
+@pytest.mark.parametrize("mode", ["nan_withholding", "neg_withholding", "inf_withholding"])
+def test_plugin_bad_withholding_names_the_target(mode: str) -> None:
+    target = f"{_MOD}:bad_tax"
+    model = load_tax_plugin(target, {"mode": mode})
+    with pytest.raises(ConfigError, match=target):
+        model.sale_withholding("BTCUSDT", 1.0, 100.0, 0.0, FifoLotBook())

@@ -64,3 +64,49 @@ def broken_factory() -> FlatTax:
 
 
 NOT_CALLABLE = 3
+
+
+class BadTax(FlatTax):
+    """FlatTax whose output is deliberately wrong in one `mode`."""
+
+    def __init__(self, mode: str) -> None:
+        super().__init__(0.1)
+        self._mode = mode
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        if self._mode == "not_list":
+            return ()  # pyright: ignore[reportReturnType]
+        if self._mode == "not_event":
+            return [object()]  # pyright: ignore[reportReturnType]
+        if self._mode == "neg_disposal":
+            return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, -1.0, 1)]
+        if self._mode == "pos_release":
+            return [TaxEvent(fill.ts, fill.symbol, "tds_released", 1.0, 1.0, 1)]
+        if self._mode == "nan_event":
+            return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, float("nan"), 1)]
+        if self._mode == "bool_fy":
+            return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, 1.0, True)]
+        if self._mode == "str_fy":
+            return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, 1.0, "x")]  # pyright: ignore[reportArgumentType]
+        return super().on_fill(fill, lots, inst)
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        if self._mode == "nan_withholding":
+            return float("nan")
+        if self._mode == "neg_withholding":
+            return -1.0
+        if self._mode == "inf_withholding":
+            return float("inf")
+        return 0.0
+
+
+def bad_tax(mode: str) -> BadTax:
+    return BadTax(mode)

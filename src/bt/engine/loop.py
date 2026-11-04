@@ -479,7 +479,7 @@ def run_engine(
         raise EngineError("run_engine: tax and lots must be given together")
     instruments, warmup, perp = _check_wiring(strategy, feed)
     if perp and tax is not None and not isinstance(tax, NoTax):
-        raise EngineError("run_engine: perp tax is not modelled; use NoTax or no tax model")
+        raise EngineError('perp tax is not modelled; use tax = { model = "none" }')
     inst_by_sym = {i.symbol: i for i in instruments}
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
     withholding = None if taxing is None else taxing.withholding

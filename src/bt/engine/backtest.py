@@ -172,9 +172,9 @@ def _fy_metrics(result: EngineResult) -> dict[str, float]:
     out: dict[str, float] = {}
     for fy, tax, withheld, released in tax_by_fiscal_year(result.taxes):
         label = "none" if fy is None else str(fy)  # fy None: events outside any period
-        out[f"tax_fy_{label}_usdt"] = float(tax)
-        out[f"tds_withheld_fy_{label}_usdt"] = float(withheld)
-        out[f"tds_released_fy_{label}_usdt"] = float(released)
+        out[f"tax_period_{label}_usdt"] = float(tax)
+        out[f"tds_withheld_period_{label}_usdt"] = float(withheld)
+        out[f"tds_released_period_{label}_usdt"] = float(released)
     return out
 
 

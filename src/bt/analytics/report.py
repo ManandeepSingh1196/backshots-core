@@ -36,7 +36,7 @@ _MIN_WIDTH: Final = 80
 _CHART_HEIGHT: Final = 12
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
-_FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_fy_(\d+|none)_usdt$")
+_FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
 _ANSI: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DAY: Final = timedelta(days=1)
 

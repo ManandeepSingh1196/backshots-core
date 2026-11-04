@@ -204,12 +204,12 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     data = two_fy_data(tmp_path / "d")
     res = run_backtest(two_fy_config(), data_dir=data, runs_dir=tmp_path / "r")
     m = res.metrics
-    assert m["tax_fy_2024_usdt"] == pytest.approx(3.12, abs=TOL)
-    assert m["tds_withheld_fy_2024_usdt"] == pytest.approx(0.60, abs=TOL)
-    assert m["tds_released_fy_2024_usdt"] == pytest.approx(0.60, abs=TOL)
-    assert m["tax_fy_2025_usdt"] == pytest.approx(4.13712, abs=TOL)
-    assert m["tds_withheld_fy_2025_usdt"] == pytest.approx(0.663, abs=TOL)
-    assert m["tds_released_fy_2025_usdt"] == pytest.approx(0.0, abs=TOL)
+    assert m["tax_period_2024_usdt"] == pytest.approx(3.12, abs=TOL)
+    assert m["tds_withheld_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["tds_released_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["tax_period_2025_usdt"] == pytest.approx(4.13712, abs=TOL)
+    assert m["tds_withheld_period_2025_usdt"] == pytest.approx(0.663, abs=TOL)
+    assert m["tds_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(3.12 + 4.13712, abs=TOL)
     report = read_run(res.run_dir).report
     assert "2024-25  tax ₹265.20  TDS withheld ₹51.00  TDS released (for this FY) ₹51.00" in report
@@ -431,8 +431,8 @@ def test_plugin_calendar_year_periods(tmp_path: Path) -> None:
     data = plugin_data(tmp_path / "d", datetime(2023, 12, 20, tzinfo=UTC), CAL_PRICES)
     res = run_backtest(plugin_config(CAL_RUN), data_dir=data, runs_dir=tmp_path / "r")
     m = res.metrics
-    assert m["tax_fy_2023_usdt"] == pytest.approx(1.0, abs=TOL)
-    assert m["tax_fy_2024_usdt"] == pytest.approx(1.362, abs=TOL)
+    assert m["tax_period_2023_usdt"] == pytest.approx(1.0, abs=TOL)
+    assert m["tax_period_2024_usdt"] == pytest.approx(1.362, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(2.362, abs=TOL)
     lines = read_run(res.run_dir).report.splitlines()
     assert "tax period" in lines
@@ -445,7 +445,7 @@ def test_untagged_events_land_in_the_none_row(tmp_path: Path) -> None:
     data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
     cfg = plugin_config(BUY_SELL_RUN, "tests.support.tax_plugin:untagged_flat_tax")
     res = run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "r")
-    assert res.metrics["tax_fy_none_usdt"] == pytest.approx(2.0, abs=TOL)
+    assert res.metrics["tax_period_none_usdt"] == pytest.approx(2.0, abs=TOL)
     lines = read_run(res.run_dir).report.splitlines()
     assert any(ln.startswith("none  tax") for ln in lines)
 
