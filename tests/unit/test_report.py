@@ -425,11 +425,11 @@ def vda_metrics() -> dict[str, float]:
             "tds_withheld_period_2024_usdt": 2.70,
             "tds_released_period_2024_usdt": 2.70,
             "cost_ramp_report": 2210.10101,
-            "rupees_in_report": 101010.10101,
+            "fiat_in_report": 101010.10101,
             "ramp_on_frac": 0.01,
             "ramp_off_frac": 0.01,
-            "rupees_out_report_pre_tax": 118800.0,
-            "rupees_out_report_after_tax": 117000.5,
+            "fiat_out_report_pre_tax": 118800.0,
+            "fiat_out_report_after_tax": 117000.5,
             "return_after_ramp_pre_tax": 0.17612,
             "return_after_ramp_after_tax": 0.158,
         }
@@ -442,7 +442,9 @@ def test_india_vda_tax_block() -> None:
     lines = text.splitlines()
     assert "928.20" in text
     fy = [ln for ln in lines if ln.startswith("2024-25")]
-    assert fy == ["2024-25  tax 928.20  TDS withheld 229.50  TDS released (for this FY) 229.50"]
+    assert fy == [
+        "2024-25  tax 928.20 INR  TDS withheld 229.50 INR  TDS released (for this FY) 229.50 INR"
+    ]
     assert "2025-26" not in text
     assert TAX_NOTE in " ".join(text.split())
     assert "pre-tax" in text

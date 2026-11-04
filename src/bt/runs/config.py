@@ -130,6 +130,8 @@ class RunSection(BaseModel):
     def _check_window(self) -> "RunSection":
         if self.start > self.end:
             raise ValueError(f"start {self.start} is after end {self.end}")
+        if self.report_currency == "USDT" and self.report_fx != 1.0:
+            raise ValueError("report_currency USDT is the quote currency: report_fx must be 1")
         return self
 
 

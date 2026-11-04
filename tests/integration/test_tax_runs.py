@@ -218,19 +218,19 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     assert "2025-26  tax 351.66  TDS withheld 56.36  TDS released (for this FY) 0.00" in report
 
 
-def test_default_ramp_on_tax_none_rupee_keys(tmp_path: Path) -> None:
+def test_default_ramp_on_tax_none_fiat_keys(tmp_path: Path) -> None:
     # Tax none, default assumed ramp 1% each way. Without tax the day-3 buy is sized from 110:
     # q = floor(0.5 * 110 / 120 / 0.001) * 0.001 = 0.458 (cost 54.96, cash 55.04), sold at 150
     # for 68.70 -> final 123.74 USDT = 10517.90 INR; start 8500.
-    # rupees in 8500 / 0.99 = 8585.8586; out 10517.90 * 0.99 = 10412.721;
+    # fiat in 8500 / 0.99 = 8585.8586; out 10517.90 * 0.99 = 10412.721;
     # ramp cost 85.8586 + 105.179 = 191.0376; return after ramp 10412.721 / 8585.8586 - 1.
     cfg = two_fy_config()
     cfg = cfg.model_copy(update={"costs": cfg.costs.model_copy(update={"tax": NoTaxConfig()})})
     m = run_backtest(cfg, data_dir=two_fy_data(tmp_path / "d"), runs_dir=tmp_path / "r").metrics
     assert m["ramp_on_frac"] == pytest.approx(0.01, abs=TOL)
     assert m["final_equity_report_after_tax"] == pytest.approx(10517.90, abs=1e-6)
-    assert m["rupees_in_report"] == pytest.approx(8585.858585858, abs=1e-6)
-    assert m["rupees_out_report_after_tax"] == pytest.approx(10412.721, abs=1e-6)
+    assert m["fiat_in_report"] == pytest.approx(8585.858585858, abs=1e-6)
+    assert m["fiat_out_report_after_tax"] == pytest.approx(10412.721, abs=1e-6)
     assert m["cost_ramp_report"] == pytest.approx(191.0376, abs=1e-4)
     assert m["return_after_ramp_after_tax"] == pytest.approx(0.2127757, abs=1e-6)
 

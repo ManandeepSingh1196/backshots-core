@@ -324,15 +324,15 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
     m["n_loss_disposals"] = float(sum(e.taxable_amount <= 0 for e in disposals))
     m["ramp_on_frac"] = float(ramp.on)
     m["ramp_off_frac"] = float(ramp.off)
-    rupees_in = m["initial_equity_report"] / (1.0 - ramp.on)
-    m["rupees_in_report"] = float(rupees_in)
+    fiat_in = m["initial_equity_report"] / (1.0 - ramp.on)
+    m["fiat_in_report"] = float(fiat_in)
     m["cost_ramp_report"] = float(
-        rupees_in - m["initial_equity_report"] + m["final_equity_report_after_tax"] * ramp.off
+        fiat_in - m["initial_equity_report"] + m["final_equity_report_after_tax"] * ramp.off
     )
     for sfx in ("pre_tax", "after_tax"):
         out = m[f"final_equity_report_{sfx}"] * (1.0 - ramp.off)
-        m[f"rupees_out_report_{sfx}"] = float(out)
-        m[f"return_after_ramp_{sfx}"] = float(out / rupees_in - 1.0)
+        m[f"fiat_out_report_{sfx}"] = float(out)
+        m[f"return_after_ramp_{sfx}"] = float(out / fiat_in - 1.0)
 
 
 def compute_metrics(

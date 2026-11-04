@@ -753,3 +753,9 @@ def test_research_is_always_in_config_toml(tmp_path: Path) -> None:
 def test_removed_inr_keys_are_config_errors(tmp_path: Path, key: str) -> None:
     with pytest.raises(ConfigError, match="initial_equity"):
         _load(tmp_path, MINIMAL, [f"run.{key}"])
+
+
+def test_usdt_report_currency_needs_unit_fx(tmp_path: Path) -> None:
+    _bad(tmp_path, MINIMAL, ["run.report_fx=85"])
+    c = _load(tmp_path, MINIMAL, ['run.report_currency="INR"', "run.report_fx=85"])
+    assert c.run.report_fx == pytest.approx(85.0, abs=1e-12)

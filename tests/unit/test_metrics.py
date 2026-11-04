@@ -277,7 +277,7 @@ _EXPECTED_KEYS = (
     {f"{f}_{s}" for f in _CURVE_FIELDS for s in ("pre_tax", "after_tax")}
     | {
         f"{f}_{s}"
-        for f in ("rupees_out_report", "return_after_ramp")
+        for f in ("fiat_out_report", "return_after_ramp")
         for s in ("pre_tax", "after_tax")
     }
     | {
@@ -288,7 +288,7 @@ _EXPECTED_KEYS = (
         "n_loss_disposals",
         "ramp_on_frac",
         "ramp_off_frac",
-        "rupees_in_report",
+        "fiat_in_report",
         "cost_ramp_report",
     }
     | {
@@ -486,14 +486,14 @@ def test_ramp_hand_numbers() -> None:
     r = _result([1000.0, 1411.7647058823, 1411.7647058823])
     m = compute_metrics(r, "1d", 1176.4705882353, 85.0, ramp=RampFractions(0.01, 0.01))
     assert m["initial_equity_report"] == pytest.approx(100000.0, abs=1e-6)
-    assert m["rupees_in_report"] == pytest.approx(101010.10101, abs=1e-4)
-    assert m["rupees_out_report_after_tax"] == pytest.approx(118800.0, abs=1e-4)
+    assert m["fiat_in_report"] == pytest.approx(101010.10101, abs=1e-4)
+    assert m["fiat_out_report_after_tax"] == pytest.approx(118800.0, abs=1e-4)
     assert m["cost_ramp_report"] == pytest.approx(2210.10101, abs=1e-4)
     assert m["return_after_ramp_after_tax"] == pytest.approx(0.17612, abs=1e-5)
     assert m["ramp_on_frac"] == 0.01
     z = compute_metrics(r, "1d", 1176.4705882353, 85.0)
-    assert z["rupees_in_report"] == pytest.approx(100000.0, abs=1e-6)
-    assert z["rupees_out_report_after_tax"] == pytest.approx(120000.0, abs=1e-4)
+    assert z["fiat_in_report"] == pytest.approx(100000.0, abs=1e-6)
+    assert z["fiat_out_report_after_tax"] == pytest.approx(120000.0, abs=1e-4)
     assert z["cost_ramp_report"] == pytest.approx(0.0, abs=1e-6)
 
 

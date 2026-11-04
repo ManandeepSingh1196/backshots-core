@@ -54,8 +54,10 @@ def _num(x: float, fmt: str) -> str:
     return format(x, fmt) if _fin(x) else _NA
 
 
-def _money(x: float) -> str:
-    return f"{x:,.2f}" if _fin(x) else _NA
+def _money(x: float, currency: str = "") -> str:
+    if not _fin(x):
+        return _NA
+    return f"{x:,.2f} {currency}" if currency else f"{x:,.2f}"
 
 
 def _usdt(x: float) -> str:
@@ -247,6 +249,7 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     if _untaxed(config):
         return [*out, TAX_NOT_MODELLED]
     fx = config.run.report_fx
+    cur = config.run.report_currency
     india = config.costs.tax.model == "india_vda"
     by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
@@ -260,14 +263,14 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     for fy in sorted(by_fy, key=lambda k: (k is None, k or 0)):
         row = by_fy[fy]
         out.append(
-            f"{_fy_label(fy, india)}  tax {_money(row.get('tax', math.nan) * fx)}"
-            f"  TDS withheld {_money(row.get('tds_withheld', math.nan) * fx)}"
-            f"  TDS released (for this FY) {_money(row.get('tds_released', math.nan) * fx)}"
+            f"{_fy_label(fy, india)}  tax {_money(row.get('tax', math.nan) * fx, cur)}"
+            f"  TDS withheld {_money(row.get('tds_withheld', math.nan) * fx, cur)}"
+            f"  TDS released (for this FY) {_money(row.get('tds_released', math.nan) * fx, cur)}"
         )
     if not india:
         return out
     out += _wrap(
-        f"TDS held at the end: {_money(_g(m, 'tds_held_end_report'))} "
+        f"TDS held at the end: {_money(_g(m, 'tds_held_end_report'), cur)} "
         f"({_usdt(_g(m, 'tds_held_end_usdt'))} USDT), counted in after-tax equity as a receivable",
         width,
     )
@@ -278,13 +281,14 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
 def _ramp_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
     ramp = config.costs.ramp
     untaxed = _untaxed(config)
+    cur = config.run.report_currency
     out = ["Ramp (reports only; not in the curves)"]
     out += _wrap(NO_RAMP_LINE if ramp.model == "none" else ramp.label, width)
     if ramp.model == "assumed":
         out.append(f"on {ramp.on_bps:g} bps, off {ramp.off_bps:g} bps")
     out.append(
-        f"ramp cost: {_money(_g(m, 'cost_ramp_report'))}"
-        f"  (amount in {_money(_g(m, 'rupees_in_report'))})"
+        f"ramp cost: {_money(_g(m, 'cost_ramp_report'), cur)}"
+        f"  (amount in {_money(_g(m, 'fiat_in_report'), cur)})"
     )
 
     def cell(sfx: str, key: str, fmt: str) -> str:
@@ -298,7 +302,7 @@ def _ramp_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[s
         ],
         [
             f"Result after ramp ({config.run.report_currency})",
-            *[cell(s, "rupees_out_report", "money") for s in ("pre_tax", "after_tax")],
+            *[cell(s, "fiat_out_report", "money") for s in ("pre_tax", "after_tax")],
         ],
         [
             "Return after ramp",

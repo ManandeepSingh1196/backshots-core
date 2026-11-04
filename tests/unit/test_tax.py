@@ -152,7 +152,7 @@ def test_sale_withholding_pure() -> None:
     assert m.tds_held() == 0.0
 
 
-def test_rupee_display_values() -> None:
+def test_report_currency_display_values() -> None:
     assert pytest.approx(928.20, abs=1e-9) == 10.92 * 85
     assert pytest.approx(229.50, abs=1e-9) == 2.70 * 85
 
