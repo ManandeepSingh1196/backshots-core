@@ -1,5 +1,6 @@
 """bt sweep / walkforward / stress / gate through typer's CliRunner (ticket T064)."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -117,3 +118,149 @@ def test_show_latest_ignores_research(tmp_path: Path, grid: Path) -> None:
     shown = runner.invoke(app, ["show", "latest", "--runs-dir", str(tmp_path / "runs")])
     assert shown.exit_code == 0, shown.output
     assert "ma_cross" in shown.output
+
+
+# splits scaled to the fixture (data 2023-01-01..2024-02-04)
+SPLIT_SETS = ["research.splits.design_end=2023-03-31", "research.splits.validation_end=2023-09-30"]
+REGIME_SETS = [
+    'research.regimes=[{name="first", start=2023-01-01, end=2023-05-31},'
+    ' {name="second", start=2023-06-01, end=2023-09-30}]',
+    "research.walk.walk_start=2023-01-01",
+    "research.walk.train_months=3",
+    "research.walk.test_months=2",
+    "research.gate.min_positive_regimes=1",
+]
+
+
+def split_args(*sets: str, end: str = "2023-09-30") -> list[str]:
+    own = [s for s in SETS if not s.startswith("run.end=")] + [f"run.end={end}"]
+    return [a for s in (*own, *sets) for a in ("--set", s)]
+
+
+def run_cmd(tmp: Path, *sets: str, end: str) -> list[str]:
+    return [
+        "run",
+        *split_args(*sets, end=end),
+        "--set",
+        "params.fast=10",
+        "--set",
+        "params.slow=50",
+    ]
+
+
+def test_run_default_splits_header_and_meta(tmp_path: Path) -> None:
+    res = runner.invoke(app, [*run_cmd(tmp_path, end="2023-12-31"), *common(tmp_path)])
+    assert res.exit_code == 0, res.output
+    out = res.output.replace("\n", " ")
+    assert "splits (default): design to 2023-12-31, validation to 2025-12-31" in out
+    assert "declared by the user" not in out
+    (meta_path,) = (tmp_path / "runs").glob("*/meta.json")
+    assert json.loads(meta_path.read_text())["splits"] == {
+        "design_end": "2023-12-31",
+        "validation_end": "2025-12-31",
+        "holdout_start": "2026-01-01",
+        "default": True,
+    }
+
+
+def test_run_custom_splits_header_meta_and_guard(tmp_path: Path) -> None:
+    refused = runner.invoke(
+        app, [*run_cmd(tmp_path, *SPLIT_SETS, end="2023-10-01"), *common(tmp_path)]
+    )
+    assert refused.exit_code == 2, refused.output
+    assert not (tmp_path / "runs").exists()  # nothing read, nothing written
+    res = runner.invoke(app, [*run_cmd(tmp_path, *SPLIT_SETS, end="2023-09-30"), *common(tmp_path)])
+    assert res.exit_code == 0, res.output
+    out = res.output.replace("\n", " ")
+    assert "splits (custom): design to 2023-03-31, validation to 2023-09-30" in out
+    assert "holdout from 2023-10-01" in out
+    assert "splits declared by the user" in out
+    (meta_path,) = (tmp_path / "runs").glob("*/meta.json")
+    assert json.loads(meta_path.read_text())["splits"] == {
+        "design_end": "2023-03-31",
+        "validation_end": "2023-09-30",
+        "holdout_start": "2023-10-01",
+        "default": False,
+    }
+
+
+def gate_cmd(tmp: Path, grid: Path, *sets: str) -> list[str]:
+    return [
+        "gate",
+        "--grid",
+        str(grid),
+        *split_args(*sets),
+        "--prior-trials",
+        "1",
+        "--dataset",
+        "validation",
+        *common(tmp),
+    ]
+
+
+def test_gate_custom_splits_needs_regimes_and_walk(tmp_path: Path, grid: Path) -> None:
+    res = runner.invoke(app, gate_cmd(tmp_path, grid, *SPLIT_SETS))
+    assert res.exit_code == 2, res.output
+    assert "no walk-forward fold" in res.output.replace("\n", " ")
+    assert research_dirs(tmp_path) == []
+    ok = runner.invoke(app, gate_cmd(tmp_path, grid, *SPLIT_SETS, *REGIME_SETS))
+    assert ok.exit_code == 0, ok.output
+    assert "splits declared by the user" in ok.output.replace("\n", " ")
+    assert "gate thresholds: custom" in ok.output  # 2 regimes and min_positive_regimes=1
+    assert "first" in ok.output
+    assert "second" in ok.output
+    assert "2020-21 bull" not in ok.output
+
+
+def test_gate_regime_table_has_one_row_per_regime(tmp_path: Path, grid: Path) -> None:
+    res = runner.invoke(app, gate_cmd(tmp_path, grid, *SPLIT_SETS, *REGIME_SETS))
+    assert res.exit_code == 0, res.output
+    (d,) = [p for p in research_dirs(tmp_path) if (p / "gate.parquet").exists()]
+    summary = json.loads((d / "summary.json").read_text())
+    assert len(summary["regime_returns"]) == 2
+
+
+def test_gate_threshold_override_reaches_the_gate(tmp_path: Path, grid: Path) -> None:
+    res = runner.invoke(
+        app,
+        gate_cmd(tmp_path, grid, *SPLIT_SETS, *REGIME_SETS, "research.gate.min_oos_sharpe=0.5"),
+    )
+    assert res.exit_code == 0, res.output
+    assert ">= 0.50" in res.output
+    assert "gate thresholds: custom" in res.output
+
+
+def test_walkforward_empty_validation_slice_is_research_error(tmp_path: Path, grid: Path) -> None:
+    sets = ["research.splits.design_end=2024-06-30", "research.splits.validation_end=2024-12-31"]
+    res = runner.invoke(
+        app,
+        [
+            "walkforward",
+            "--grid",
+            str(grid),
+            *split_args(*sets, end="2024-06-30"),
+            "--dataset",
+            "validation",
+            *common(tmp_path),
+        ],
+    )
+    assert res.exit_code == 2, res.output
+    text = res.output.replace("\n", " ")
+    assert "validation slice 2024-07-01..2024-12-31" in text
+    assert "no catalog data" in text
+    assert "2023-01-01..2024-02-04" in text
+    assert research_dirs(tmp_path) == []
+
+
+def test_sweep_empty_design_slice_is_research_error(tmp_path: Path, grid: Path) -> None:
+    sets = [
+        "research.splits.design_end=2022-06-30",
+        "research.splits.validation_end=2022-12-31",
+        "run.start=2022-01-01",
+    ]
+    res = runner.invoke(
+        app,
+        ["sweep", "--grid", str(grid), *split_args(*sets, end="2022-06-30"), *common(tmp_path)],
+    )
+    assert res.exit_code == 2, res.output
+    assert "design slice" in res.output.replace("\n", " ")
