@@ -132,6 +132,8 @@ def _header(
         f"  tax={cost.tax.model}",
         width,
     )
+    if config.engine.signal_delay_bars > 0:
+        out.append(f"Signal delay: {config.engine.signal_delay_bars} bar(s)")
     tax = cost.tax
     out += _wrap(
         f"tax: {tax.model} {tax.target}" if tax.model == "plugin" else f"tax: {tax.model}", width
