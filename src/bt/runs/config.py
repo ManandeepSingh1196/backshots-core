@@ -6,7 +6,7 @@ import tomllib
 from collections.abc import Sequence
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -26,7 +26,12 @@ from bt.core.errors import ConfigError, DataError
 from bt.costs.tax import TAX_TARGET_PATTERN
 from bt.data.catalog import SOURCE_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
+from bt.research.gate import GateThresholds
+from bt.research.splits import DEFAULT_SPLITS, Regime, walk_forward_folds
 from bt.strategy.registry import STRATEGY_NAME_PATTERN, build_params, get_strategy
+
+if TYPE_CHECKING:
+    from bt.research.gate_run import GatePlan
 
 ParamValue = JsonValue
 
@@ -269,6 +274,121 @@ def _check_json(v: object, where: str = "params") -> None:
             _check_json(x, f"{where}.{k}")
 
 
+class RegimeConfig(BaseModel):
+    """A named market regime. Invariants: frozen; name non-empty; start <= end (inclusive)."""
+
+    model_config = _MODEL
+
+    name: str
+    start: _Day
+    end: _Day
+
+
+class SplitsSection(BaseModel):
+    """Data split boundaries. Invariants: frozen; validation starts the day after design_end
+    and the holdout the day after validation_end (design_end < validation_end is checked by
+    ResearchSection)."""
+
+    model_config = _MODEL
+
+    design_end: _Day = DEFAULT_SPLITS.design_end
+    validation_end: _Day = DEFAULT_SPLITS.validation_end
+
+
+class WalkPlanSection(BaseModel):
+    """Walk-forward plan of the gate; walk_end is splits.validation_end.
+
+    Invariants: frozen; train_months and test_months >= 1.
+    """
+
+    model_config = _MODEL
+
+    walk_start: _Day = date(2022, 1, 1)
+    train_months: Annotated[_Int, Field(ge=1)] = 24
+    test_months: Annotated[_Int, Field(ge=1)] = 6
+
+
+class GateSection(BaseModel):
+    """Gate thresholds (GateThresholds defaults). Invariants: frozen; the field rules of
+    GateThresholds, which ResearchSection checks with n_regimes = len(regimes)."""
+
+    model_config = _MODEL
+
+    min_oos_sharpe: _Num = 0.8
+    max_oos_drawdown: _Num = 0.35
+    min_stress_sharpe: _Num = 0.4
+    max_btc_correlation: _Num = 0.5
+    stability_tolerance: _Num = 0.30
+    min_positive_regimes: _Int = 3
+
+
+def _default_regimes() -> tuple["RegimeConfig", ...]:
+    return (
+        RegimeConfig(name="2020-21 bull", start=date(2020, 1, 1), end=date(2021, 12, 31)),
+        RegimeConfig(name="2022 bear", start=date(2022, 1, 1), end=date(2022, 12, 31)),
+        RegimeConfig(name="2023-24 recovery", start=date(2023, 1, 1), end=date(2024, 12, 31)),
+        RegimeConfig(
+            name="2025 (holdout excluded)", start=date(2025, 1, 1), end=date(2025, 12, 31)
+        ),
+    )
+
+
+class ResearchSection(BaseModel):
+    """Research settings: splits, regimes, the gate's walk plan and thresholds.
+
+    Invariants: frozen; design_end < validation_end; regimes non-empty with unique non-empty
+    names, start <= end, sorted by start and not overlapping; min_positive_regimes <=
+    len(regimes); the gate fields obey GateThresholds. Regimes and the walk plan are not
+    checked against the splits here; gate_plan and regimes_of do that where they are used.
+    """
+
+    model_config = _MODEL
+
+    splits: SplitsSection = SplitsSection()
+    regimes: tuple[RegimeConfig, ...] = _default_regimes()
+    walk: WalkPlanSection = WalkPlanSection()
+    gate: GateSection = GateSection()
+
+    @model_validator(mode="after")
+    def _check(self) -> "ResearchSection":
+        s = self.splits
+        if s.design_end >= s.validation_end:
+            raise ConfigError(
+                f"research.splits.design_end {s.design_end} must be before "
+                f"validation_end {s.validation_end}"
+            )
+        if not self.regimes:
+            raise ConfigError("research.regimes must be non-empty")
+        names = [r.name for r in self.regimes]
+        if any(not n.strip() for n in names):
+            raise ConfigError("research.regimes names must be non-empty")
+        if len(set(names)) != len(names):
+            raise ConfigError("research.regimes names must be unique")
+        for r in self.regimes:
+            if r.start > r.end:
+                raise ConfigError(f"regime {r.name!r}: start {r.start} is after end {r.end}")
+        for a, b in zip(self.regimes, self.regimes[1:], strict=False):
+            if b.start < a.start:
+                raise ConfigError(f"regimes must be sorted by start: {b.name!r} before {a.name!r}")
+            if b.start <= a.end:
+                raise ConfigError(f"regimes {a.name!r} and {b.name!r} overlap")
+        _thresholds(self)  # GateThresholds rules, incl. min_positive_regimes <= len(regimes)
+        return self
+
+
+def _thresholds(research: "ResearchSection") -> GateThresholds:
+    g = research.gate
+    return GateThresholds(
+        min_oos_sharpe=g.min_oos_sharpe,
+        max_oos_drawdown=g.max_oos_drawdown,
+        min_stress_sharpe=g.min_stress_sharpe,
+        max_btc_correlation=g.max_btc_correlation,
+        stability_tolerance=g.stability_tolerance,
+        min_positive_regimes=g.min_positive_regimes,
+        n_regimes=len(research.regimes),
+    )
+
+
 class DataSection(BaseModel):
     """Where market data comes from. Invariants: frozen; `source` is None (the catalog's only
     source) or matches SOURCE_PATTERN."""
@@ -300,6 +420,7 @@ class RunConfig(BaseModel):
     costs: CostsSection = CostsSection()
     engine: EngineSection = EngineSection()
     data: DataSection = DataSection()
+    research: ResearchSection = ResearchSection()
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -319,6 +440,46 @@ class RunConfig(BaseModel):
         if self.universe.kind == "perp" and self.costs.tax.model != "none":
             raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
         return self
+
+
+def gate_thresholds(config: RunConfig) -> GateThresholds:
+    """The gate thresholds a config declares; n_regimes is the number of regimes."""
+    return _thresholds(config.research)
+
+
+def gate_plan(config: RunConfig) -> "GatePlan":
+    """The gate's walk-forward plan, ending at validation_end.
+
+    Raises ConfigError if the walk starts after validation_end or yields no fold.
+    """
+    from bt.research.gate_run import GatePlan
+
+    r = config.research
+    plan = GatePlan(
+        walk_start=r.walk.walk_start,
+        walk_end=r.splits.validation_end,
+        train_months=r.walk.train_months,
+        test_months=r.walk.test_months,
+    )
+    if plan.walk_start > plan.walk_end:
+        raise ConfigError(
+            f"research.walk.walk_start {plan.walk_start} is after validation_end {plan.walk_end}; "
+            "set research.walk (and research.regimes) for these splits"
+        )
+    walk_forward_folds(plan.walk_start, plan.walk_end, plan.train_months, plan.test_months)
+    return plan
+
+
+def regimes_of(config: RunConfig) -> tuple[Regime, ...]:
+    """The configured regimes; ConfigError if any ends after validation_end."""
+    limit = config.research.splits.validation_end
+    for r in config.research.regimes:
+        if r.end > limit:
+            raise ConfigError(
+                f"regime {r.name!r} ends {r.end}, after validation_end {limit}; "
+                "set research.regimes for these splits"
+            )
+    return tuple(Regime(r.name, r.start, r.end) for r in config.research.regimes)
 
 
 def _no_times(v: object) -> None:
@@ -474,4 +635,11 @@ def config_to_toml(config: RunConfig) -> str:
         sort = name == "params"
         lines = [f"[{name}]"] + [f"{_key(k)} = {_fmt(v, sort)}" for k, v in body.items()]
         sections.append("\n".join(lines))
+    research: dict[str, object] = data["research"]
+    sections.append(f"[research]\nregimes = {_fmt(research['regimes'])}")
+    for sub in ("splits", "walk", "gate"):
+        body = cast("dict[str, object]", research[sub])
+        sections.append(
+            "\n".join([f"[research.{sub}]"] + [f"{_key(k)} = {_fmt(v)}" for k, v in body.items()])
+        )
     return "\n\n".join(sections) + "\n"

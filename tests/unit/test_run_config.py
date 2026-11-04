@@ -351,7 +351,17 @@ def test_toml_round_trip(tmp_path: Path) -> None:
         assert not text.endswith("\n\n")
         assert all(line == line.rstrip() for line in text.split("\n"))
         heads = [ln for ln in text.split("\n") if ln.startswith("[")]
-        assert heads == ["[run]", "[universe]", "[params]", "[costs]", "[engine]"]
+        assert heads == [
+            "[run]",
+            "[universe]",
+            "[params]",
+            "[costs]",
+            "[engine]",
+            "[research]",
+            "[research.splits]",
+            "[research.walk]",
+            "[research.gate]",
+        ]
 
 
 def test_resolved_round_trip(tmp_path: Path) -> None:
@@ -402,6 +412,29 @@ max_drawdown_kill = 0.4
 gap_buffer = 0.005
 perp_leverage = 2.0
 signal_delay_bars = 0
+
+[research]
+regimes = [{ name = "2020-21 bull", start = 2020-01-01, end = 2021-12-31 }, \
+{ name = "2022 bear", start = 2022-01-01, end = 2022-12-31 }, \
+{ name = "2023-24 recovery", start = 2023-01-01, end = 2024-12-31 }, \
+{ name = "2025 (holdout excluded)", start = 2025-01-01, end = 2025-12-31 }]
+
+[research.splits]
+design_end = 2023-12-31
+validation_end = 2025-12-31
+
+[research.walk]
+walk_start = 2022-01-01
+train_months = 24
+test_months = 6
+
+[research.gate]
+min_oos_sharpe = 0.8
+max_oos_drawdown = 0.35
+min_stress_sharpe = 0.4
+max_btc_correlation = 0.5
+stability_tolerance = 0.3
+min_positive_regimes = 3
 """
 
 
