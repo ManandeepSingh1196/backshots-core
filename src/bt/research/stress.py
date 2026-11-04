@@ -12,7 +12,9 @@ from pydantic import JsonValue
 from bt.analytics.metrics import CurveStats, curve_stats
 from bt.core.errors import ConfigError, InvariantError
 from bt.data.catalog import Catalog, resolve_source
-from bt.engine.backtest import _derived_volume_note
+from bt.engine.backtest import (
+    _derived_volume_note,  # pyright: ignore[reportPrivateUsage]
+)
 from bt.research.curves import stitch_curves
 from bt.research.grid import MAX_RUNS, check_budget
 from bt.research.report import render_stress
