@@ -26,6 +26,7 @@ from bt.data.ingest import (
     ingest_instruments,
     ingest_klines,
 )
+from bt.data.instruments_file import load_instruments_file, merge_instruments
 from bt.data.validate import Market, Timeframe, ValidationReport, check_symbol
 
 data_app = typer.Typer(no_args_is_help=True)
@@ -460,3 +461,35 @@ def instruments(
             f"{i.maint_margin_rate:g}",
         )
     console.print(table)
+
+
+@data_app.command("instruments-import")
+def instruments_import(
+    file: Annotated[Path, typer.Argument(help="TOML instruments file.")],
+    replace: Annotated[
+        bool, typer.Option("--replace", help="Write only the file's instruments.")
+    ] = False,
+    data_dir: _DataDirOpt = Path("data"),
+) -> None:
+    """Merge instruments described in a TOML file into the catalog snapshot."""
+    console = _console()
+    if not file.is_file():
+        raise _usage_error(console, f"file not found: {file}")
+    catalog = Catalog(data_dir)
+    try:
+        loaded = load_instruments_file(file)
+        if replace:
+            result = loaded
+        else:
+            try:
+                existing = catalog.read_instruments()[0]
+            except DataError:
+                if (data_dir / "instruments.json").exists():
+                    raise
+                existing = []
+            result = merge_instruments(existing, loaded)
+        catalog.write_instruments(result, _now())
+    except DataError as e:
+        console.print(f"[red]error: {escape(str(e))}[/red]")
+        raise typer.Exit(_EXIT_FAILED) from e
+    console.print(f"imported {len(loaded)} instruments; snapshot now has {len(result)}")

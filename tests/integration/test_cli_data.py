@@ -500,3 +500,63 @@ def test_check_source_limits_to_one_source(tmp_path: Path, monkeypatch: pytest.M
     assert only.output.count("spot/klines/1d/BTCUSDT") == 1
     bad = CliRunner().invoke(app, ["data", "check", "--source", "Bad", "--data-dir", data])
     assert bad.exit_code == 2
+
+
+def _instruments_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None, *extra: str
+) -> tuple[int, str]:
+    monkeypatch.setattr(cli_data, "_now", lambda: NOW)
+    f = tmp_path / "inst.toml"
+    if text is not None:
+        f.write_text(text, encoding="utf-8")
+    args = ["data", "instruments-import", str(f), "--data-dir", str(tmp_path / "data"), *extra]
+    result = CliRunner().invoke(app, args)
+    return result.exit_code, result.output
+
+
+_INST_A = (
+    '[[instrument]]\nvenue_symbol = "BTCUSDT"\nkind = "spot"\n'
+    '[[instrument]]\nvenue_symbol = "ETHUSDT"\nkind = "spot"\n'
+)
+_INST_B = (
+    '[[instrument]]\nvenue_symbol = "ETHUSDT"\nkind = "spot"\ntaker_fee = 0.0002\n'
+    '[[instrument]]\nvenue_symbol = "ABCUSDT"\nkind = "perp"\n'
+    "max_leverage = 5\nmaint_margin_rate = 0.01\n"
+)
+
+
+def test_instruments_import_merges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _instruments_import(tmp_path, monkeypatch, _INST_A)[0] == 0
+    code, _ = _instruments_import(tmp_path, monkeypatch, _INST_B)
+    assert code == 0
+    got, fetched_at = Catalog(tmp_path / "data").read_instruments()
+    assert [(i.kind.value, i.venue_symbol) for i in got] == [
+        ("perp", "ABCUSDT"),
+        ("spot", "BTCUSDT"),
+        ("spot", "ETHUSDT"),
+    ]
+    assert got[2].taker_fee == pytest.approx(0.0002, abs=1e-12)
+    assert fetched_at == NOW
+
+
+def test_instruments_import_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _instruments_import(tmp_path, monkeypatch, _INST_A)
+    assert _instruments_import(tmp_path, monkeypatch, _INST_B, "--replace")[0] == 0
+    got, _ = Catalog(tmp_path / "data").read_instruments()
+    assert len(got) == 2
+
+
+def test_instruments_import_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _instruments_import(tmp_path, monkeypatch, "[defaults]\nbogus = 1\n")[0] == 1
+    (tmp_path / "inst.toml").unlink()
+    assert _instruments_import(tmp_path, monkeypatch, None)[0] == 2
+
+
+def test_instruments_import_corrupt_snapshot_exit_1_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = tmp_path / "data" / "instruments.json"
+    snap.parent.mkdir(parents=True)
+    snap.write_text("{not json", encoding="utf-8")
+    assert _instruments_import(tmp_path, monkeypatch, _INST_A)[0] == 1
+    assert snap.read_text(encoding="utf-8") == "{not json"
