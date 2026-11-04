@@ -395,6 +395,8 @@ def test_stress_golden_text() -> None:
         [
             "Stress report",
             "Data set: design (windows end on or before 2023-12-31); validation and holdout closed",
+            "splits (default): design to 2023-12-31, validation to 2025-12-31, "
+            "holdout from 2026-01-01",
             "tax: tax not modelled; after-tax = pre-tax",
             "ramp: INR<->USDT ramp: assumed 1% each way, unverified "
             "(on 100 bps, off 100 bps; reports only)",

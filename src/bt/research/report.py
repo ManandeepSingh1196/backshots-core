@@ -24,7 +24,7 @@ from bt.analytics.report import (
 from bt.core.errors import ConfigError
 from bt.execution.slippage import DEFAULT_IMPACT_K
 from bt.research.gate import GATE_THRESHOLDS
-from bt.research.splits import DESIGN_END, VALIDATION_END, ResearchAccess
+from bt.research.splits import DEFAULT_SPLITS, ResearchAccess, Splits, splits_lines
 from bt.runs.fingerprint import canonical_json
 
 if TYPE_CHECKING:
@@ -112,14 +112,14 @@ def _finish(lines: Sequence[str], width: int) -> str:
     return "\n".join(out) + "\n"
 
 
-def _dataset(access: ResearchAccess) -> str:
+def _dataset(access: ResearchAccess, splits: Splits) -> str:
     if access == "design":
         return (
-            f"Data set: design (windows end on or before {DESIGN_END}); "
+            f"Data set: design (windows end on or before {splits.design_end}); "
             "validation and holdout closed"
         )
     return (
-        f"Data set: validation (windows may reach {VALIDATION_END}); "
+        f"Data set: validation (windows may reach {splits.validation_end}); "
         "design data included, holdout closed"
     )
 
@@ -142,7 +142,10 @@ def _head(
     width: int,
     config: RunConfig | None = None,
 ) -> list[str]:
-    out = [title, *_wrap(_dataset(access), width, "  ")]
+    splits = DEFAULT_SPLITS if config is None else Splits.from_config(config)
+    out = [title, *_wrap(_dataset(access, splits), width, "  ")]
+    for line in splits_lines(splits):
+        out += _wrap(line, width, "  ")
     if untaxed:
         out += _wrap(
             f"tax: {TAX_NOT_MODELLED}",
