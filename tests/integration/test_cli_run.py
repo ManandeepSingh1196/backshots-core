@@ -410,3 +410,17 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
     entries2 = cast("list[dict[str, str]]", meta2["strategy_files"])
     assert entries2[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
     assert entries2[0]["sha256"] != first
+
+
+def test_unknown_data_source_fails_the_run(tmp_path: Path) -> None:
+    res = runner.invoke(app, _spot_args(tmp_path, "data.source=nope"))
+    assert res.exit_code != 0
+    assert "nope" in res.output
+    assert visible(tmp_path / "runs") == []
+
+
+def test_named_data_source_is_recorded_in_config_toml(tmp_path: Path) -> None:
+    res = runner.invoke(app, _spot_args(tmp_path, "data.source=binance"))
+    assert res.exit_code == 0, res.output
+    (d,) = visible(tmp_path / "runs")
+    assert 'source = "binance"' in (d / "config.toml").read_text()

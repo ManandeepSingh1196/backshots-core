@@ -19,7 +19,7 @@ from bt.runs.meta import RunMeta
 SURVIVORSHIP_NOTE: Final = (
     "Survivorship bias: fixed universe of today's majors; dead coins excluded."
 )
-TAX_PENDING: Final = "pending (tax model none)"
+TAX_NOT_MODELLED: Final = "tax not modelled; after-tax = pre-tax"
 PRE_TAX_NOTE: Final = (
     "Pre-tax = a separate run with tax off; it keeps more cash, so its trade sizes differ."
 )
@@ -65,9 +65,9 @@ def _count(x: float) -> str:
     return str(int(x)) if _fin(x) else _NA
 
 
-def _pending(config: RunConfig) -> str | None:
-    """The after-tax placeholder for this run, or None when a tax model is on."""
-    return TAX_PENDING if config.costs.tax.model == "none" else None
+def _untaxed(config: RunConfig) -> bool:
+    """True when the tax model is none: after-tax cells then equal the pre-tax ones."""
+    return config.costs.tax.model == "none"
 
 
 def _g(m: Mapping[str, float], key: str) -> float:
@@ -158,15 +158,13 @@ def _performance(config: RunConfig, m: Mapping[str, float], width: int) -> list[
         "max_drawdown": m["benchmark_max_drawdown"],
     }
 
-    pend = _pending(config)
+    untaxed = _untaxed(config)
 
     def row(label: str, key: str, fmt: str, bkey: str | None = None) -> list[str]:
         cells: list[str] = []
         for sfx in ("pre_tax", "after_tax"):
-            v = m[f"{key}_{sfx}"]
-            if sfx == "after_tax" and pend is not None:
-                cells.append(pend)
-            elif fmt == "pct":
+            v = m[f"{key}_pre_tax" if untaxed and sfx == "after_tax" else f"{key}_{sfx}"]
+            if fmt == "pct":
                 cells.append(_pct(v))
             elif fmt == "inr":
                 cells.append(_inr(v))
@@ -190,15 +188,15 @@ def _performance(config: RunConfig, m: Mapping[str, float], width: int) -> list[
     ]
     out = ["Performance"]
     out += _table(["metric", "pre-tax", "after-tax", "BTC buy&hold"], rows)
-    if pend is None:
+    if not _untaxed(config):
         out += _wrap(PRE_TAX_NOTE, width)
     out.append(f"BTC correlation: {_num(m['benchmark_correlation'], '.2f')}")
     return out
 
 
 def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
-    pend = _pending(config)
     rows: list[list[str]] = []
+    untaxed = _untaxed(config)
     for label, k in (
         ("Fees", "fees"),
         ("Slippage", "slippage"),
@@ -206,8 +204,8 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
         ("Tax", "tax"),
         ("Total", "total"),
     ):
-        if k == "tax" and pend is not None:
-            rows.append([label, pend, _NA, _NA])
+        if k == "tax" and untaxed:  # no model: the cost is zero by definition
+            rows.append([label, _inr(0.0), _usdt(0.0), _pct(0.0, 3)])
             continue
         rows.append(
             [
@@ -229,8 +227,6 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
     )
     out = ["Costs"]
     out += _table(["cost", "₹", "USDT", "% of initial"], rows)
-    if pend is not None:
-        out.append(f"Tax: {pend}")
     return out
 
 
@@ -242,9 +238,8 @@ def _fy_label(fy: int | None, india: bool) -> str:
 
 def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
     out = ["Tax"]
-    pend = _pending(config)
-    if pend is not None:
-        return [*out, f"Tax: {pend}"]
+    if _untaxed(config):
+        return [*out, TAX_NOT_MODELLED]
     inr = config.run.inr_per_usdt
     india = config.costs.tax.model == "india_vda"
     by_fy: dict[int | None, dict[str, float]] = {}
@@ -276,7 +271,7 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
 
 def _ramp_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
     ramp = config.costs.ramp
-    pend = _pending(config)
+    untaxed = _untaxed(config)
     out = ["Ramp (reports only; not in the curves)"]
     out += _wrap(NO_RAMP_LINE if ramp.model == "none" else ramp.label, width)
     if ramp.model == "assumed":
@@ -286,9 +281,7 @@ def _ramp_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[s
     )
 
     def cell(sfx: str, key: str, fmt: str) -> str:
-        if sfx == "after_tax" and pend is not None:
-            return pend
-        v = _g(m, f"{key}_{sfx}")
+        v = _g(m, f"{key}_pre_tax" if untaxed and sfx == "after_tax" else f"{key}_{sfx}")
         return _inr(v) if fmt == "inr" else _pct(v)
 
     rows = [
@@ -325,22 +318,15 @@ def _activity(m: Mapping[str, float], width: int) -> list[str]:
     return out
 
 
-def _yearly(
-    ts: list[datetime], pre: list[float], after: list[float], pend: str | None
-) -> list[str]:
+def _yearly(ts: list[datetime], pre: list[float], after: list[float]) -> list[str]:
     a = dict(yearly_returns(ts, pre))
     b = dict(yearly_returns(ts, after))
-    rows = [
-        [str(y), _pct(a[y]), pend if pend is not None else _pct(b.get(y, math.nan))]
-        for y in sorted(a)
-    ]
+    rows = [[str(y), _pct(a[y]), _pct(b.get(y, math.nan))] for y in sorted(a)]
     return ["Yearly returns", *_table(["year", "pre-tax", "after-tax"], rows)]
 
 
-def _chart(ts: list[datetime], curve_inr: list[float], width: int, pending: bool) -> list[str]:
-    out = [
-        "Equity curve (pre-tax, ₹; after-tax pending)" if pending else "Equity curve (after tax, ₹)"
-    ]
+def _chart(ts: list[datetime], curve_inr: list[float], width: int, untaxed: bool) -> list[str]:
+    out = ["Equity curve (pre-tax = after-tax, ₹)" if untaxed else "Equity curve (after tax, ₹)"]
     chart = _ascii_equity(curve_inr, width)
     out += chart.split("\n")
     first, last = ts[0].strftime("%Y-%m-%d"), ts[-1].strftime("%Y-%m-%d")
@@ -428,7 +414,7 @@ def render_report(
     pre: list[float] = equity["equity_pre_tax"].to_list()
     after: list[float] = equity["equity_after_tax"].to_list()
     inr = config.run.inr_per_usdt
-    pend = _pending(config)
+    untaxed = _untaxed(config)
     sections = [
         _header(config, metrics, meta, width),
         _performance(config, metrics, width),
@@ -436,10 +422,8 @@ def render_report(
         _tax_block(config, metrics, width),
         _ramp_block(config, metrics, width),
         _activity(metrics, width),
-        _yearly(ts, pre, after, pend),
-        _chart(
-            ts, [v * inr for v in (pre if pend is not None else after)], width, pend is not None
-        ),
+        _yearly(ts, pre, pre if untaxed else after),
+        _chart(ts, [v * inr for v in (pre if untaxed else after)], width, untaxed),
         _warnings(config, metrics, ts, meta, width),
     ]
     lines: list[str] = []

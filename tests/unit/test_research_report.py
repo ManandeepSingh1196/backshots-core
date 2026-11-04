@@ -9,7 +9,7 @@ import pytest
 
 import bt.research.report as report_mod
 from bt.analytics.metrics import BENCHMARK_KEYS, CurveStats
-from bt.analytics.report import SURVIVORSHIP_NOTE
+from bt.analytics.report import SURVIVORSHIP_NOTE, TAX_NOT_MODELLED
 from bt.research.curves import RegimeRow
 from bt.research.deflated import DeflatedSharpe
 from bt.research.gate import (
@@ -22,7 +22,6 @@ from bt.research.gate import (
 from bt.research.gate_run import GatePlan, GateRun
 from bt.research.grid import ParamGrid, StabilityResult
 from bt.research.report import (
-    TAX_PENDING,
     render_gate,
     render_stress,
     render_sweep,
@@ -214,14 +213,14 @@ def test_every_renderer_shows_costs_tax_columns_note_and_data_set() -> None:
     assert "Data set: validation" in render_sweep(sweep(access="validation"))
 
 
-def test_tax_none_prints_pending_never_the_after_tax_sentinel() -> None:
+def test_tax_none_prints_pre_tax_values_never_the_after_tax_sentinel() -> None:
     for name, text in all_renders().items():
-        assert TAX_PENDING in text, name
-        assert "tax: pending (tax model none)" in text, name
+        assert f"tax: {TAX_NOT_MODELLED}" in text, name
+        assert "pending" not in text, name
         assert SENT not in text, name
         assert "7.77" not in text, name
     wf_text = render_walkforward(wf())
-    assert "  tax: pending (tax model none)" in wf_text
+    assert "  tax: 0.00" in wf_text  # the cost line shows zero, not the 7.77 sentinel
     assert "7.770%" not in wf_text
     assert "777.00%" not in wf_text
 
@@ -289,7 +288,7 @@ def test_gate_india_vda_uses_after_tax_numbers() -> None:
     assert "FAIL" in dd
     assert "value 0.500" in dd
     assert any(ln.startswith("Verdict: FAIL") for ln in lines)
-    assert TAX_PENDING not in text
+    assert TAX_NOT_MODELLED not in text
     assert "Verdict: PENDING" not in text
 
 
@@ -381,7 +380,7 @@ def test_narrow_width_rejected() -> None:
 
 def test_after_tax_shown_when_model_not_none() -> None:
     text = render_stress(stress(tax="india_vda"))
-    assert TAX_PENDING not in text
+    assert TAX_NOT_MODELLED not in text
     assert SENT in text
 
 
@@ -396,22 +395,21 @@ def test_stress_golden_text() -> None:
         [
             "Stress report",
             "Data set: design (windows end on or before 2023-12-31); validation and holdout closed",
-            "tax: pending (tax model none); the tax model is none, so no after-tax value is "
-            "computed",
+            "tax: tax not modelled; after-tax = pre-tax",
             "ramp: INR<->USDT ramp: assumed 1% each way, unverified "
             "(on 100 bps, off 100 bps; reports only)",
             "",
             "Sharpe by scenario (delta from baseline)",
-            "scenario  pre-tax  d pre-tax                 after-tax               d after-tax",
-            "--------  -------  ---------  ------------------------  ------------------------",
-            "baseline    1.000     +0.000  pending (tax model none)  pending (tax model none)",
-            "fees_2x     0.750     -0.250  pending (tax model none)  pending (tax model none)",
+            "scenario  pre-tax  d pre-tax  after-tax  d after-tax",
+            "--------  -------  ---------  ---------  -----------",
+            "baseline    1.000     +0.000      1.000       +0.000",
+            "fees_2x     0.750     -0.250      0.750       -0.250",
             "",
             "Costs by scenario (USDT)",
-            "scenario   fees  slippage  funding                       tax",
-            "--------  -----  --------  -------  ------------------------",
-            "baseline  10.00      5.00     0.00  pending (tax model none)",
-            "fees_2x   20.00      5.00     0.00  pending (tax model none)",
+            "scenario   fees  slippage  funding   tax",
+            "--------  -----  --------  -------  ----",
+            "baseline  10.00      5.00     0.00  0.00",
+            "fees_2x   20.00      5.00     0.00  0.00",
             "",
             "Survivorship bias: fixed universe of today's majors; dead coins excluded.",
             "",
@@ -457,3 +455,13 @@ def test_tax_notes_only_when_tax_on() -> None:
 
 def test_gate_scope_stays_spot_only() -> None:
     assert "scope: spot only" in render_gate(gate_run("none"))
+
+
+def test_stress_states_derived_quote_volume_only_with_volume_slippage() -> None:
+    from dataclasses import replace
+
+    note = "quote volume derived (not exchange-reported) for: AAAUSDT"
+    with_vol = replace(stress(with_volume=True), data_notes=(note,))
+    assert f"Data: {note}" in render_stress(with_vol)
+    without = replace(stress(with_volume=False), data_notes=(note,))
+    assert "derived" not in render_stress(without)

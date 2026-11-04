@@ -13,8 +13,8 @@ from bt.analytics.report import (
     NO_RAMP_LINE,
     PRE_TAX_NOTE,
     SURVIVORSHIP_NOTE,
+    TAX_NOT_MODELLED,
     TAX_NOTE,
-    TAX_PENDING,
     WARNING_PREFIX,
     _ascii_equity,  # pyright: ignore[reportPrivateUsage]
     render_report,
@@ -470,15 +470,19 @@ def test_pre_tax_note_only_when_tax_on() -> None:
     assert "separate run with tax off" not in off
 
 
-def test_spot_tax_none_all_after_tax_cells_pending() -> None:
+def test_spot_tax_none_after_tax_cells_show_pre_tax_values() -> None:
     text = render(vda_metrics(), config=tax_config("none"))
-    assert TAX_PENDING == "pending (tax model none)"
+    assert TAX_NOT_MODELLED == "tax not modelled; after-tax = pre-tax"
     for label in ("Total return", "CAGR", "Sharpe", "Max drawdown", "Final equity"):
         row = next(ln for ln in text.splitlines() if ln.startswith(label))
-        assert row.split("|")[2].strip() == TAX_PENDING
+        cells = [c.strip() for c in row.split("|")]
+        assert cells[2] == cells[1], label
+        assert cells[2] != "n/a", label
     yearly = next(ln for ln in text.splitlines() if ln.startswith("2024 |"))
-    assert yearly.endswith(TAX_PENDING)
-    assert "Tax: " + TAX_PENDING in text
+    cells = [c.strip() for c in yearly.split("|")]
+    assert cells[2] == cells[1]
+    assert text.count(TAX_NOT_MODELLED) == 1
+    assert "pending" not in text
     assert "TDS" not in text
     assert "Tax: perps not modelled" not in text
 
@@ -488,7 +492,8 @@ def test_perp_tax_none_reads_like_spot_none() -> None:
     assert "tax: none" in text.splitlines()
     for label in ("Total return", "Sharpe", "Final equity"):
         row = next(ln for ln in text.splitlines() if ln.startswith(label))
-        assert row.split("|")[2].strip() == TAX_PENDING
+        cells = [c.strip() for c in row.split("|")]
+        assert cells[2] == cells[1], label
     assert "CA" not in text.replace("CAGR", "")
 
 
@@ -498,11 +503,9 @@ def test_zero_costs_print_zero_not_blank() -> None:
     assert "₹0.00" in row
 
 
-def test_tax_row_kept_when_pending() -> None:
-    for cfg, want in (
-        (tax_config("none"), TAX_PENDING),
-        (tax_config("none", "perp"), TAX_PENDING),
-    ):
+def test_tax_row_is_zero_when_untaxed() -> None:
+    for cfg in (tax_config("none"), tax_config("none", "perp")):
         text = render(vda_metrics(), config=cfg, width=80)
         row = next(ln for ln in text.splitlines() if ln.startswith("Tax "))
-        assert want in row
+        assert "₹0.00" in row
+        assert "pending" not in text
