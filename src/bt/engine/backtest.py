@@ -23,6 +23,7 @@ from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
+from bt.engine.delay import DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
@@ -206,8 +207,14 @@ def _engine_pass(
     broker_tax: _TaxParts | None,
     engine_tax: _TaxParts | None,
     slippage: SlippageModel | None = None,
+    extra_delay_bars: int = 0,
 ) -> EngineResult:
-    """One engine run on fresh components; the pre-tax shadow pass passes None for both."""
+    """One engine run on fresh components; the pre-tax shadow pass passes None for both.
+
+    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress)."""
+    delay = cfg.engine.signal_delay_bars + extra_delay_bars
+    if delay > 0:
+        strategy = DelayedStrategy(strategy, delay)
     _check_same_tax(broker_tax, engine_tax)
     perp = cfg.universe.kind == "perp"
     log = EventLog()

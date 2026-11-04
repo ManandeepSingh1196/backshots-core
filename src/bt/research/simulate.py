@@ -3,7 +3,6 @@
 import math
 import multiprocessing
 import os
-from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
@@ -13,12 +12,11 @@ from pathlib import Path
 from typing import Final
 
 import polars as pl
-from pydantic import BaseModel
 
 from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics, buy_hold_curve
 from bt.analytics.metrics import compute_metrics
 from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
-from bt.core.types import Fill, Instrument
+from bt.core.types import Instrument
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import ParquetFeed
 from bt.data.validate import Timeframe
@@ -29,14 +27,14 @@ from bt.engine.backtest import (
     _ramp_fractions,  # pyright: ignore[reportPrivateUsage]
     _TaxParts,  # pyright: ignore[reportPrivateUsage]
 )
+from bt.engine.delay import DelayedStrategy as DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
 from bt.research.splits import ResearchAccess, check_research_access
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import window_coverage
 from bt.runs.frames import equity_frame
-from bt.strategy.base import Intent, NoAction, Strategy
-from bt.strategy.context import Context
+from bt.strategy.base import Strategy
 from bt.strategy.registry import build_params, get_strategy
 
 
@@ -84,43 +82,6 @@ class SimJob:
     config: RunConfig
     scenario: StressScenario = BASELINE
     access: ResearchAccess = "design"
-
-
-class DelayedStrategy(Strategy):
-    """Wraps a built strategy and emits each of its intents `bars` steps late.
-
-    Invariants: inner.on_bar runs on every bar with the unchanged Context, so the wrapper
-    adds no data access; NoAction is returned until the delay has passed; warmup_bars,
-    on_start and on_fill are forwarded; bars == 0 behaves as the inner strategy.
-    """
-
-    Params = BaseModel
-
-    def __init__(self, inner: Strategy, bars: int) -> None:
-        if isinstance(bars, bool) or not isinstance(bars, int) or bars < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ConfigError(f"DelayedStrategy: bars must be an int >= 0, got {bars!r}")
-        super().__init__(inner.params, inner.instruments)
-        self._inner = inner
-        self._bars = bars
-        self._pending: deque[Intent] = deque()
-
-    def warmup_bars(self) -> int:
-        return self._inner.warmup_bars()
-
-    def on_start(self, ctx: Context) -> None:
-        self._inner.on_start(ctx)
-
-    def on_fill(self, fill: Fill, ctx: Context) -> None:
-        self._inner.on_fill(fill, ctx)
-
-    def on_bar(self, ctx: Context) -> Intent:
-        intent = self._inner.on_bar(ctx)
-        if self._bars == 0:
-            return intent
-        self._pending.append(intent)
-        if len(self._pending) > self._bars:
-            return self._pending.popleft()
-        return NoAction()
 
 
 def _check_scenario(s: StressScenario) -> None:
@@ -212,10 +173,7 @@ def simulate(
 
     def build_strategy() -> Strategy:
         # Fresh per pass: strategies are stateful.
-        strategy: Strategy = strategy_cls(params, insts)
-        if scenario.extra_delay_bars > 0:
-            strategy = DelayedStrategy(strategy, scenario.extra_delay_bars)
-        return strategy
+        return strategy_cls(params, insts)
 
     warmup = build_strategy().warmup_bars()
     start, end = _window(cfg)
@@ -234,7 +192,18 @@ def simulate(
     def one_pass(p: _TaxParts | None) -> EngineResult:
         feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
         model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
-        return _engine_pass(cfg, insts, build_strategy(), feed, ecfg, initial, p, p, model)
+        return _engine_pass(
+            cfg,
+            insts,
+            build_strategy(),
+            feed,
+            ecfg,
+            initial,
+            p,
+            p,
+            model,
+            scenario.extra_delay_bars,
+        )
 
     parts = _fresh_tax_parts(cfg)
     # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
