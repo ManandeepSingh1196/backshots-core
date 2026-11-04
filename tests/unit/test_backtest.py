@@ -453,6 +453,16 @@ def test_perp_margin_gates(tmp_path: Path, inst: Instrument, match: str) -> None
     assert visible(tmp_path / "runs") == []
 
 
+def test_perp_leverage_above_two_checked_against_max_leverage(tmp_path: Path) -> None:
+    low = _perp_catalog(tmp_path / "low", _perp_inst(max_leverage=3.0))
+    with pytest.raises(ConfigError, match="exceeds max_leverage") as ei:
+        run_backtest(perp_cfg({"perp_leverage": 5.0}), data_dir=low, runs_dir=tmp_path / "r1")
+    assert "AAAUSDT-PERP" in str(ei.value)
+    assert visible(tmp_path / "r1") == []
+    ok = _perp_catalog(tmp_path / "ok", _perp_inst(max_leverage=20.0))
+    run_backtest(perp_cfg({"perp_leverage": 5.0}), data_dir=ok, runs_dir=tmp_path / "r2")
+
+
 def test_perp_leverage_reaches_portfolio_only_on_perps(tmp_path: Path, spy: _Spy) -> None:
     root = _perp_catalog(tmp_path / "data")
     run_backtest(perp_cfg({"perp_leverage": 1.5}), data_dir=root, runs_dir=tmp_path / "r1")

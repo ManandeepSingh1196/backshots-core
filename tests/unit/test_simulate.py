@@ -28,7 +28,7 @@ from bt.research.simulate import (
     benchmark_curve,
     simulate,
 )
-from bt.runs.config import RunConfig, load_config
+from bt.runs.config import EngineSection, RunConfig, load_config
 from bt.runs.reader import read_run
 from bt.strategy.base import Strategy
 from tests.golden.test_golden_run import golden_config
@@ -472,3 +472,29 @@ def test_benchmark_uses_instrument_fees_and_scenario_scaling(tmp_path: Path) -> 
     both = StressScenario("x2", fee_mult=2.0, slippage_mult=2.0)
     res = simulate(cfg, data_dir=root, access="validation", scenario=both)
     assert res.metrics["benchmark_total_return"] == pytest.approx(0.108732372672, abs=1e-10)
+
+
+def test_config_delay_and_stress_delay_add_up() -> None:
+    cfg = golden_config().model_copy(update={"engine": EngineSection(signal_delay_bars=1)})
+    scen = StressScenario("d1", extra_delay_bars=1)
+    stacked = simulate(cfg, data_dir=FIXTURE_DIR, access="validation", scenario=scen)
+    total2 = run_golden(StressScenario("d2", extra_delay_bars=2))
+    assert stacked.equity_after_tax == pytest.approx(total2.equity_after_tax, abs=1e-12)
+    assert stacked.metrics["cost_fees_usdt"] == pytest.approx(
+        total2.metrics["cost_fees_usdt"], abs=1e-12
+    )
+    assert stacked.equity_after_tax != run_golden(BASELINE).equity_after_tax
+
+
+def test_canary_with_signal_delay_2_earns_nothing() -> None:
+    # Delay can only make a decision staler: the honest trend canary stays at a loss and the
+    # inner strategy still sees exactly the undelayed view at every step.
+    plain = TrendCanary(Strategy.Params(), [INST])
+    execute(plain, mem())
+    inner = TrendCanary(Strategy.Params(), [INST])
+    res = execute(DelayedStrategy(inner, 2), mem())
+    assert inner.snapshots == plain.snapshots
+    assert res.equity[-1].equity <= 1000.0
+    feed = mem()
+    with pytest.raises(LookAheadError):
+        execute(DelayedStrategy(SneakyStrategy(Strategy.Params(), [INST], feed), 2), feed)
