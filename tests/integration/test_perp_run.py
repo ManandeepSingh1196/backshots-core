@@ -1,4 +1,4 @@
-"""Perp runs end to end: `bt run` on golden_m6, the leverage guard, and TSMOM on a 200-bar
+"""Perp runs end to end: `bt run` on golden_m6, the leverage guard, and equal_weight on a 200-bar
 synthetic perp catalog (ticket T050)."""
 
 import shutil
@@ -138,18 +138,18 @@ def synthetic_perp_catalog(root: Path) -> Catalog:
     return cat
 
 
-def test_tsmom_runs_on_synthetic_perps(tmp_path: Path) -> None:
+def test_equal_weight_runs_on_synthetic_perps(tmp_path: Path) -> None:
     data = tmp_path / "data"
     synthetic_perp_catalog(data)
-    args = ["run", "tsmom", "--data-dir", str(data), "--runs-dir", str(tmp_path / "runs")]
+    args = ["run", "equal_weight", "--data-dir", str(data), "--runs-dir", str(tmp_path / "runs")]
     sets = [
         "run.start=2023-01-01",
         "run.end=2023-07-19",
         "run.initial_equity_inr=85000",
         'universe.symbols=["BTCUSDT", "ETHUSDT"]',
         "universe.kind=perp",
-        "params.lookbacks=[20,60]",
-        "params.vol_window=20",
+        "params.gross=1.0",
+        "params.rebalance_every=5",
         "costs.slippage.bps=5",
         "costs.tax.model=none",
     ]
@@ -183,3 +183,29 @@ def test_perp_needs_explicit_tax_none(tmp_path: Path) -> None:
     assert ok.exit_code == 0, ok.output
     (d,) = visible(tmp_path / "runs")
     assert "pending (CA)" in read_run(d).report
+
+
+def test_equal_weight_short_perps(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    synthetic_perp_catalog(data)
+    args = ["run", "equal_weight", "--data-dir", str(data), "--runs-dir", str(tmp_path / "runs")]
+    sets = [
+        "run.start=2023-01-01",
+        "run.end=2023-01-30",  # first 30 bars
+        "run.initial_equity_inr=85000",
+        'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+        "universe.kind=perp",
+        "params.gross=-0.5",
+        "costs.slippage.bps=5",
+        "costs.tax.model=none",
+    ]
+    for s in sets:
+        args += ["--set", s]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+    (d,) = visible(tmp_path / "runs")
+    run = read_run(d)
+    assert run.metrics["n_fills"] > 0
+    initial = 85000.0 / 85.0
+    final = run.equity["equity_after_tax"][-1]
+    assert final == pytest.approx(initial + float(run.trades["cash_flow"].sum()), abs=TOL)
