@@ -465,3 +465,9 @@ def test_stress_states_derived_quote_volume_only_with_volume_slippage() -> None:
     assert f"Data: {note}" in render_stress(with_vol)
     without = replace(stress(with_volume=False), data_notes=(note,))
     assert "derived" not in render_stress(without)
+
+
+def test_walkforward_tax_none_points_to_fold_parquet_train_scores() -> None:
+    # results.parquet always carries train_score (asserted in test_walkforward_run).
+    text = " ".join(render_walkforward(wf()).split())
+    assert "train scores are shown in the fold parquet" in text

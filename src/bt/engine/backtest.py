@@ -87,7 +87,7 @@ def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
     return None
 
 
-def derived_volume_note(catalog: Catalog, fp: DataFingerprint) -> tuple[str, ...]:
+def _derived_volume_note(catalog: Catalog, fp: DataFingerprint) -> tuple[str, ...]:
     """One report line naming the symbols whose quote volume was derived at import, if any.
 
     Read from the manifest `notes` of the files the fingerprint covers."""
@@ -345,7 +345,7 @@ def run_backtest(
         killed_at=result.killed_at,
         liquidated=result.liquidated,
         strategy_files=strategy_file_entries(_meta_files(cfg)),
-        data_notes=derived_volume_note(catalog, fp),
+        data_notes=_derived_volume_note(catalog, fp),
     )
     report = render_report(cfg, metrics, equity, meta)
     artifacts = RunArtifacts(
