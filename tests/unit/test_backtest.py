@@ -510,7 +510,7 @@ def test_cli_passes_holdout_flag(
     assert seen == [flag]
 
 
-VDA = {"tax": {"model": "india_vda"}}
+VDA: dict[str, object] = {"tax": {"model": "india_vda"}}
 
 
 def _record_engine_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:

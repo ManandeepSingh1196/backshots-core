@@ -26,7 +26,7 @@ from bt.data.validate import Timeframe
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
-from bt.execution.slippage import FixedBps
+from bt.execution.slippage import FixedBps, SlippageModel
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import check_window
@@ -167,6 +167,7 @@ def _engine_pass(
     initial: float,
     broker_tax: _TaxParts | None,
     engine_tax: _TaxParts | None,
+    slippage: SlippageModel | None = None,
 ) -> EngineResult:
     """One engine run on fresh components; the pre-tax shadow pass passes None for both."""
     _check_same_tax(broker_tax, engine_tax)
@@ -176,7 +177,7 @@ def _engine_pass(
     broker = BrokerSim(
         insts,
         VenueFees(),
-        FixedBps(cfg.costs.slippage.bps),
+        slippage if slippage is not None else FixedBps(cfg.costs.slippage.bps),
         pf.view(),
         log,
         ttl_bars=cfg.engine.order_ttl_bars,
