@@ -113,7 +113,7 @@ def _build(index: int, raw: object, defaults: Mapping[str, float]) -> Instrument
             )
         base = venue_symbol[: -len(quote)]
     values: dict[str, float] = dict(INSTRUMENT_DEFAULTS[kind])
-    values.update(defaults)
+    values.update({k: v for k, v in defaults.items() if kind == "perp" or k not in _PERP_REQUIRED})
     for key in _NUMERIC_KEYS:
         if key in entry:
             values[key] = _number(entry[key], f"{name}.{key}")
@@ -124,6 +124,14 @@ def _build(index: int, raw: object, defaults: Mapping[str, float]) -> Instrument
                     f"{name} ({venue_symbol} perp): {key} is required "
                     "(set it on the entry or in [defaults])"
                 )
+    for key in ("maker_fee", "taker_fee"):
+        if not -0.01 < values[key] < 0.1:
+            raise DataError(f"{name}.{key}: {values[key]!r} outside sane range (-0.01, 0.1)")
+    if values["maint_margin_rate"] * values["max_leverage"] >= 1.0:
+        raise DataError(
+            f"{name} ({venue_symbol} {kind}): maint_margin_rate * max_leverage must be < 1 "
+            "(otherwise positions are liquidated on entry)"
+        )
     symbol = venue_symbol if kind == "spot" else venue_symbol + "-PERP"
     try:
         return Instrument(

@@ -550,3 +550,13 @@ def test_instruments_import_exit_codes(tmp_path: Path, monkeypatch: pytest.Monke
     assert _instruments_import(tmp_path, monkeypatch, "[defaults]\nbogus = 1\n")[0] == 1
     (tmp_path / "inst.toml").unlink()
     assert _instruments_import(tmp_path, monkeypatch, None)[0] == 2
+
+
+def test_instruments_import_corrupt_snapshot_exit_1_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = tmp_path / "data" / "instruments.json"
+    snap.parent.mkdir(parents=True)
+    snap.write_text("{not json", encoding="utf-8")
+    assert _instruments_import(tmp_path, monkeypatch, _INST_A)[0] == 1
+    assert snap.read_text(encoding="utf-8") == "{not json"

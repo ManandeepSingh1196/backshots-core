@@ -155,3 +155,29 @@ def test_merge(tmp_path: Path) -> None:
         ("spot", "ETHUSDT"),
     ]
     assert out[2].taker_fee == pytest.approx(0.0002, abs=1e-12)
+
+
+@pytest.mark.parametrize("extra", ["taker_fee = 5", "maker_fee = -3", "taker_fee = 0.1"])
+def test_fee_bounds(tmp_path: Path, extra: str) -> None:
+    with pytest.raises(DataError, match="sane range"):
+        load(tmp_path, f'[[instrument]]\nvenue_symbol = "ABCUSDT"\nkind = "spot"\n{extra}\n')
+
+
+def test_margin_times_leverage_must_be_below_one(tmp_path: Path) -> None:
+    with pytest.raises(DataError, match="liquidated"):
+        load(
+            tmp_path,
+            '[[instrument]]\nvenue_symbol = "ABCUSDT"\nkind = "perp"\n'
+            "max_leverage = 125\nmaint_margin_rate = 0.5\n",
+        )
+
+
+def test_perp_defaults_do_not_leak_into_spot(tmp_path: Path) -> None:
+    spot, perp = load(
+        tmp_path,
+        f'[defaults]\n{PERP_OK}[[instrument]]\nvenue_symbol = "AAAUSDT"\nkind = "spot"\n'
+        '[[instrument]]\nvenue_symbol = "BBBUSDT"\nkind = "perp"\n',
+    )
+    assert spot.max_leverage == pytest.approx(1.0, abs=1e-12)
+    assert spot.maint_margin_rate == pytest.approx(0.0, abs=1e-12)
+    assert perp.max_leverage == pytest.approx(5.0, abs=1e-12)
