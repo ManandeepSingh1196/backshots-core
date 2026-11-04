@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -19,7 +20,7 @@ import polars as pl
 
 from bt.core.clock import ensure_utc
 from bt.core.types import Instrument
-from bt.data.catalog import Catalog, ManifestEntry
+from bt.data.catalog import SOURCE_PATTERN, Catalog, ManifestEntry
 from bt.data.fetch_binance import (
     ArchiveData,
     ArchiveFile,
@@ -286,8 +287,8 @@ def _failed(dataset: str, error: str) -> ValidationReport:
 
 
 def _dataset_name(rel: str) -> str:
-    """ "binance/perp/klines/1d/BTCUSDT.parquet" -> "perp/klines/1d/BTCUSDT"."""
-    return rel.removeprefix("binance/").removesuffix(".parquet")
+    """ "<source>/perp/klines/1d/BTCUSDT.parquet" -> "perp/klines/1d/BTCUSDT"."""
+    return rel.partition("/")[2].removesuffix(".parquet")
 
 
 def _validate_stored(rel: str, df: pl.DataFrame) -> ValidationReport:
@@ -326,14 +327,26 @@ def _check_entry(root: Path, entry: ManifestEntry) -> ValidationReport:
     return replace(report, errors=report.errors + mismatches)
 
 
-def check_catalog(catalog: Catalog) -> list[ValidationReport]:
-    """Re-validate every manifest entry against its file; flag Parquet files not in the manifest."""
+def check_catalog(catalog: Catalog, source: str | None = None) -> list[ValidationReport]:
+    """Re-validate every manifest entry against its file; flag Parquet files not in the manifest.
+
+    Covers every source, or only `source` when given.
+    """
     manifest = catalog.manifest()
-    reports = [_check_entry(catalog.root, e) for e in manifest.values()]
-    data_root = catalog.root / "binance"
-    if data_root.is_dir():
-        for path in data_root.rglob("*.parquet"):
-            rel = path.relative_to(catalog.root).as_posix()
-            if rel not in manifest:
-                reports.append(_failed(_dataset_name(rel), "not in manifest"))
+    reports = [
+        _check_entry(catalog.root, e)
+        for e in manifest.values()
+        if source is None or e.path.partition("/")[0] == source
+    ]
+    if catalog.root.is_dir():
+        for src_dir in sorted(catalog.root.iterdir()):
+            name = src_dir.name
+            if not src_dir.is_dir() or name == "cache" or (source is not None and name != source):
+                continue
+            if re.fullmatch(SOURCE_PATTERN, name) is None:
+                continue
+            for path in src_dir.rglob("*.parquet"):
+                rel = path.relative_to(catalog.root).as_posix()
+                if rel not in manifest:
+                    reports.append(_failed(_dataset_name(rel), "not in manifest"))
     return sorted(reports, key=lambda r: r.dataset)

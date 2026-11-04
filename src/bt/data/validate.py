@@ -195,7 +195,8 @@ def validate_klines(df: pl.DataFrame, timeframe: Timeframe, dataset: str) -> Val
         return ValidationReport(dataset, 0, None, None, ("empty",), (), ())
 
     delta_us = TIMEFRAME_DELTA[timeframe] // _US
-    errors = _null_errors(df, list(KLINE_SCHEMA))
+    # `trades` is optional (never read by the engine); every other column must be non-null.
+    errors = _null_errors(df, [c for c in KLINE_SCHEMA if c != "trades"])
     ts_clean = df["ts"].null_count() == 0
     ordered = False
     if ts_clean:

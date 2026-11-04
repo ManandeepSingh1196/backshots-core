@@ -364,3 +364,24 @@ def test_funding_ms_jitter_no_gap() -> None:
     short = T0 + timedelta(hours=8) - timedelta(seconds=0.01)
     r = validate_funding(funding([{"ts": t} for t in (T0, short, T0 + timedelta(hours=16))]), "x")
     assert r.gaps == ()
+
+
+def test_null_trades_allowed_but_null_quote_volume_is_not() -> None:
+    from bt.data.validate import KLINE_SCHEMA, validate_klines
+
+    base = pl.DataFrame(
+        {
+            "ts": [datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 1, 2, tzinfo=UTC)],
+            "open": [100.0, 100.0],
+            "high": [110.0, 110.0],
+            "low": [90.0, 90.0],
+            "close": [105.0, 105.0],
+            "volume": [1.0, 1.0],
+            "quote_volume": [100.0, 100.0],
+            "trades": [None, None],
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    assert validate_klines(base, "1d", "x").errors == ()
+    bad = base.with_columns(quote_volume=pl.Series([None, 100.0], dtype=pl.Float64))
+    assert any("nulls in quote_volume" in e for e in validate_klines(bad, "1d", "x").errors)

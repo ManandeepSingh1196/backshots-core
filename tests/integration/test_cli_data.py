@@ -358,3 +358,145 @@ def test_data_help_lists_commands() -> None:
     assert result.exit_code == 0
     for name in ("fetch", "check", "instruments"):
         assert name in result.output
+
+
+# ----------------------------------------------------------------------------- import
+
+
+def _ms(i: int) -> int:
+    return int((at(START) + timedelta(days=i)).timestamp() * 1000)
+
+
+def _own_csv(tmp_path: Path, n: int = 5, *, dup: bool = False) -> Path:
+    ts = [_ms(i) for i in range(n)]
+    if dup:
+        ts[2] = ts[1]
+    p = tmp_path / "own.csv"
+    pl.DataFrame(
+        {
+            "time": ts,
+            "o": [100.0 + i for i in range(n)],
+            "h": [110.0 + i for i in range(n)],
+            "l": [90.0 + i for i in range(n)],
+            "c": [105.0 + i for i in range(n)],
+            "v": [10.0] * n,
+        }
+    ).write_csv(p)
+    return p
+
+
+IMPORT_COLS = "ts=time,open=o,high=h,low=l,close=c,volume=v"
+
+
+def _import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: Path, *extra: str, source: str = "mydata"
+) -> tuple[int, str]:
+    monkeypatch.setattr(cli_data, "_now", lambda: NOW)
+    args = [
+        "data",
+        "import",
+        str(path),
+        "--symbol",
+        "BTCUSDT",
+        "--market",
+        "spot",
+        "--timeframe",
+        "1d",
+        "--source",
+        source,
+        "--data-dir",
+        str(tmp_path / "data"),
+        *extra,
+    ]
+    result = CliRunner().invoke(app, args)
+    return result.exit_code, result.output
+
+
+def test_import_exit_0_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    code, out = _import(
+        tmp_path, monkeypatch, _own_csv(tmp_path), "--columns", IMPORT_COLS, "--ts-unit", "ms"
+    )
+    assert code == 0, out
+    assert Catalog(tmp_path / "data", "mydata").read_klines("spot", "1d", "BTCUSDT").height == 5
+
+
+def test_import_validation_error_exit_1_stores_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = _own_csv(tmp_path, dup=True)
+    code, out = _import(tmp_path, monkeypatch, p, "--columns", IMPORT_COLS, "--ts-unit", "ms")
+    assert code == 1
+    assert "duplicate ts" in out
+    assert not (tmp_path / "data").exists()
+
+
+def test_import_data_error_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    code, out = _import(tmp_path, monkeypatch, _own_csv(tmp_path), "--columns", IMPORT_COLS)
+    assert code == 1  # numeric ts without --ts-unit
+    assert "ts_unit" in out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--columns", "bogus=x"],
+        ["--columns", "ts"],
+        ["--ts-unit", "minutes"],
+        ["--tz", "Not/AZone"],
+    ],
+)
+def test_import_bad_arguments_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: list[str]
+) -> None:
+    code, _ = _import(tmp_path, monkeypatch, _own_csv(tmp_path), *extra)
+    assert code == 2
+
+
+@pytest.mark.parametrize("source", ["Bad", "cache"])
+def test_import_bad_source_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    code, _ = _import(tmp_path, monkeypatch, _own_csv(tmp_path), source=source)
+    assert code == 2
+
+
+def test_import_funding_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli_data, "_now", lambda: NOW)
+    p = tmp_path / "f.csv"
+    ts = [int((at(START) + timedelta(hours=8 * i)).timestamp()) for i in range(3)]
+    pl.DataFrame({"ts": ts, "rate": [0.0001] * 3}).write_csv(p)
+    base = ["data", "import-funding", str(p), "--symbol", "BTCUSDT", "--data-dir"]
+    base += [str(tmp_path / "data")]
+    ok = CliRunner().invoke(app, [*base, "--source", "mydata", "--ts-unit", "s"])
+    assert ok.exit_code == 0, ok.output
+    missing_unit = CliRunner().invoke(app, [*base, "--source", "mydata"])
+    assert missing_unit.exit_code == 1
+    bad = CliRunner().invoke(app, [*base, "--source", "mydata", "--columns", "nope=x"])
+    assert bad.exit_code == 2
+
+
+def test_check_source_limits_to_one_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    code, out = _import(
+        tmp_path, monkeypatch, _own_csv(tmp_path), "--columns", IMPORT_COLS, "--ts-unit", "ms"
+    )
+    assert code == 0, out
+    code, out = _import(
+        tmp_path,
+        monkeypatch,
+        _own_csv(tmp_path),
+        "--columns",
+        IMPORT_COLS,
+        "--ts-unit",
+        "ms",
+        source="other",
+    )
+    assert code == 0, out
+    data = str(tmp_path / "data")
+    only = CliRunner().invoke(app, ["data", "check", "--source", "mydata", "--data-dir", data])
+    assert only.exit_code == 0, only.output
+    assert "spot/klines/1d/BTCUSDT" in only.output
+    both = CliRunner().invoke(app, ["data", "check", "--data-dir", data])
+    assert both.output.count("spot/klines/1d/BTCUSDT") == 2
+    assert only.output.count("spot/klines/1d/BTCUSDT") == 1
+    bad = CliRunner().invoke(app, ["data", "check", "--source", "Bad", "--data-dir", data])
+    assert bad.exit_code == 2
