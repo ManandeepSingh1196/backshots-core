@@ -20,6 +20,7 @@ from bt.data.importer import (
     import_klines,
 )
 from bt.data.ingest import IngestResult
+from bt.engine.backtest import run_backtest
 
 NOW = datetime(2024, 6, 1, tzinfo=UTC)
 D0 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -271,3 +272,22 @@ def test_trades_cast_and_bad_cast(tmp_path: Path) -> None:
     txt = write_csv(tmp_path / "t3.csv", [day_ms(i) for i in range(2)], **bars(2), t=["a", "b"])
     with pytest.raises(DataError):
         run(cat, txt, cols=cols)
+
+
+def test_imported_data_without_quote_volume_runs_a_backtest(tmp_path: Path) -> None:
+    from shutil import copyfile
+
+    from bt.runs.reader import read_run
+    from tests.support.make_golden_fixture import FIXTURE_DIR
+    from tests.unit.test_backtest import cfg
+
+    root = tmp_path / "data"
+    root.mkdir()
+    copyfile(FIXTURE_DIR / "instruments.json", root / "instruments.json")
+    res = import_klines(
+        Catalog(root), ms_csv(tmp_path), "spot", "1d", "AAAUSDT",
+        columns=COLS, ts_unit="ms", now=NOW,
+    )  # fmt: skip
+    assert res.entry is not None
+    out = run_backtest(cfg(), data_dir=root, runs_dir=tmp_path / "runs")
+    assert read_run(out.run_dir).equity.height == 5
