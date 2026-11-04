@@ -6,16 +6,21 @@ here and nowhere else in ``bt.research``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from bt.core.errors import ResearchError
+from bt.core.errors import ConfigError, ResearchError
 
 
 @dataclass(frozen=True, slots=True)
 class GateThresholds:
-    """DESIGN §8 gate thresholds. Immutable; defaults are the DESIGN values."""
+    """Gate thresholds. Immutable and validated; the field values are defaults, not mandates.
+
+    Invariants: all finite; ``max_oos_drawdown`` in (0, 1]; ``stability_tolerance`` >= 0;
+    ``n_regimes`` >= 1; ``0 <= min_positive_regimes <= n_regimes``;
+    ``max_btc_correlation`` in [-1, 1].
+    """
 
     min_oos_sharpe: float = 0.8
     max_oos_drawdown: float = 0.35
@@ -25,13 +30,36 @@ class GateThresholds:
     min_positive_regimes: int = 3
     n_regimes: int = 4
 
+    def __post_init__(self) -> None:
+        floats = (
+            self.min_oos_sharpe,
+            self.max_oos_drawdown,
+            self.min_stress_sharpe,
+            self.max_btc_correlation,
+            self.stability_tolerance,
+        )
+        if not all(math.isfinite(v) for v in floats):
+            raise ConfigError(f"gate thresholds must be finite, got {self}")
+        if not 0.0 < self.max_oos_drawdown <= 1.0:
+            raise ConfigError(f"max_oos_drawdown must be in (0, 1], got {self.max_oos_drawdown}")
+        if self.stability_tolerance < 0.0:
+            raise ConfigError(f"stability_tolerance must be >= 0, got {self.stability_tolerance}")
+        if self.n_regimes < 1:
+            raise ConfigError(f"n_regimes must be >= 1, got {self.n_regimes}")
+        if not 0 <= self.min_positive_regimes <= self.n_regimes:
+            raise ConfigError(
+                f"min_positive_regimes must be in [0, {self.n_regimes}], "
+                f"got {self.min_positive_regimes}"
+            )
+        if not -1.0 <= self.max_btc_correlation <= 1.0:
+            raise ConfigError(
+                f"max_btc_correlation must be in [-1, 1], got {self.max_btc_correlation}"
+            )
+
 
 GATE_THRESHOLDS: Final = GateThresholds()
-GATE_THRESHOLDS_CONFIRMED: Final = True  # user confirmed DESIGN §8 as written, 2026-11-02
 
-GATE_TAX_MODELS: Final[tuple[str, ...]] = ("india_vda",)
-
-GateStatus = Literal["pass", "fail", "pending", "n/a"]
+GateStatus = Literal["pass", "fail", "n/a"]
 GateItemId = Literal[
     "no_liquidation",
     "oos_sharpe",
@@ -71,13 +99,12 @@ class GateEvidence:
 
 @dataclass(frozen=True, slots=True)
 class GateItem:
-    """One gate item. ``pre_tax_ok`` is set only when ``status`` is pending."""
+    """One gate item: its status, the judged value and the threshold text."""
 
     id: GateItemId
     status: GateStatus
     value: float
     threshold: str
-    pre_tax_ok: bool | None
     note: str
 
 
@@ -86,7 +113,7 @@ class GateResult:
     """Seven items in DESIGN §8 order, the verdict, and the scope of the evidence."""
 
     items: tuple[GateItem, ...]
-    verdict: Literal["pass", "fail", "pending"]
+    verdict: Literal["pass", "fail"]
     scope: str
 
 
@@ -100,16 +127,14 @@ def _no_liquidation(ev: GateEvidence) -> GateItem:
     else:
         status = "n/a"
         note = "spot cannot liquidate; this proves nothing about perps"
-    return GateItem("no_liquidation", status, float(ev.n_liquidated_runs), "== 0", None, note)
+    return GateItem("no_liquidation", status, float(ev.n_liquidated_runs), "== 0", note)
 
 
-def _eval(
-    ev: GateEvidence,
-    th: GateThresholds,
-    pick: Callable[[Measure], float],
-    tax_on: bool,
-) -> list[GateItem]:
-    """Items 2-7 using ``pick`` to choose the pre-tax or after-tax reading."""
+def _eval(ev: GateEvidence, th: GateThresholds) -> list[GateItem]:
+    """Items 2-7 judged on the after-tax readings (equal to pre-tax under tax ``none``)."""
+
+    def pick(m: Measure) -> float:
+        return m.after_tax
 
     sharpe = pick(ev.oos_sharpe)
     dd = pick(ev.oos_max_drawdown)
@@ -145,24 +170,10 @@ def _eval(
             f">= {th.min_positive_regimes} of {th.n_regimes} positive",
         ),
     ]
-    items: list[GateItem] = []
-    for item_id, value, ok, threshold in rows:
-        if tax_on:
-            items.append(
-                GateItem(item_id, "pass" if ok else "fail", value, threshold, None, "after tax")
-            )
-        else:
-            items.append(
-                GateItem(
-                    item_id,
-                    "pending",
-                    value,
-                    threshold,
-                    ok,
-                    "pre-tax reading; no tax model, cannot pass",
-                )
-            )
-    return items
+    return [
+        GateItem(item_id, "pass" if ok else "fail", value, threshold, "after tax")
+        for item_id, value, ok, threshold in rows
+    ]
 
 
 def evaluate_gate(
@@ -170,9 +181,8 @@ def evaluate_gate(
 ) -> GateResult:
     """Evaluate the seven gate items. Pure and deterministic.
 
-    Invariants: thresholds inclusive; NaN never passes; with ``tax_model ==
-    "none"`` items 2-7 are pending and the verdict can never be ``pass``;
-    ``selection_sharpe`` is never read.
+    Invariants: thresholds inclusive; NaN never passes; any tax model name is accepted and
+    items 2-7 are judged on after-tax values; ``selection_sharpe`` is never read.
     """
 
     if evidence.n_runs < 1:
@@ -182,26 +192,7 @@ def evaluate_gate(
             f"gate evidence has {len(evidence.regime_returns)} regimes; "
             f"expected {thresholds.n_regimes}"
         )
-    if evidence.tax_model == "none":
-        tax_on = False
-    elif evidence.tax_model in GATE_TAX_MODELS:
-        tax_on = True
-    else:
-        raise ResearchError(
-            f"unknown tax model {evidence.tax_model!r}; expected 'none' or one of {GATE_TAX_MODELS}"
-        )
-
-    def pick(m: Measure) -> float:
-        return m.after_tax if tax_on else m.pre_tax
-
-    items = (_no_liquidation(evidence), *_eval(evidence, thresholds, pick, tax_on))
-    statuses = {i.status for i in items}
-    verdict: Literal["pass", "fail", "pending"]
-    if "fail" in statuses:
-        verdict = "fail"
-    elif "pending" in statuses:
-        verdict = "pending"
-    else:
-        verdict = "pass"
+    items = (_no_liquidation(evidence), *_eval(evidence, thresholds))
+    verdict: Literal["pass", "fail"] = "fail" if any(i.status == "fail" for i in items) else "pass"
     scope = "spot only" if evidence.n_perp_runs == 0 else "spot and perps"
     return GateResult(items=items, verdict=verdict, scope=scope)

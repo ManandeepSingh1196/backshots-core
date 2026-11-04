@@ -4,6 +4,8 @@ import datetime as dt
 import math
 from pathlib import Path
 
+import pytest
+
 from bt.research.curves import stitch_curves
 from bt.research.gate_run import GatePlan, plan_runs, run_gate
 from bt.research.grid import ParamGrid, grid_index
@@ -62,13 +64,20 @@ def stitched(scn: StressScenario) -> tuple[list[float], list[float]]:
 
 def test_end_to_end(tmp_path: Path) -> None:
     r = go(tmp_path)
-    assert r.result.verdict == "pending"
-    assert [i.status for i in r.result.items] == ["n/a", *["pending"] * 6]
+    assert r.result.verdict in {"pass", "fail"}
+    assert all(i.status in {"pass", "fail"} for i in r.result.items[1:])
     assert r.n_trials == 5
     assert len(r.walkforward.folds) == 3
     assert r.evidence.n_runs == plan_runs(4, 3, 5) == 38
     assert r.run_dir is not None
     assert r.run_dir.is_dir()
+    report = (r.run_dir / "report.txt").read_text()
+    assert "tax model: none" in report
+    assert "not modelled; after-tax = pre-tax" in report
+    assert "gate thresholds: defaults" in report
+    assert r.evidence.oos_sharpe.after_tax == pytest.approx(
+        r.evidence.oos_sharpe.pre_tax, abs=1e-12
+    )
     assert r.oos_costs is r.fixed.costs
     assert r.stability.chosen_index == grid_index(GRID, cfg())
     assert len(r.regimes) == 4

@@ -82,7 +82,8 @@ def test_gate(tmp_path: Path, grid: Path) -> None:
     base = ["gate", "--grid", str(grid), *set_args(), "--prior-trials", "1", *common(tmp_path)]
     ok = runner.invoke(app, [*base, "--dataset", "design", *plan])
     assert ok.exit_code == 0, ok.output
-    assert "Verdict: PENDING" in ok.output
+    assert "Verdict: PENDING" not in ok.output
+    assert "tax model: none" in ok.output
     assert runner.invoke(app, [*base, "--dataset", "design"]).exit_code == 2
     assert runner.invoke(app, [*base, *plan]).exit_code == 2
     no_trials = ["gate", "--grid", str(grid), *set_args(), "--dataset", "design", *plan]

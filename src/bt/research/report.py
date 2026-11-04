@@ -23,7 +23,7 @@ from bt.analytics.report import (
 )
 from bt.core.errors import ConfigError
 from bt.execution.slippage import DEFAULT_IMPACT_K
-from bt.research.gate import GATE_THRESHOLDS_CONFIRMED
+from bt.research.gate import GATE_THRESHOLDS
 from bt.research.splits import DESIGN_END, VALIDATION_END, ResearchAccess
 from bt.runs.fingerprint import canonical_json
 
@@ -488,13 +488,7 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
         "Promotion gate", run.access, pending, width, folds[0].test.config if folds else None
     )
     out.append(f"Tax model: {run.tax_model}")
-    if not GATE_THRESHOLDS_CONFIRMED:
-        out += _wrap(
-            "Thresholds are unconfirmed (DESIGN section 13 open question); "
-            "they are placeholders, not agreed gates",
-            width,
-            "  ",
-        )
+    out.append(f"gate thresholds: {'defaults' if run.thresholds == GATE_THRESHOLDS else 'custom'}")
 
     out += ["", "OOS Sharpe, fixed config (the judged reading)"]
     out.append(
@@ -509,24 +503,18 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
 
     out += ["", "Gate items"]
     for n, item in enumerate(run.result.items, start=1):
-        label = "pre-tax reading" if item.status == "pending" else "after-tax"
         line = (
-            f"{n}. {item.id:<17} {item.status.upper():<8} value {_num(item.value)} ({label})"
+            f"{n}. {item.id:<17} {item.status.upper():<8} value {_num(item.value)} (after-tax)"
             f"  threshold {item.threshold}"
         )
-        if item.pre_tax_ok is not None:
-            line += f"  pre-tax ok: {'yes' if item.pre_tax_ok else 'no'}"
         out += _wrap(line, width, "     ")
         out += _wrap(item.note, width, "       ") if item.note else []
-    n_miss = sum(1 for i in run.result.items if i.status == "pending" and i.pre_tax_ok is False)
-    n_pend = sum(1 for i in run.result.items if i.status == "pending")
     out.append("")
-    out.append(f"Verdict: {run.result.verdict.upper()}")
-    if run.result.verdict == "pending":
-        out.append("This is not a pass.")
+    verdict = f"Verdict: {run.result.verdict.upper()}   tax model: {run.tax_model}"
+    if run.tax_model == "none":
+        verdict += "   tax not modelled; after-tax = pre-tax"
+    out += _wrap(verdict, width, "  ")
     out.append(f"scope: {run.result.scope}")
-    if n_pend > 0:
-        out.append(f"{n_miss} pending item(s) already miss on pre-tax numbers")
 
     out += ["", "Evidence (fixed config on the walk-forward test windows)"]
     out += _table(["measure", "pre-tax", "after-tax"], _measure_rows(run, pending), width)
