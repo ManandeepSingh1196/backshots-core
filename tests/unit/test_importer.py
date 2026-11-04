@@ -291,3 +291,30 @@ def test_imported_data_without_quote_volume_runs_a_backtest(tmp_path: Path) -> N
     assert res.entry is not None
     out = run_backtest(cfg(), data_dir=root, runs_dir=tmp_path / "runs")
     assert read_run(out.run_dir).equity.height == 5
+
+
+def test_close_time_stamps_are_rejected_as_off_grid(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "data", "mydata")
+    stamps = [f"2024-01-0{d}T23:59:59.999Z" for d in (1, 2, 3)]
+    res = run(cat, iso_csv(tmp_path, stamps), unit=None)
+    assert res.entry is None
+    assert any("off 1d grid" in e for e in res.report.errors)
+
+
+def test_header_only_csv_says_no_rows(tmp_path: Path) -> None:
+    p = tmp_path / "empty.csv"
+    p.write_text("time,o,h,l,c,v\n")
+    with pytest.raises(DataError, match="no rows"):
+        run(Catalog(tmp_path / "data", "mydata"), p, unit=None)
+
+
+def test_tz_with_offset_timestamps_is_an_error(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "data", "mydata")
+    p = iso_csv(tmp_path, ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"])
+    with pytest.raises(DataError, match="remove tz"):
+        run(cat, p, unit=None, tz="Asia/Kolkata")
+    q = tmp_path / "aware.parquet"
+    aware = [D0, D0 + timedelta(days=1)]
+    pl.DataFrame({"time": aware, **bars(2)}).write_parquet(q)
+    with pytest.raises(DataError, match="remove tz"):
+        run(cat, q, unit=None, tz="UTC")

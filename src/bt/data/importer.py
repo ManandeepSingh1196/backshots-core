@@ -1,7 +1,9 @@
 """Bring-your-own data: import CSV/Parquet OHLCV and funding into the catalog.
 
-Data is never repaired: no sorting, deduplication, filling, clipping or resampling. The
-converted frame goes to `validate_*` unchanged; any validation error leaves nothing stored.
+`ts` is the bar OPEN time (UTC); a file stamped at bar close (e.g. 23:59:59.999) is off the
+timeframe grid and is rejected. Data is never repaired: no sorting, deduplication, filling,
+clipping or resampling. The converted frame goes to `validate_*` unchanged; any validation
+error leaves nothing stored.
 Nothing here reads the system clock: `now` is always an argument.
 """
 
@@ -46,8 +48,9 @@ _UTC_US: Final = pl.Datetime("us", "UTC")
 class KlineColumns:
     """Target kline column -> name in the user's file.
 
-    Invariants: `ts` is the bar OPEN time. `quote_volume=None` means the column is derived
-    as `volume * (high + low + close) / 3`; `trades=None` means null.
+    Invariants: `ts` is the bar OPEN time (UTC), never the close time.
+    `quote_volume=None` means the column is derived as `volume * (high + low + close) / 3`;
+    `trades=None` means null.
     """
 
     ts: str = "ts"
@@ -164,18 +167,24 @@ def _string_ts(s: pl.Series, tz: str | None) -> pl.Series:
     except pl.exceptions.PolarsError as e:
         raise DataError(f"ts column {s.name!r}: cannot parse ISO-8601 timestamps: {e}") from e
     if vals.len() and aware.all():
+        if tz is not None:
+            raise DataError(f"ts column {s.name!r} already carries UTC offsets; remove tz={tz!r}")
         return parsed.dt.convert_time_zone("UTC")
     return _localize(parsed, tz)
 
 
 def _to_ts(s: pl.Series, ts_unit: TsUnit | None, tz: str | None, now: datetime) -> pl.Series:
     dtype = s.dtype
+    if s.len() == 0:
+        raise DataError(f"ts column {s.name!r}: no rows in the file")
     if dtype.is_numeric():
         out = _numeric_ts(s, ts_unit, now)
     elif dtype == pl.String:
         out = _string_ts(s, tz)
     elif isinstance(dtype, pl.Datetime):
         out = s.cast(pl.Datetime("us", dtype.time_zone))
+        if dtype.time_zone and tz is not None:
+            raise DataError(f"ts column {s.name!r} is timezone-aware; remove tz={tz!r}")
         out = out.dt.convert_time_zone("UTC") if dtype.time_zone else _localize(out, tz)
     elif dtype == pl.Date:
         out = _localize(s.cast(pl.Datetime("us")), tz)

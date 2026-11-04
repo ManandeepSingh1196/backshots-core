@@ -329,7 +329,10 @@ def import_(
     timeframe: Annotated[str, typer.Option("--timeframe", help="1d or 4h.")],
     source: _SourceOpt,
     columns: Annotated[
-        str | None, typer.Option("--columns", help="Mapping like ts=time,open=o,close=c.")
+        str | None,
+        typer.Option(
+            "--columns", help="Mapping like ts=time,open=o,close=c. ts = bar OPEN time (UTC)."
+        ),
     ] = None,
     ts_unit: _TsUnitOpt = None,
     tz: _TzOpt = None,
@@ -363,7 +366,10 @@ def import_funding_(
     symbol: Annotated[str, typer.Option("--symbol", help="Perp symbol, e.g. BTCUSDT.")],
     source: _SourceOpt,
     columns: Annotated[
-        str | None, typer.Option("--columns", help="Mapping like ts=time,rate=r,mark_price=m.")
+        str | None,
+        typer.Option(
+            "--columns", help="Mapping like ts=time,rate=r,mark_price=m. ts = event time."
+        ),
     ] = None,
     ts_unit: _TsUnitOpt = None,
     tz: _TzOpt = None,
