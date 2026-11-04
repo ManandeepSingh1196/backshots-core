@@ -1,0 +1,4 @@
+[[instrument]]
+venue_symbol = "MYCOINUSDT"
+kind = "spot"
+taker_fee = 0.002
