@@ -22,6 +22,7 @@ BASE = [
     "universe.kind=spot",
     "costs.slippage.model=fixed_bps",
     "costs.slippage.bps=5",
+    "costs.tax.model=none",
 ]
 GRID = ParamGrid(axes=(("fast", (10, 20)), ("slow", (50, 100))))
 PLAN = GatePlan(dt.date(2023, 1, 1), dt.date(2023, 12, 31), 6, 2)

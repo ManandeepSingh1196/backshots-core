@@ -49,6 +49,9 @@ targets = {targets}
 model = "fixed_bps"
 bps = 10
 
+[costs.tax]
+model = "none"
+
 [engine]
 gap_buffer = 0
 perp_leverage = 2

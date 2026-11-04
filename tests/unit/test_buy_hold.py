@@ -71,7 +71,7 @@ def test_retry_after_gap(tmp_path: Path) -> None:
             },
             "universe": {"symbols": ["AAAUSDT"], "kind": "spot"},
             "params": {},
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}},
+            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}, "tax": {"model": "none"}},
         }
     )
     res = run_backtest(cfg, data_dir=FIXTURE_DIR, runs_dir=tmp_path)

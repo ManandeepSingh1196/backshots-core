@@ -212,7 +212,7 @@ def test_refusals_happen_before_data(tmp_path: Path) -> None:
 
 
 def test_perp_and_tax_refused() -> None:
-    perp = load_config(None, [*MA_CROSS, "universe.kind=perp"])
+    perp = load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=none"])
     with pytest.raises(ResearchError, match="T048"):
         simulate(perp, data_dir=CROSSCHECK_DIR)
     with pytest.raises(ConfigError, match="perp tax"):  # config refuses it before any data read

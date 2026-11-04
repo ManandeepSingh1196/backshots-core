@@ -244,7 +244,7 @@ def test_tax_model_gives_a_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 def test_no_tax_is_pending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install(monkeypatch, Script())
-    r = go(tmp_path)
+    r = go(tmp_path, cfg("costs.tax.model=none"))
     assert r.result.verdict == "pending"
     assert r.oos_costs is r.fixed.costs
     assert not r.any_killed

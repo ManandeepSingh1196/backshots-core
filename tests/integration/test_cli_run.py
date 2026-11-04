@@ -37,6 +37,9 @@ buys = { AAAUSDT = 5.0 }
 [costs.slippage]
 model = "fixed_bps"
 bps = 10
+
+[costs.tax]
+model = "none"
 """
 
 runner = CliRunner()
@@ -104,6 +107,8 @@ def test_overrides_and_positional_strategy(tmp_path: Path) -> None:
             "run.inr_per_usdt=85",
             "--set",
             "costs.slippage.bps=10",
+            "--set",
+            "costs.tax.model=none",
             "--data-dir",
             str(FIXTURE_DIR),
             "--runs-dir",
@@ -272,3 +277,30 @@ def test_list_no_subcommand() -> None:
     res = runner.invoke(app, ["list"])
     assert "strategies" in res.output
     assert "Traceback" not in res.output
+
+
+def _spot_args(tmp: Path, *extra: str) -> list[str]:
+    sets = [
+        "run.start=2024-01-01",
+        "run.end=2024-01-05",
+        'universe.symbols=["AAAUSDT"]',
+        "params.buys={AAAUSDT=5.0}",
+        "run.initial_equity_inr=85000",
+        "run.inr_per_usdt=85",
+        "costs.slippage.bps=10",
+        *extra,
+    ]
+    args = ["run", "test_buy_once", "--data-dir", str(FIXTURE_DIR), "--runs-dir", str(tmp / "runs")]
+    for x in sets:
+        args += ["--set", x]
+    return args
+
+
+def test_minimal_spot_config_is_taxed_by_default(tmp_path: Path) -> None:
+    res = runner.invoke(app, _spot_args(tmp_path))
+    assert res.exit_code == 0, res.output
+    (d,) = visible(tmp_path / "runs")
+    assert 'model = "india_vda"' in (d / "config.toml").read_text()
+    report = read_run(d).report
+    assert "pending (tax model none)" not in report
+    assert "TDS" in report
