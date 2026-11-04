@@ -18,6 +18,7 @@ SETS = [
     "universe.kind=spot",
     "costs.slippage.model=fixed_bps",
     "costs.slippage.bps=5",
+    "costs.tax.model=none",
 ]
 GRID = "[params]\nfast = [10, 20]\nslow = [50, 100]\n"
 

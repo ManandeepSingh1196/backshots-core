@@ -34,6 +34,7 @@ SETS = [
     "universe.kind=perp",
     "params.targets=[{AAAUSDT-PERP=1.0}]",
     "costs.slippage.bps=10",
+    "costs.tax.model=none",
     "engine.gap_buffer=0",
     "engine.perp_leverage=2",
     'engine.max_drawdown_kill="off"',
@@ -150,6 +151,7 @@ def test_tsmom_runs_on_synthetic_perps(tmp_path: Path) -> None:
         "params.lookbacks=[20,60]",
         "params.vol_window=20",
         "costs.slippage.bps=5",
+        "costs.tax.model=none",
     ]
     for s in sets:
         args += ["--set", s]
@@ -167,3 +169,17 @@ def test_tsmom_runs_on_synthetic_perps(tmp_path: Path) -> None:
     flows = run.trades.filter(pl.col("event") == "funding")["cash_flow"].sum()
     assert run.metrics["cost_funding_usdt"] == pytest.approx(-float(flows), abs=TOL)
     assert run.trades.filter(pl.col("event") == "funding").height > 0
+
+
+def test_perp_needs_explicit_tax_none(tmp_path: Path) -> None:
+    base = cli_args(FIXTURE_DIR, tmp_path / "runs")
+    i = base.index("costs.tax.model=none")
+    missing = base[: i - 1] + base[i + 1 :]
+    res = runner.invoke(app, missing)
+    assert res.exit_code != 0
+    assert "pending CA" in res.output
+    assert visible(tmp_path / "runs") == []
+    ok = runner.invoke(app, base)
+    assert ok.exit_code == 0, ok.output
+    (d,) = visible(tmp_path / "runs")
+    assert "pending (CA)" in read_run(d).report

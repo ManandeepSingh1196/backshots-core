@@ -71,7 +71,11 @@ def cfg(
             },
             "universe": {"symbols": list(symbols), "kind": kind},
             "params": {"buys": {"AAAUSDT": 5.0}} if params is None else params,
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}, **(costs or {})},
+            "costs": {
+                "slippage": {"model": "fixed_bps", "bps": 10},
+                "tax": {"model": "none"},
+                **(costs or {}),
+            },
             "engine": engine or {},
         }
     )

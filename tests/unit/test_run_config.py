@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from bt.core.errors import BtError, ConfigError, RunError, StrategyError
 from bt.runs.config import (
     AssumedRampConfig,
+    CostsSection,
     IndiaVdaConfig,
     RunConfig,
     config_to_toml,
@@ -111,7 +112,7 @@ def test_minimal_defaults(tmp_path: Path) -> None:
     assert c.universe.symbols == ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
     assert c.universe.kind == "spot"
     assert c.costs.slippage.bps == pytest.approx(5.0, abs=1e-12)
-    assert c.costs.tax.model == "none"
+    assert c.costs.tax == IndiaVdaConfig()
     assert c.engine.max_drawdown_kill == pytest.approx(0.40, abs=1e-12)
     assert c.engine.order_ttl_bars == 3
 
@@ -384,7 +385,7 @@ b = [20, 60]
 [costs]
 fees = "venue"
 slippage = { model = "fixed_bps", bps = 5.0 }
-tax = { model = "none" }
+tax = { model = "india_vda", rate = 0.3, cess = 0.04, perp_taxed_as_vda = true, funding_taxable = true, tds_rate = 0.01, fees_deductible = false }
 ramp = { model = "assumed", on_bps = 100.0, off_bps = 100.0, label = "INR<->USDT ramp: assumed 1% each way, unverified" }
 
 [engine]
@@ -475,7 +476,9 @@ def test_fees_deductible(tmp_path: Path) -> None:
 def test_perp_india_vda_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="pending CA"):
         _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
-    c = _load(tmp_path, MINIMAL, ["universe.kind=perp"])
+    with pytest.raises(ConfigError, match="pending CA"):
+        _load(tmp_path, MINIMAL, ["universe.kind=perp"])
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=none"])
     assert c.costs.tax.model == "none"
     c = _load(tmp_path, MINIMAL, ["universe.kind=spot", "costs.tax.model=india_vda"])
     assert c.costs.tax == IndiaVdaConfig()
@@ -499,3 +502,7 @@ def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:
     ):
         c = _load(tmp_path, MINIMAL, ov)
         assert RunConfig.model_validate(tomllib.loads(config_to_toml(c))) == c
+
+
+def test_costs_section_tax_defaults_to_india_vda() -> None:
+    assert CostsSection().tax == IndiaVdaConfig()

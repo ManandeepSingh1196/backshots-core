@@ -191,7 +191,7 @@ class CostsSection(BaseModel):
 
     fees: Literal["venue"] = "venue"
     slippage: FixedBpsSlippage = FixedBpsSlippage()
-    tax: Annotated[NoTaxConfig | IndiaVdaConfig, Field(discriminator="model")] = NoTaxConfig()
+    tax: Annotated[NoTaxConfig | IndiaVdaConfig, Field(discriminator="model")] = IndiaVdaConfig()
     ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = (
         AssumedRampConfig()
     )

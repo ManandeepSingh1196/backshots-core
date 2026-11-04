@@ -33,7 +33,7 @@ def golden_config() -> RunConfig:
             },
             "universe": {"symbols": ["BBBUSDT", "AAAUSDT"], "kind": "spot"},
             "params": {"buys": {"AAAUSDT": 5.0}},
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}},
+            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}, "tax": {"model": "none"}},
         }
     )
 

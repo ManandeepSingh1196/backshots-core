@@ -39,6 +39,9 @@ targets = {targets}
 [costs.slippage]
 model = "fixed_bps"
 bps = 10
+
+[costs.tax]
+model = "none"
 """
 
 MAIN_TARGETS = (
