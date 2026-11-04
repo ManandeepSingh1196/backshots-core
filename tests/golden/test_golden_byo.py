@@ -59,6 +59,7 @@ RUN_SETS = (
     'universe.kind="spot"',
     'data.source="mysrc"',
     'costs.slippage={model="fixed_bps",bps=10}',
+    'costs.tax={model="none"}',
     'costs.ramp={model="none"}',
 )
 
@@ -177,6 +178,13 @@ def test_byo_rerun_is_identical(workspace: Path) -> None:
     assert a.name == b.name
     names = sorted(p.name for p in a.iterdir())
     assert names == sorted(p.name for p in b.iterdir())
+    clock = ("started_at", "finished_at", "wall_seconds")
+    meta_a = json.loads((a / "meta.json").read_text(encoding="utf-8"))
+    meta_b = json.loads((b / "meta.json").read_text(encoding="utf-8"))
+    for key in clock:
+        meta_a.pop(key)
+        meta_b.pop(key)
+    assert meta_a == meta_b
     for name in names:
         if name == "meta.json":
             continue
