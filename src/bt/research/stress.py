@@ -25,9 +25,10 @@ from bt.research.simulate import (
     StressScenario,
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
+    check_slice_coverage,
     run_jobs,
 )
-from bt.research.splits import ResearchAccess, check_research_access
+from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.research.store import write_research
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import data_fingerprint
@@ -131,7 +132,10 @@ def run_stress(
     max_runs: int = MAX_RUNS,
 ) -> StressResult:
     """Run the baseline then each scenario and write one research directory."""
-    check_research_access(config.run.start, config.run.end, access)
+    check_research_access(
+        config.run.start, config.run.end, access, splits=Splits.from_config(config)
+    )
+    check_slice_coverage(config, access, data_dir)
     _check_names(scenarios)
     check_budget(len(scenarios) + 1, max_runs)
     base = resolve_config(config)
@@ -204,7 +208,7 @@ def stress_folds(
     if not test_configs:
         raise ConfigError("stress_folds: no test configs")
     for c in test_configs:
-        check_research_access(c.run.start, c.run.end, access)
+        check_research_access(c.run.start, c.run.end, access, splits=Splits.from_config(c))
     jobs = [SimJob(c, s, access) for s in scenarios for c in test_configs]
     results = run_jobs(jobs, data_dir=data_dir, workers=workers)
     n = len(test_configs)

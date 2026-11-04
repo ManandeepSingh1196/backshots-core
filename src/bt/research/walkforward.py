@@ -23,9 +23,16 @@ from bt.research.simulate import (
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
     benchmark_curve,
+    check_slice_coverage,
     run_jobs,
 )
-from bt.research.splits import Fold, ResearchAccess, check_research_access, walk_forward_folds
+from bt.research.splits import (
+    Fold,
+    ResearchAccess,
+    Splits,
+    check_research_access,
+    walk_forward_folds,
+)
 from bt.research.store import write_research
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import canonical_json, data_fingerprint
@@ -155,7 +162,10 @@ def run_walkforward(
     max_runs: int = MAX_RUNS,
 ) -> WalkForwardResult:
     """Select on each train window, run on the next test window, stitch and write the result."""
-    check_research_access(config.run.start, config.run.end, access)
+    check_research_access(
+        config.run.start, config.run.end, access, splits=Splits.from_config(config)
+    )
+    check_slice_coverage(config, access, data_dir)
     folds = walk_forward_folds(config.run.start, config.run.end, train_months, test_months)
     n_folds = len(folds)
     check_budget(grid.size * n_folds + n_folds, max_runs)

@@ -64,7 +64,14 @@ ENTRIES: dict[str, Entry] = {
 }
 NO_DEFAULT_ACCESS = {"run_gate"}
 # take a RunConfig but never read market data: pure grid and key maths, and the research-dir writer
-NO_DATA_ACCESS = {"grid_index", "research_hash", "write_research", "expand_grid"}
+# check_slice_coverage reads only the catalog manifest, never a bar
+NO_DATA_ACCESS = {
+    "grid_index",
+    "research_hash",
+    "write_research",
+    "expand_grid",
+    "check_slice_coverage",
+}
 
 
 def cfg(start: str, end: str) -> RunConfig:

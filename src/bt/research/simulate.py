@@ -30,7 +30,7 @@ from bt.engine.backtest import (
 from bt.engine.delay import DelayedStrategy as DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
-from bt.research.splits import ResearchAccess, check_research_access
+from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.runs.config import RunConfig, resolve_config
 from bt.runs.fingerprint import window_coverage
 from bt.runs.frames import equity_frame
@@ -150,6 +150,43 @@ def _bench_curve(
         raise DataError(f"benchmark {BENCHMARK_SYMBOL}: {exc}") from exc
 
 
+def check_slice_coverage(config: RunConfig, access: ResearchAccess, data_dir: Path) -> None:
+    """Raise ResearchError if the active splits leave the slice `access` uses without data.
+
+    The slice is the design set (up to design_end) or the validation set (the days after
+    design_end up to validation_end), judged by the catalog's first and last bar of the
+    universe. A catalog without the universe's data is left to the data errors that follow.
+    """
+    splits = Splits.from_config(config)
+    cfg = resolve_config(config)
+    try:
+        catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
+        rng = catalog.date_range(cfg.universe.kind, cfg.run.timeframe, cfg.universe.symbols)
+    except DataError:
+        return  # the data errors that follow name the problem
+    if rng is None:
+        return
+    first, last = rng
+    if access == "design":
+        name, lo, hi = "design", None, splits.design_end
+        empty = first > hi
+    else:
+        name, lo, hi = "validation", splits.validation_start, splits.validation_end
+        empty = first > hi or last < lo
+    if empty:
+        span = f"..{hi}" if lo is None else f"{lo}..{hi}"
+        raise ResearchError(
+            f"the {name} slice {span} has no catalog data for the universe "
+            f"(data covers {first}..{last}); "
+            + (
+                "the splits are the defaults"
+                if splits.is_default
+                else f"set research.splits (design_end {splits.design_end}, "
+                f"validation_end {splits.validation_end})"
+            )
+        )
+
+
 def simulate(
     config: RunConfig,
     *,
@@ -158,7 +195,9 @@ def simulate(
     scenario: StressScenario = BASELINE,
 ) -> SimResult:
     """Run one spot backtest in memory under `scenario`; writes nothing, reads no clock."""
-    check_research_access(config.run.start, config.run.end, access)
+    check_research_access(
+        config.run.start, config.run.end, access, splits=Splits.from_config(config)
+    )
     cfg = resolve_config(config)
     if cfg.universe.kind == "perp":
         raise ResearchError("simulate runs spot only; perps need the parked tickets T048-T050")
@@ -272,7 +311,9 @@ def benchmark_curve(
     access: ResearchAccess = "design",
 ) -> tuple[list[datetime], list[float]] | None:
     """Buy-and-hold BTCUSDT spot curve over the run window, or None without usable data."""
-    check_research_access(config.run.start, config.run.end, access)
+    check_research_access(
+        config.run.start, config.run.end, access, splits=Splits.from_config(config)
+    )
     cfg = resolve_config(config)
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     bench = _benchmark_instrument(catalog, cfg.run.timeframe)
