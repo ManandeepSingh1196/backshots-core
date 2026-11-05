@@ -394,7 +394,9 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
         return json.loads((run_dir / "meta.json").read_text())
 
     meta = run_once("r1")
-    entries = cast("list[dict[str, str]]", meta["strategy_files"])
+    all_entries = cast("list[dict[str, str]]", meta["strategy_files"])
+    assert any(e["module"] == "bt.examples.buy_hold" for e in all_entries)
+    entries = [e for e in all_entries if not e["module"].startswith("bt.examples")]
     assert len(entries) == 1
     assert entries[0]["path"] == str(f.resolve())
     assert entries[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
@@ -406,7 +408,11 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
 
     registry._REGISTRY.pop("t079_user")  # pyright: ignore[reportPrivateUsage]
     meta2 = run_once("r2")
-    entries2 = cast("list[dict[str, str]]", meta2["strategy_files"])
+    entries2 = [
+        e
+        for e in cast("list[dict[str, str]]", meta2["strategy_files"])
+        if not e["module"].startswith("bt.examples")
+    ]
     assert entries2[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
     assert entries2[0]["sha256"] != first
 

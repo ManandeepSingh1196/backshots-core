@@ -189,6 +189,6 @@ def test_collecting_module_does_not_import_vectorbt() -> None:
 
 
 def test_src_and_strategies_do_not_mention_vectorbt() -> None:
-    for d in ("src", "examples"):
+    for d in ("src",):
         for p in (ROOT / d).rglob("*.py"):
             assert "vectorbt" not in p.read_text(encoding="utf-8"), p

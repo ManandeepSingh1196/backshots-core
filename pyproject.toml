@@ -52,7 +52,7 @@ select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF", "DTZ", "ANN", "PT", "N"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests"]
+include = ["src", "tests"]
 exclude = [".worktrees", ".venv", "data", "runs", "**/__pycache__"]
 venvPath = "."
 venv = ".venv"

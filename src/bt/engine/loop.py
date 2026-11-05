@@ -58,7 +58,7 @@ class EngineConfig:
     """
 
     close_at_end: bool = True
-    max_drawdown_kill: float | None = 0.40
+    max_drawdown_kill: float | None = None
     rebalance_band: float = 0.02
     global_max_leverage: float = 2.0
     buy_buffer: float = 0.0055

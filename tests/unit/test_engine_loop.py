@@ -404,7 +404,9 @@ def test_costs_flow() -> None:
 
 def test_dust_kill_rejected_then_closed_at_end() -> None:
     bars = [flat(A, 1, 125), oc(A, 2, 125, 20), flat(A, 3, 20)]
-    r = run(bars, {d(1): [buy("b1", qty=0.04)]}, cash=10.0)
+    r = run(
+        bars, {d(1): [buy("b1", qty=0.04)]}, cash=10.0, config=EngineConfig(max_drawdown_kill=0.40)
+    )
     assert r.result.killed_at == d(2)
     kill_id = "bt-kill-AAAUSDT-202401020000"
     assert records(r, kill_id) == [(d(2), OrderStatus.REJECTED, "below_min_notional")]

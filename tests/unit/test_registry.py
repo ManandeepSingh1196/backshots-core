@@ -184,7 +184,9 @@ def test_dotted_module_and_package_sources(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.delitem(sys.modules, "solo_t079", raising=False)
     assert [n for n, _ in list_strategies(["solo_t079"])] == ["solo"]
     assert [n for n, _ in list_strategies(["mypkg_t079"])] == ["one", "solo"]
-    modules = {m for m, _, _ in loaded_strategy_files(["mypkg_t079"])}
+    modules = {
+        m for m, _, _ in loaded_strategy_files(["mypkg_t079"]) if not m.startswith("bt.examples")
+    }
     assert modules == {"mypkg_t079", "mypkg_t079.one"}
 
 
@@ -234,7 +236,32 @@ def test_hash_is_of_bytes_executed_not_current_bytes(tmp_path: Path) -> None:
     original = f.read_bytes()
     load_strategy_sources([str(f)])
     f.write_text(f.read_text() + "\n# edited after import\n")
-    (entry,) = strategy_file_entries(loaded_strategy_files([str(f)]))
+    (entry,) = (
+        e
+        for e in strategy_file_entries(loaded_strategy_files([str(f)]))
+        if not e.module.startswith("bt.examples")
+    )
     assert entry.sha256 == hashlib.sha256(original).hexdigest()
     assert entry.sha256 != hashlib.sha256(f.read_bytes()).hexdigest()
     assert entry.path == str(f.resolve())
+
+
+def test_examples_recorded_in_loaded_files_and_second_lookup_imports_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bt.strategy import registry
+
+    monkeypatch.setattr(registry, "_REGISTRY", {})
+    monkeypatch.setattr(registry, "_LOADED", {})
+    for m in [m for m in sys.modules if m.startswith(EXAMPLES_PREFIX + ".")]:
+        monkeypatch.delitem(sys.modules, m)
+    get_strategy("buy_hold")
+    mods = {m for m, _, _ in loaded_strategy_files([])}
+    assert "bt.examples.buy_hold" in mods
+
+    def boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("second lookup must not import")
+
+    monkeypatch.setattr(registry, "_load_dotted", boom)
+    monkeypatch.setattr(registry, "_load_path", boom)
+    assert get_strategy("buy_hold").__name__ == "BuyHold"

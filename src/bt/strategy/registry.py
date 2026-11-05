@@ -193,7 +193,8 @@ def load_strategy_sources(sources: Sequence[str]) -> None:
     """Import the bundled examples, then every module named by `sources`; idempotent.
 
     No sources -> the default. A user strategy named like an example is a StrategyError."""
-    _load_dotted(EXAMPLES_PACKAGE)
+    if EXAMPLES_PACKAGE not in _LOADED:
+        _LOADED[EXAMPLES_PACKAGE] = _load_dotted(EXAMPLES_PACKAGE)
     for source in _effective_sources(sources):
         loaded = _load_path(source) if _is_path_source(source) else _load_dotted(source)
         _LOADED[_source_key(source)] = loaded
@@ -201,7 +202,7 @@ def load_strategy_sources(sources: Sequence[str]) -> None:
 
 def loaded_strategy_files(sources: Sequence[str]) -> _Loaded:
     """(module, resolved path, sha256 at load) of every file loaded from `sources`, by path."""
-    out: set[tuple[str, str, str]] = set()
+    out: set[tuple[str, str, str]] = set(_LOADED.get(EXAMPLES_PACKAGE, ()))
     for source in _effective_sources(sources):
         out.update(_LOADED.get(_source_key(source), ()))
     return tuple(sorted(out, key=lambda e: (e[1], e[0])))
@@ -219,7 +220,12 @@ def list_strategies(sources: Sequence[str] = ()) -> list[tuple[str, type[Strateg
 
 
 def get_strategy(name: str, sources: Sequence[str] = ()) -> type[Strategy]:
-    """Look up a strategy class by name, loading the examples and `sources`."""
+    """Look up a strategy class by name, loading the examples and `sources` as needed.
+
+    With no `sources`, an already-registered name is returned without importing anything."""
+    found = _REGISTRY.get(name)
+    if found is not None and not sources:
+        return found
     load_strategy_sources(sources)
     found = _REGISTRY.get(name)
     if found is None:
