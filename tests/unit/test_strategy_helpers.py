@@ -8,7 +8,7 @@ from bt.core.errors import StrategyError
 from bt.core.events import EventLog
 from bt.core.types import Bar, Instrument, InstrumentKind
 from bt.strategy.context import StepContext
-from bt.strategy.helpers import affordable_qty, has_bar_now
+from bt.strategy.helpers import affordable_qty, has_bar_now, order_cost, spendable_cash
 from tests.support.memory_feed import MemoryFeed
 
 INST = Instrument(
@@ -74,3 +74,34 @@ def test_has_bar_now_empty_history() -> None:
     feed = MemoryFeed([INST], [Bar("AAAUSDT", t0 + timedelta(days=5), 1, 1, 1, 1, 1, 1)])
     ctx = StepContext(t0, feed, _Pf(), [INST], EventLog())  # pyright: ignore[reportArgumentType]
     assert has_bar_now(ctx, "AAAUSDT") is False
+
+
+def _ctx() -> StepContext:
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    feed = MemoryFeed([INST], [Bar("AAAUSDT", t0, 1, 1, 1, 1, 1, 1)])
+    return StepContext(t0, feed, _Pf(), [INST], EventLog())  # pyright: ignore[reportArgumentType]
+
+
+def test_spendable_cash() -> None:
+    ctx = _ctx()
+    assert spendable_cash(ctx) == pytest.approx(995.0, abs=1e-9)
+    assert spendable_cash(ctx, 500.0) == pytest.approx(497.5, abs=1e-9)
+    assert spendable_cash(ctx, 1000.0) == 0.0
+    assert spendable_cash(ctx, 1500.0) == 0.0  # never negative
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_spendable_cash_bad_reserved(bad: float) -> None:
+    with pytest.raises(StrategyError):
+        spendable_cash(_ctx(), bad)
+
+
+def test_order_cost() -> None:
+    assert order_cost(2.0, 100.0, INST) == pytest.approx(200.2, abs=1e-9)
+    assert order_cost(0.0, 100.0, INST) == 0.0
+    inst = replace(INST, maker_fee=0.002)
+    assert order_cost(2.0, 100.0, inst) == pytest.approx(200.4, abs=1e-9)
+    with pytest.raises(StrategyError):
+        order_cost(-1.0, 100.0, INST)
+    with pytest.raises(StrategyError):
+        order_cost(1.0, 0.0, INST)

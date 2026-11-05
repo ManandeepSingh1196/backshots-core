@@ -13,6 +13,10 @@ from bt.strategy.context import Context
 # Mirrors bt.execution.rules.QTY_REL_TOL (strategy may not import bt.execution).
 _MIN_REL_TOL: Final = 1e-9
 
+# Share of cash a strategy leaves unspent so a buy still fits when it fills at the next open
+# (slippage, a gap). Matches the 0.995 default `alloc` of the bundled examples.
+CASH_RESERVE: Final = 0.005
+
 
 def _finite(name: str, x: object) -> float:
     if isinstance(x, bool):
@@ -46,6 +50,27 @@ def affordable_qty(notional: float, price: float, inst: Instrument) -> float:
     if qty < inst.min_qty * keep or qty * p < inst.min_notional * keep:
         return 0.0
     return float(qty)
+
+
+def spendable_cash(ctx: Context, reserved: float = 0.0) -> float:
+    """Cash a strategy can commit to buys this bar: (cash - reserved) less CASH_RESERVE, or 0.
+
+    `reserved` is what this bar's earlier buys already take (sum their `order_cost`). Sale
+    proceeds of orders sent this bar are not counted: they only arrive after the fill.
+    """
+    r = _finite("reserved", reserved)
+    if r < 0:
+        raise StrategyError(f"spendable_cash: reserved must be >= 0, got {r!r}")
+    return max(ctx.cash - r, 0.0) * (1.0 - CASH_RESERVE)
+
+
+def order_cost(qty: float, price: float, inst: Instrument) -> float:
+    """Cash a BUY of `qty` at `price` is checked against at submission: qty * price * (1 + fee)."""
+    q = _finite("qty", qty)
+    p = _finite("price", price)
+    if q < 0 or p <= 0:
+        raise StrategyError(f"order_cost: need qty >= 0 and price > 0, got {q!r}, {p!r}")
+    return q * p * (1.0 + max(inst.maker_fee, inst.taker_fee, 0.0))
 
 
 def has_bar_now(ctx: Context, symbol: str) -> bool:

@@ -125,3 +125,40 @@ def test_params_defaults_and_frozen() -> None:
 
 def test_registry() -> None:
     assert get_strategy("ma_cross") is MACross
+
+
+INST_B = Instrument(
+    "BBBUSDT", "BBBUSDT", InstrumentKind.SPOT, "BBB", "USDT", 0.001, 0.001, 5.0, 0.01, 0.001, 0.001
+)
+A_CLOSES = [10, 10, 10, 12, 14, 16, 18, 20, 22, 24]
+B_CLOSES = [10, 10, 10, 10, 10, 10, 12, 14, 16, 18]
+
+
+def two_symbol_bars() -> list[Bar]:
+    out: list[Bar] = []
+    for sym, closes in (("AAAUSDT", A_CLOSES), ("BBBUSDT", B_CLOSES)):
+        prev = 10.0
+        for i, c in enumerate(closes, start=1):
+            out.append(Bar(sym, d(i), prev, max(prev, c), min(prev, c), float(c), 1.0, 1.0))
+            prev = float(c)
+    return out
+
+
+def test_two_symbols_both_long_no_insufficient_cash() -> None:
+    log = EventLog()
+    pf = Portfolio(1000.0, [INST, INST_B])
+    broker = BrokerSim([INST, INST_B], VenueFees(), FixedBps(10), pf.view(), log)
+    strat = MACross(build_params(MACross, {"fast": 2, "slow": 3}), [INST, INST_B])
+    feed = MemoryFeed([INST, INST_B], two_symbol_bars())
+    res = run_engine(strat, feed, broker, pf, log, EngineConfig())
+    assert [r for r in res.orders if r.status == OrderStatus.REJECTED] == []
+    buys = [f for f in res.fills if f.side == Side.BUY]
+    assert {f.symbol for f in buys} == {"AAAUSDT", "BBBUSDT"}
+    # First buy, decided at bar 4 (A: mean(10,12)=11 > mean(10,10,12)=10.67): equity 1000,
+    # budget 1000 * 0.995 / 2 = 497.5, qty = floor(497.5 / (12 * 1.001) / 0.001) * 0.001 = 41.416.
+    first = buys[0]
+    assert (first.symbol, first.ts) == ("AAAUSDT", d(5))
+    assert first.qty == pytest.approx(41.416, abs=TOL)
+    # B is bought later, when A's gain made equity > cash: capped by the cash left, not equity.
+    b_buy = next(f for f in buys if f.symbol == "BBBUSDT")
+    assert b_buy.qty * 10.0 * 1.001 < 1000.0

@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from bt.core.types import Order, Side
 from bt.strategy.base import Intent, NoAction, Orders, Strategy
 from bt.strategy.context import Context
-from bt.strategy.helpers import affordable_qty, has_bar_now
+from bt.strategy.helpers import affordable_qty, has_bar_now, order_cost, spendable_cash
 from bt.strategy.registry import register
 
 
@@ -39,13 +39,16 @@ class BuyHold(Strategy):
         symbols = ctx.symbols()
         budget = ctx.equity * p.alloc / len(symbols)
         orders: list[Order] = []
+        reserved = 0.0  # cash this bar's earlier buys take
         for sym in symbols:
             if not has_bar_now(ctx, sym) or ctx.position(sym).qty != 0:
                 continue
             close = float(ctx.history(sym, 1).close[-1])
-            qty = affordable_qty(budget, close, ctx.instrument(sym))
+            inst = ctx.instrument(sym)
+            qty = affordable_qty(min(budget, spendable_cash(ctx, reserved)), close, inst)
             if qty == 0.0:
                 ctx.log("buy_hold_too_small", symbol=sym)
                 continue
+            reserved += order_cost(qty, close, inst)
             orders.append(Order(f"bh-{sym}-{ctx.now:%Y%m%d%H%M}", sym, Side.BUY, qty))
         return Orders(orders) if orders else NoAction()
