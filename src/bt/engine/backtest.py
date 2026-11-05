@@ -49,7 +49,12 @@ from bt.runs.meta import (
 )
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
 from bt.strategy.base import Strategy
-from bt.strategy.registry import build_params, get_strategy, loaded_strategy_files
+from bt.strategy.registry import (
+    EXAMPLES_PACKAGE,
+    build_params,
+    get_strategy,
+    loaded_strategy_files,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,8 +181,17 @@ def _ramp_fractions(cfg: RunConfig) -> RampFractions:
 
 
 def _meta_files(cfg: RunConfig) -> tuple[tuple[str, str, str], ...]:
-    """Strategy source files plus the tax plugin's module file, as (module, path, sha256)."""
-    files = loaded_strategy_files(cfg.run.strategies)
+    """The run's strategy files plus the tax plugin's, as (module, path, sha256).
+
+    Bundled examples are listed only when the run's own strategy is one of them, and then
+    only its module; user files are all listed.
+    """
+    used = get_strategy(cfg.run.strategy, cfg.run.strategies).__module__
+    files = tuple(
+        f
+        for f in loaded_strategy_files(cfg.run.strategies)
+        if f[0] == used or not f[0].startswith(EXAMPLES_PACKAGE)
+    )
     tax = cfg.costs.tax
     if tax.model == "plugin":
         entry = tax_plugin_file(tax.target)

@@ -341,6 +341,15 @@ def test_examples_available_without_strategies_flag(tmp_path: Path, fresh_regist
     assert res.exit_code == 0, res.output
 
 
+def test_meta_lists_only_the_used_example(tmp_path: Path, fresh_registry: Path) -> None:
+    res = runner.invoke(app, _ew_run(tmp_path))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    meta = json.loads((run_dir / "meta.json").read_text())
+    modules = [e["module"] for e in cast("list[dict[str, str]]", meta["strategy_files"])]
+    assert modules == ["bt.examples.equal_weight"]
+
+
 def test_bad_strategies_source_exits_2(tmp_path: Path, fresh_registry: Path) -> None:
     res = runner.invoke(app, _ew_run(tmp_path, "--strategies", str(tmp_path / "nope")))
     assert res.exit_code == 2
@@ -395,8 +404,7 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
 
     meta = run_once("r1")
     all_entries = cast("list[dict[str, str]]", meta["strategy_files"])
-    assert any(e["module"] == "bt.examples.buy_hold" for e in all_entries)
-    entries = [e for e in all_entries if not e["module"].startswith("bt.examples")]
+    entries = all_entries  # a user strategy run lists no bundled example
     assert len(entries) == 1
     assert entries[0]["path"] == str(f.resolve())
     assert entries[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
