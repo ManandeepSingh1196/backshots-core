@@ -28,6 +28,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "bt.execution": ("bt.core", "bt.execution"),
     "bt.portfolio": ("bt.core", "bt.portfolio"),
     "bt.costs": ("bt.core", "bt.costs"),
+    "bt.examples": ("bt.core", "bt.strategy"),
     "examples.strategies": ("bt.core", "bt.strategy"),
 }
 

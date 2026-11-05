@@ -162,6 +162,8 @@ def _header(
     )
     if config.engine.signal_delay_bars > 0:
         out.append(f"Signal delay: {config.engine.signal_delay_bars} bar(s)")
+    if config.engine.max_drawdown_kill == "off":
+        out.append("Drawdown kill switch: off (set engine.max_drawdown_kill to enable)")
     tax = cost.tax
     out += _wrap(
         f"tax: {tax.model} {tax.target}" if tax.model == "plugin" else f"tax: {tax.model}", width

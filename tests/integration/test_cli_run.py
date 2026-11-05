@@ -336,13 +336,8 @@ def _ew_run(tmp_path: Path, *extra: str) -> list[str]:
     ]
 
 
-def test_strategies_flag_loads_examples(tmp_path: Path, fresh_registry: Path) -> None:
-    from tests.support.examples import EXAMPLES_SOURCE
-
+def test_examples_available_without_strategies_flag(tmp_path: Path, fresh_registry: Path) -> None:
     res = runner.invoke(app, _ew_run(tmp_path))
-    assert res.exit_code == 2, res.output
-    assert "unknown strategy" in res.output
-    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", EXAMPLES_SOURCE))
     assert res.exit_code == 0, res.output
 
 

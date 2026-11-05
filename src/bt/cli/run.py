@@ -14,7 +14,7 @@ from bt.research.splits import Splits, check_window
 from bt.runs.config import RunConfig, load_config, resolve_config
 from bt.runs.fingerprint import canonical_json
 from bt.runs.reader import read_run, resolve_run_ref
-from bt.strategy.registry import list_strategies
+from bt.strategy.registry import is_example, list_strategies
 
 _EXIT_FAILED = 1
 _EXIT_USAGE = 2
@@ -95,7 +95,10 @@ def run_cmd(
             "holdout" if holdout else "validation",
             splits=Splits.from_config(cfg),
         )
-    except (ConfigError, DataSplitError) as e:
+    except DataSplitError as e:
+        hint = "" if holdout else "; pass --holdout to `bt run` if you mean it"
+        raise _fail(console, DataSplitError(f"{e}{hint}"), _EXIT_USAGE) from e
+    except ConfigError as e:
         raise _fail(console, e, _EXIT_USAGE) from e
     if holdout:
         console.print(HOLDOUT_WARNING, style="red", markup=False, soft_wrap=True)
@@ -139,6 +142,7 @@ def list_strategies_cmd(strategies: StrategiesOpt = None) -> None:
         raise _fail(console, e, _EXIT_FAILED) from e
     for name, cls in sorted(entries, key=lambda e: e[0]):
         params = canonical_json(cls.Params().model_dump(mode="json"))
+        mark = "  (example)" if is_example(cls) else ""
         console.print(
-            f"{name}  {params}", markup=False, highlight=False, emoji=False, soft_wrap=True
+            f"{name}{mark}  {params}", markup=False, highlight=False, emoji=False, soft_wrap=True
         )

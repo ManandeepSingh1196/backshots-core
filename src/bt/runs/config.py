@@ -6,7 +6,7 @@ import tomllib
 from collections.abc import Sequence
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -262,7 +262,7 @@ class EngineSection(BaseModel):
     rebalance_band: Annotated[_Num, Field(ge=0)] = 0.02
     order_ttl_bars: Annotated[_Int, Field(ge=1)] = 3
     global_max_leverage: Annotated[_Num, Field(ge=1)] = 2.0
-    max_drawdown_kill: float | Literal["off"] = 0.40
+    max_drawdown_kill: float | Literal["off"] = "off"
     gap_buffer: Annotated[_Num, Field(ge=0, lt=1)] = 0.005
     perp_leverage: Annotated[_Num, Field(ge=1)] = 2.0
     signal_delay_bars: Annotated[_Int, Field(ge=0)] = 0
@@ -572,7 +572,34 @@ def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunC
     try:
         return RunConfig.model_validate(raw)
     except ValidationError as exc:
-        raise ConfigError(f"invalid run config: {exc}") from exc
+        raise ConfigError(_describe_errors(exc)) from exc
+
+
+_SET_EXAMPLES: Final = {
+    "run.strategy": "buy_hold",
+    "run.start": "2022-01-01",
+    "run.end": "2024-12-31",
+}
+
+
+def _describe_errors(exc: ValidationError) -> str:
+    """One line for a failed validation: missing keys with a `--set` example, then the rest."""
+    missing: list[str] = []
+    other: list[str] = []
+    for err in exc.errors():
+        key = ".".join(str(p) for p in err["loc"])
+        if err["type"] == "missing" and key == "run":
+            missing += [k for k in _SET_EXAMPLES if k not in missing]
+        elif err["type"] == "missing":
+            missing.append(key)
+        else:
+            other.append(f"{key}: {err['msg']}")
+    parts: list[str] = []
+    if missing:
+        hints = ", ".join(f"--set {k}={_SET_EXAMPLES.get(k, 'VALUE')}" for k in missing)
+        parts.append(f"missing required key(s) {', '.join(missing)}; set with {hints}")
+    parts += other
+    return "invalid run config: " + "; ".join(parts)
 
 
 _PARAMS_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])

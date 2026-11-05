@@ -20,8 +20,16 @@ STRATEGY_NAME_PATTERN: Final = r"^(?!bt$)[a-z][a-z0-9_]{0,31}$"  # "bt" is reser
 
 STRATEGY_SOURCE_DEFAULT: Final = "strategies"  # tried only when no source is given
 
+EXAMPLES_PACKAGE: Final = "bt.examples"  # bundled strategies, loaded before any user source
+
 # The one sanctioned piece of module-level mutable state; write-once per name.
 _REGISTRY: dict[str, type[Strategy]] = {}
+
+
+def _class_file(cls: type) -> str:
+    """Source file of `cls`'s module, or its module name when it has none."""
+    file = getattr(sys.modules.get(cls.__module__), "__file__", None)
+    return str(file) if isinstance(file, str) else cls.__module__
 
 
 def register(name: str) -> Callable[[type[Strategy]], type[Strategy]]:
@@ -49,8 +57,9 @@ def register(name: str) -> Callable[[type[Strategy]], type[Strategy]]:
             cls.__qualname__,
         ):
             raise StrategyError(
-                f"strategy name {name!r} already taken by {old.__module__}.{old.__qualname__}; "
-                f"cannot register {cls.__module__}.{cls.__qualname__}"
+                f"strategy name {name!r} already taken by {old.__module__}.{old.__qualname__} "
+                f"({_class_file(old)}); cannot register "
+                f"{cls.__module__}.{cls.__qualname__} ({_class_file(cls)})"
             )
         _REGISTRY[name] = cls
         return cls
@@ -181,7 +190,10 @@ def _source_key(source: str) -> str:
 
 
 def load_strategy_sources(sources: Sequence[str]) -> None:
-    """Import every strategy module named by `sources`; idempotent. No sources -> the default."""
+    """Import the bundled examples, then every module named by `sources`; idempotent.
+
+    No sources -> the default. A user strategy named like an example is a StrategyError."""
+    _load_dotted(EXAMPLES_PACKAGE)
     for source in _effective_sources(sources):
         loaded = _load_path(source) if _is_path_source(source) else _load_dotted(source)
         _LOADED[_source_key(source)] = loaded
@@ -195,6 +207,11 @@ def loaded_strategy_files(sources: Sequence[str]) -> _Loaded:
     return tuple(sorted(out, key=lambda e: (e[1], e[0])))
 
 
+def is_example(cls: type[Strategy]) -> bool:
+    """True for the strategies bundled in `bt.examples`."""
+    return cls.__module__.startswith(EXAMPLES_PACKAGE + ".")
+
+
 def list_strategies(sources: Sequence[str] = ()) -> list[tuple[str, type[Strategy]]]:
     """Load `sources` and return the registry sorted by name."""
     load_strategy_sources(sources)
@@ -202,10 +219,7 @@ def list_strategies(sources: Sequence[str] = ()) -> list[tuple[str, type[Strateg
 
 
 def get_strategy(name: str, sources: Sequence[str] = ()) -> type[Strategy]:
-    """Look up a strategy class by name, loading `sources` on a miss."""
-    found = _REGISTRY.get(name)
-    if found is not None:
-        return found
+    """Look up a strategy class by name, loading the examples and `sources`."""
     load_strategy_sources(sources)
     found = _REGISTRY.get(name)
     if found is None:

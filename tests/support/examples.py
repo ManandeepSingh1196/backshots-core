@@ -1,31 +1,19 @@
 """Loads the shipped example strategies once and exposes their classes to tests."""
 
-import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from bt.strategy.registry import (
-    _dir_prefix,  # pyright: ignore[reportPrivateUsage]
-    load_strategy_sources,
-)
+from bt.examples import buy_hold, equal_weight, ma_cross
+from bt.strategy.registry import EXAMPLES_PACKAGE, load_strategy_sources
 
-EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples" / "strategies"
-EXAMPLES_SOURCE = str(EXAMPLES_DIR)
-EXAMPLES_PREFIX = _dir_prefix(EXAMPLES_DIR)
+EXAMPLES_DIR = Path(buy_hold.__file__).resolve().parent
+EXAMPLES_SOURCE = EXAMPLES_PACKAGE
+EXAMPLES_PREFIX = EXAMPLES_PACKAGE
 
-load_strategy_sources([EXAMPLES_SOURCE])
+load_strategy_sources([])
 
-if TYPE_CHECKING:
-    from examples.strategies.buy_hold import BuyHold, BuyHoldParams
-    from examples.strategies.equal_weight import EqualWeight, EqualWeightParams
-    from examples.strategies.ma_cross import MACross, MACrossParams
-else:
-    _buy_hold = sys.modules[f"{EXAMPLES_PREFIX}.buy_hold"]
-    _equal_weight = sys.modules[f"{EXAMPLES_PREFIX}.equal_weight"]
-    _ma_cross = sys.modules[f"{EXAMPLES_PREFIX}.ma_cross"]
-    BuyHold, BuyHoldParams = _buy_hold.BuyHold, _buy_hold.BuyHoldParams
-    EqualWeight, EqualWeightParams = _equal_weight.EqualWeight, _equal_weight.EqualWeightParams
-    MACross, MACrossParams = _ma_cross.MACross, _ma_cross.MACrossParams
+BuyHold, BuyHoldParams = buy_hold.BuyHold, buy_hold.BuyHoldParams
+EqualWeight, EqualWeightParams = equal_weight.EqualWeight, equal_weight.EqualWeightParams
+MACross, MACrossParams = ma_cross.MACross, ma_cross.MACrossParams
 
 __all__ = [
     "EXAMPLES_DIR",

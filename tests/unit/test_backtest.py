@@ -170,7 +170,7 @@ def spy(monkeypatch: pytest.MonkeyPatch) -> _Spy:
     [
         ({"max_drawdown_kill": "off"}, {}, None, True),
         ({"max_drawdown_kill": 0.25}, {}, 0.25, True),
-        ({}, {"close_at_end": False}, 0.40, False),
+        ({}, {"close_at_end": False}, None, False),
     ],
 )
 def test_engine_config_mapping(
@@ -629,10 +629,8 @@ def test_hash8_unchanged_without_data_source(tmp_path: Path) -> None:
 
     res = run_backtest(cfg(), data_dir=FIXTURE_DIR, runs_dir=tmp_path)
     meta = read_run(res.run_dir).meta
-    assert (
-        meta.hash8 == "5cb93804"
-    )  # re-pinned in T087: run.initial_equity, report_currency, report_fx replaced the INR keys
-    assert meta.config_sha256 == "def0cf6e3ba6a0213293cc68df2f9fa7589f9e9964e5608a950d26ef7a52095b"
+    assert meta.hash8 == "3b5288f0"  # re-pinned in T090: engine.max_drawdown_kill defaults to off
+    assert meta.config_sha256 == "e671e7762443f5c7df930318e55e4671279e82b88275d9672671d546948f1434"
     assert "data" not in (res.run_dir / "config.toml").read_text()
 
 
