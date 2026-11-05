@@ -27,7 +27,6 @@ from bt.core.errors import (
     RunError,
     StrategyError,
 )
-from bt.data.catalog import resolve_source
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
 from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
@@ -125,14 +124,6 @@ def _override(cfg: RunConfig, set_values: list[str] | None) -> RunConfig:
         raise ConfigError(f"invalid run config: {e}") from e
 
 
-def _check_source(cfg: RunConfig, data_dir: Path) -> None:
-    """Fail early, with the option to use, when the catalog needs a source choice."""
-    try:
-        resolve_source(data_dir, cfg.data.source)
-    except ConfigError as e:
-        raise ConfigError(f"{e}; pass --set data.source=NAME") from e
-
-
 def _load_grid(path: Path, max_runs: int) -> ParamGrid:
     grid = load_grid(path)
     check_budget(grid.size, max_runs)
@@ -227,15 +218,19 @@ def stress_cmd(
         chosen = tuple(get_scenario(n) for n in scenario) if scenario else SCENARIOS
         stored = read_run(resolve_run_ref(runs_dir, run)).config
         cfg = with_strategies(_override(stored, set_values), strategies)
-        _check_source(cfg, data_dir)
-        result = run_stress(
-            cfg,
-            scenarios=chosen,
-            data_dir=data_dir,
-            research_dir=runs_dir / "research",
-            access=access,
-            workers=workers,
-        )
+        try:
+            result = run_stress(
+                cfg,
+                scenarios=chosen,
+                data_dir=data_dir,
+                research_dir=runs_dir / "research",
+                access=access,
+                workers=workers,
+            )
+        except ConfigError as e:
+            if "set data.source" in str(e):
+                raise ConfigError(f"{e}; pass --set data.source=NAME") from e
+            raise
         return render_stress(result), result.run_dir
 
     _execute(command)
