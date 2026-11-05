@@ -1,7 +1,16 @@
 [project]
 name = "backshots"
 version = "0.1.0"
-description = "Honest crypto backtesting engine"
+description = "Honest crypto backtesting engine with costs, funding and tax built in"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
 requires-python = ">=3.12"
 dependencies = [
     "ccxt>=4.5.90",
@@ -17,6 +26,10 @@ dependencies = [
     "tenacity>=9.2.1",
     "typer>=0.27.3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ManandeepSingh1196/backshots-core"
+Repository = "https://github.com/ManandeepSingh1196/backshots-core"
 
 [project.scripts]
 bt = "bt.cli.main:app"
