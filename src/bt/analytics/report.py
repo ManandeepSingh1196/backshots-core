@@ -18,7 +18,7 @@ from bt.runs.config import RunConfig
 from bt.runs.meta import RunMeta
 
 SURVIVORSHIP_NOTE: Final = (
-    "Survivorship bias: fixed universe of today's majors; dead coins excluded."
+    "Survivorship: fixed universe; assets delisted during the window are left out."
 )
 TAX_NOT_MODELLED: Final = "tax not modelled; after-tax = pre-tax"
 PRE_TAX_NOTE: Final = (

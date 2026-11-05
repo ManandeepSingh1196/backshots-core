@@ -431,7 +431,7 @@ def test_stress_golden_text() -> None:
             "baseline  10.00      5.00     0.00  0.00",
             "fees_2x   20.00      5.00     0.00  0.00",
             "",
-            "Survivorship bias: fixed universe of today's majors; dead coins excluded.",
+            SURVIVORSHIP_NOTE,
             "",
         ]
     )
