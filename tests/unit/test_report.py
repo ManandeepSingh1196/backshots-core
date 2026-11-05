@@ -193,7 +193,7 @@ def test_contents() -> None:
     assert total.count("5.78%") == 2
     for s in ("91.79", "1.08", "0.108%", "89,916.41", "n/a", SURVIVORSHIP_NOTE):
         assert s in text
-    assert "capital 1,000.00 USDT = 85,000.00 INR @ 85 INR/USDT" in lines
+    assert "capital 1,000.00 USDT (= 85,000.00 INR at 85 INR/USDT)" in lines
     assert "strategy rpttest  params a=3" in lines
     assert "code 0123456789  hash abcd1234" in lines
 
@@ -310,23 +310,36 @@ def test_width_too_small() -> None:
         render(width=79)
 
 
+def _days(n: int) -> list[datetime]:
+    return [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(days=i) for i in range(n)]
+
+
 def test_ascii_chart() -> None:
-    out = _ascii_equity([100, 110, 99, 108.9, 119.79], 60)
+    out = _ascii_equity(_days(5), [100, 110, 99, 108.9, 119.79], 60)
     lines = out.splitlines()
     assert len(lines) == 12
     assert all(len(ln) <= 60 for ln in lines)
     assert "119.8" in out
-    assert out == _ascii_equity([100, 110, 99, 108.9, 119.79], 60)
+    assert out == _ascii_equity(_days(5), [100, 110, 99, 108.9, 119.79], 60)
+    assert "2024-01-01" in out
+
+
+def test_ascii_chart_short_window_axis_has_no_repeated_dates() -> None:
+    out = _ascii_equity(_days(3), [100, 110, 120], 60)
+    labels = out.splitlines()[-1].split()
+    assert labels
+    assert len(labels) == len(set(labels))
+    assert labels[0] == "2024-01-01"
 
 
 def test_ascii_chart_too_few_points() -> None:
-    assert _ascii_equity([1.0], 60) == "(not enough points to plot)"
-    assert _ascii_equity([], 60) == "(not enough points to plot)"
+    assert _ascii_equity(_days(1), [1.0], 60) == "(not enough points to plot)"
+    assert _ascii_equity([], [], 60) == "(not enough points to plot)"
 
 
 def test_ascii_chart_leaves_figure_cleared() -> None:
-    _ascii_equity([100, 110, 99, 108.9, 119.79], 60)
-    out = _ascii_equity([5000, 5010, 5020], 60)
+    _ascii_equity(_days(5), [100, 110, 99, 108.9, 119.79], 60)
+    out = _ascii_equity(_days(3), [5000, 5010, 5020], 60)
     assert "119.8" not in out
     assert "5020" in out
 
@@ -522,4 +535,6 @@ def test_default_report_currency_is_usdt() -> None:
     assert cfg.run.report_fx == pytest.approx(1.0, abs=1e-12)
     text = render(config=cfg)
     assert "= 85,000.00 INR" not in text
-    assert "USDT/USDT" in text
+    assert "capital 1,000.00 USDT" in text
+    assert "USDT/USDT" not in text
+    assert "(=" not in text.split("capital", 1)[1].splitlines()[0]

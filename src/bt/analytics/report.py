@@ -35,6 +35,8 @@ WARNING_PREFIX: Final = "WARNING: "
 
 _MIN_WIDTH: Final = 80
 _CHART_HEIGHT: Final = 12
+_AXIS_DATE: Final = "%Y-%m-%d"
+_DATE_LABEL: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
 _FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
@@ -96,19 +98,40 @@ def _wrap(text: str, width: int) -> list[str]:
     return [ln.rstrip() for ln in textwrap.wrap(text, width=width, subsequent_indent="  ")]
 
 
-def _ascii_equity(values: Sequence[float], width: int, height: int = _CHART_HEIGHT) -> str:
-    if len(values) < 2:
+def _ascii_equity(
+    ts: Sequence[datetime],
+    values: Sequence[float],
+    width: int,
+    height: int = _CHART_HEIGHT,
+) -> str:
+    if len(values) < 2 or len(ts) != len(values):
         return _NO_POINTS
     f: Any = plotext.figure  # plotext ships no type hints
     try:
         f.clear()
         f.plot_size(width, height)
-        f.draw(f.signal(list(values)).lines())
+        f.date().activate(form=_AXIS_DATE)
+        f.draw(f.signal([t.strftime(_AXIS_DATE) for t in ts], list(values)).lines())
         raw = str(f.build().string(colorless=True))
     finally:
         f.clear()
-    text = _ANSI.sub("", raw)
-    return "\n".join(ln.rstrip() for ln in text.splitlines())
+    lines = [ln.rstrip() for ln in _ANSI.sub("", raw).splitlines()]
+    if lines:
+        lines[-1] = _dedupe_dates(lines[-1])
+    return "\n".join(lines)
+
+
+def _dedupe_dates(axis: str) -> str:
+    """Blank every date label that repeats the one before it (short windows tick sub-daily)."""
+    seen: str | None = None
+
+    def keep(m: re.Match[str]) -> str:
+        nonlocal seen
+        label, repeat = m.group(0), m.group(0) == seen
+        seen = label
+        return " " * len(label) if repeat else label
+
+    return _DATE_LABEL.sub(keep, axis).rstrip()
 
 
 def _header(
@@ -125,12 +148,13 @@ def _header(
         width,
     )
     out += _wrap(f"universe {', '.join(config.universe.symbols)} ({config.universe.kind})", width)
-    out += _wrap(
-        f"capital {_usdt(metrics['initial_equity_usdt'])} USDT"
-        f" = {_money(metrics['initial_equity_report'])} {run.report_currency}"
-        f" @ {run.report_fx:g} {run.report_currency}/USDT",
-        width,
-    )
+    capital = f"capital {_usdt(metrics['initial_equity_usdt'])} USDT"
+    if run.report_currency != "USDT":
+        capital += (
+            f" (= {_money(metrics['initial_equity_report'])} {run.report_currency}"
+            f" at {run.report_fx:g} {run.report_currency}/USDT)"
+        )
+    out += _wrap(capital, width)
     out += _wrap(
         f"costs fees={cost.fees}  slippage={cost.slippage.model} {cost.slippage.bps:g}"
         f"  tax={cost.tax.model}",
@@ -344,10 +368,8 @@ def _chart(
         if untaxed
         else f"Equity curve (after tax, {currency})"
     ]
-    chart = _ascii_equity(curve_rep, width)
+    chart = _ascii_equity(ts, curve_rep, width)
     out += chart.split("\n")
-    first, last = ts[0].strftime("%Y-%m-%d"), ts[-1].strftime("%Y-%m-%d")
-    out.append((first + " " * max(width - len(first) - len(last), 1) + last).rstrip())
     return out
 
 

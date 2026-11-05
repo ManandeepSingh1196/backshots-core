@@ -243,6 +243,24 @@ def test_gate_tax_none_is_judged_and_flagged_on_the_verdict_line() -> None:
     assert "This is not a pass." not in lines
 
 
+def test_gate_prints_tax_model_once() -> None:
+    for tax in ("none", "india_vda"):
+        text = render_gate(gate_run(tax))
+        assert text.lower().count("tax model:") == 1
+
+
+def test_gate_items_say_no_tax_under_tax_none() -> None:
+    def items(tax: str) -> list[str]:
+        return [
+            ln
+            for ln in render_gate(gate_run(tax)).splitlines()
+            if ln[:2] in {f"{i}." for i in range(1, 8)}
+        ]
+
+    assert all("(no tax)" in ln and "(after-tax)" not in ln for ln in items("none"))
+    assert all("(after-tax)" in ln and "(no tax)" not in ln for ln in items("india_vda"))
+
+
 def test_gate_other_tax_model_name_on_verdict_line() -> None:
     run = replace(gate_run("india_vda"), tax_model="my_plugin")
     lines = render_gate(run).splitlines()

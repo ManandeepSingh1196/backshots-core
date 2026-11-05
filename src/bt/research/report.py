@@ -501,7 +501,6 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
     out = _head(
         "Promotion gate", run.access, untaxed, width, folds[0].test.config if folds else None
     )
-    out.append(f"Tax model: {run.tax_model}")
     out.append(f"gate thresholds: {'defaults' if run.thresholds == GATE_THRESHOLDS else 'custom'}")
 
     out += ["", "OOS Sharpe, fixed config (the judged reading)"]
@@ -516,9 +515,10 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
     )
 
     out += ["", "Gate items"]
+    basis = "no tax" if untaxed else "after-tax"
     for n, item in enumerate(run.result.items, start=1):
         line = (
-            f"{n}. {item.id:<17} {item.status.upper():<8} value {_num(item.value)} (after-tax)"
+            f"{n}. {item.id:<17} {item.status.upper():<8} value {_num(item.value)} ({basis})"
             f"  threshold {item.threshold}"
         )
         out += _wrap(line, width, "     ")
