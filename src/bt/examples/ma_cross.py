@@ -6,12 +6,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from bt.core.types import Order, Side
 from bt.strategy.base import Intent, NoAction, Orders, Strategy
 from bt.strategy.context import Context
-from bt.strategy.helpers import affordable_qty, has_bar_now
+from bt.strategy.helpers import affordable_qty, buy_notional, has_bar_now, order_cost
 from bt.strategy.registry import register
 
 
 class MACrossParams(BaseModel):
-    """fast >= 1, slow > fast, alloc in (0, 1]."""
+    """fast >= 1, slow > fast, alloc in (0, 1].
+
+    alloc is the share of equity deployed; leave room for slippage + gap (`ctx.buy_buffer`)
+    plus the fee, or a buy can be rejected at fill when the next open is above the close.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -38,7 +42,8 @@ class MACross(Strategy):
     """Spot long/flat on a level signal (fast_ma > slow_ma), per symbol.
 
     Invariants: stateless (decisions read positions); never shorts; sells the whole position;
-    SELLs precede BUYs in one Orders; order ids are `ma-<sym>-<ts>`.
+    SELLs precede BUYs in one Orders; each BUY is capped by the cash left after the earlier
+    BUYs of the bar; order ids are `ma-<sym>-<ts>`.
     """
 
     Params = MACrossParams
@@ -55,6 +60,7 @@ class MACross(Strategy):
         budget = ctx.equity * p.alloc / len(symbols)
         sells: list[Order] = []
         buys: list[Order] = []
+        reserved = 0.0  # cash this bar's earlier buys take
         for sym in symbols:
             if not has_bar_now(ctx, sym):
                 continue
@@ -65,10 +71,12 @@ class MACross(Strategy):
             if held > 0 and not long_signal:
                 sells.append(Order(oid, sym, Side.SELL, held))
             elif held == 0 and long_signal:
-                qty = affordable_qty(budget, float(close[-1]), ctx.instrument(sym))
+                price, inst = float(close[-1]), ctx.instrument(sym)
+                qty = affordable_qty(buy_notional(ctx, budget, reserved), price, inst)
                 if qty == 0.0:
                     ctx.log("ma_cross_too_small", symbol=sym)
                     continue
+                reserved += order_cost(qty, price, inst)
                 buys.append(Order(oid, sym, Side.BUY, qty))
         orders = sells + buys
         return Orders(orders) if orders else NoAction()

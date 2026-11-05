@@ -510,7 +510,7 @@ def run_engine(
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})
-        ctx = StepContext(ts, feed, portfolio.view(), instruments, log)
+        ctx = StepContext(ts, feed, portfolio.view(), instruments, log, config.buy_buffer)
         if killed_at is None:
             for fill in fills:
                 _guard("on_fill", ts, strategy.on_fill, fill, ctx)

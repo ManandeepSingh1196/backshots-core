@@ -48,6 +48,47 @@ def affordable_qty(notional: float, price: float, inst: Instrument) -> float:
     return float(qty)
 
 
+def spendable_cash(ctx: Context, reserved: float = 0.0, reserve: float = 0.0) -> float:
+    """Cash a strategy can commit to buys this bar, as a notional for `affordable_qty`.
+
+    Mirrors the engine's submission check: (cash - reserved) / (1 + reserve), floored at 0;
+    `affordable_qty` then reserves the fee. `reserved` is what this bar's earlier buys already
+    take (sum their `order_cost`). `reserve` is an optional safety margin against the next open
+    being above the close (pass `ctx.buy_buffer` for slippage plus gap). Sale proceeds of orders
+    sent this bar are not counted: they only arrive after the fill.
+    """
+    r = _finite("reserved", reserved)
+    m = _finite("reserve", reserve)
+    if r < 0 or m < 0:
+        raise StrategyError(f"spendable_cash: reserved and reserve must be >= 0, got {r!r}, {m!r}")
+    return max(ctx.cash - r, 0.0) / (1.0 + m)
+
+
+def buy_notional(ctx: Context, budget: float, reserved: float = 0.0) -> float:
+    """Notional for one buy: `budget`, or, when cash left is below it, that cash less the buffer.
+
+    While the cash left covers `budget` the engine's submission check is the only limit and
+    `budget` is returned unchanged (alloc is the caller's margin). When cash is the binding
+    limit the buy would spend every unit of it, so `ctx.buy_buffer` is held back to keep the
+    fill (at the next open, with slippage and gap) affordable.
+    """
+    b = _finite("budget", budget)
+    if b < 0:
+        raise StrategyError(f"buy_notional: budget must be >= 0, got {b!r}")
+    if spendable_cash(ctx, reserved) >= b:
+        return b
+    return spendable_cash(ctx, reserved, ctx.buy_buffer)
+
+
+def order_cost(qty: float, price: float, inst: Instrument) -> float:
+    """Cash a BUY of `qty` at `price` is checked against at submission: qty * price * (1 + fee)."""
+    q = _finite("qty", qty)
+    p = _finite("price", price)
+    if q < 0 or p <= 0:
+        raise StrategyError(f"order_cost: need qty >= 0 and price > 0, got {q!r}, {p!r}")
+    return q * p * (1.0 + max(inst.maker_fee, inst.taker_fee, 0.0))
+
+
 def has_bar_now(ctx: Context, symbol: str) -> bool:
     """True when the last bar of ctx.history(symbol, 1) has ts == ctx.now."""
     ts = ctx.history(symbol, 1).ts
