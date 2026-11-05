@@ -133,7 +133,7 @@ def test_directory_contents(run_dir: Path) -> None:
 def test_report(run_dir: Path) -> None:
     text = (run_dir / "report.txt").read_text(encoding="utf-8")
     assert "WARNING: BBBUSDT has 1 missing bar(s)" in text
-    assert "Survivorship bias" in text
+    assert "Survivorship:" in text
     assert "91.79" in text
 
 
