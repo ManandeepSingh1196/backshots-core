@@ -1,0 +1,16 @@
+# Run config for the SYNTHETIC sample data in examples/data (not real markets).
+[run]
+strategy = "ma_cross"
+start = 2021-01-01
+end = 2023-12-31
+initial_equity = 10000
+
+[universe]
+symbols = ["SAMPLEAUSDT", "SAMPLEBUSDT"]
+kind = "spot"
+
+[data]
+source = "sample"
+
+[costs.tax]
+model = "none"
