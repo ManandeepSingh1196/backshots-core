@@ -324,6 +324,14 @@ def test_ascii_chart() -> None:
     assert "2024-01-01" in out
 
 
+def test_ascii_chart_short_window_axis_has_no_repeated_dates() -> None:
+    out = _ascii_equity(_days(3), [100, 110, 120], 60)
+    labels = out.splitlines()[-1].split()
+    assert labels
+    assert len(labels) == len(set(labels))
+    assert labels[0] == "2024-01-01"
+
+
 def test_ascii_chart_too_few_points() -> None:
     assert _ascii_equity(_days(1), [1.0], 60) == "(not enough points to plot)"
     assert _ascii_equity([], [], 60) == "(not enough points to plot)"

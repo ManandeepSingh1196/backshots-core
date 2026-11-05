@@ -36,6 +36,7 @@ WARNING_PREFIX: Final = "WARNING: "
 _MIN_WIDTH: Final = 80
 _CHART_HEIGHT: Final = 12
 _AXIS_DATE: Final = "%Y-%m-%d"
+_DATE_LABEL: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
 _FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
@@ -114,8 +115,23 @@ def _ascii_equity(
         raw = str(f.build().string(colorless=True))
     finally:
         f.clear()
-    text = _ANSI.sub("", raw)
-    return "\n".join(ln.rstrip() for ln in text.splitlines())
+    lines = [ln.rstrip() for ln in _ANSI.sub("", raw).splitlines()]
+    if lines:
+        lines[-1] = _dedupe_dates(lines[-1])
+    return "\n".join(lines)
+
+
+def _dedupe_dates(axis: str) -> str:
+    """Blank every date label that repeats the one before it (short windows tick sub-daily)."""
+    seen: str | None = None
+
+    def keep(m: re.Match[str]) -> str:
+        nonlocal seen
+        label, repeat = m.group(0), m.group(0) == seen
+        seen = label
+        return " " * len(label) if repeat else label
+
+    return _DATE_LABEL.sub(keep, axis).rstrip()
 
 
 def _header(
