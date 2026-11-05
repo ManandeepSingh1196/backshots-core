@@ -6,9 +6,10 @@ Every command checks its options before touching data, and never reaches the hol
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
+from pydantic import ValidationError
 from rich.markup import escape
 
 from bt.cli.run import (
@@ -26,6 +27,7 @@ from bt.core.errors import (
     RunError,
     StrategyError,
 )
+from bt.data.catalog import resolve_source
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
 from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
@@ -33,7 +35,14 @@ from bt.research.splits import ResearchAccess
 from bt.research.stress import SCENARIOS, get_scenario, run_stress
 from bt.research.sweep import run_sweep
 from bt.research.walkforward import run_walkforward
-from bt.runs.config import RunConfig, gate_plan, gate_thresholds, load_config, resolve_config
+from bt.runs.config import (
+    RunConfig,
+    gate_plan,
+    gate_thresholds,
+    load_config,
+    parse_override,
+    resolve_config,
+)
 from bt.runs.reader import read_run, resolve_run_ref
 
 _EXIT_FAILED = 1
@@ -94,6 +103,34 @@ def _load(
     cfg = with_strategies(load_config(config, list(set_values or [])), strategies)
     resolve_config(cfg)
     return cfg
+
+
+def _override(cfg: RunConfig, set_values: list[str] | None) -> RunConfig:
+    """`cfg` with `KEY=VALUE` overrides applied; the result is what the research dir records."""
+    if not set_values:
+        return cfg
+    raw: dict[str, object] = cfg.model_dump(mode="json")
+    for item in set_values:
+        keys, value = parse_override(item)
+        node = raw
+        for part in keys[:-1]:
+            child: object = node.setdefault(part, {})
+            if not isinstance(child, dict):
+                raise ConfigError(f"cannot set {'.'.join(keys)}: {part} is not a table")
+            node = cast("dict[str, object]", child)
+        node[keys[-1]] = value
+    try:
+        return RunConfig.model_validate(raw)
+    except ValidationError as e:
+        raise ConfigError(f"invalid run config: {e}") from e
+
+
+def _check_source(cfg: RunConfig, data_dir: Path) -> None:
+    """Fail early, with the option to use, when the catalog needs a source choice."""
+    try:
+        resolve_source(data_dir, cfg.data.source)
+    except ConfigError as e:
+        raise ConfigError(f"{e}; pass --set data.source=NAME") from e
 
 
 def _load_grid(path: Path, max_runs: int) -> ParamGrid:
@@ -175,6 +212,7 @@ def stress_cmd(
     scenario: Annotated[
         list[str] | None, typer.Option("--scenario", help="Scenario name. Repeatable.")
     ] = None,
+    set_values: _SetOpt = None,
     dataset: _DatasetOpt = "design",
     strategies: StrategiesOpt = None,
     workers: _WorkersOpt = 1,
@@ -187,7 +225,9 @@ def stress_cmd(
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
         chosen = tuple(get_scenario(n) for n in scenario) if scenario else SCENARIOS
-        cfg = with_strategies(read_run(resolve_run_ref(runs_dir, run)).config, strategies)
+        stored = read_run(resolve_run_ref(runs_dir, run)).config
+        cfg = with_strategies(_override(stored, set_values), strategies)
+        _check_source(cfg, data_dir)
         result = run_stress(
             cfg,
             scenarios=chosen,

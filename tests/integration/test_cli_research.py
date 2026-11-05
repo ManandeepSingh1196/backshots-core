@@ -1,6 +1,7 @@
 """bt sweep / walkforward / stress / gate through typer's CliRunner (ticket T064)."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,34 @@ def test_stress(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     bad = runner.invoke(app, ["stress", "latest", "--scenario", "nope", *common(tmp_path)])
     assert bad.exit_code == 2
+
+
+def two_source_catalog(tmp: Path) -> Path:
+    root = tmp / "two"
+    shutil.copytree(CROSSCHECK_DIR, root)
+    shutil.copytree(root / "binance", root / "other")
+    path = root / "manifest.json"
+    doc = json.loads(path.read_text())
+    for key, entry in list(doc["files"].items()):
+        new = "other/" + key.split("/", 1)[1]
+        doc["files"][new] = {**entry, "path": new}
+    path.write_text(json.dumps(doc))
+    return root
+
+
+def test_stress_set_data_source_on_two_source_catalog(tmp_path: Path) -> None:
+    make_run(tmp_path)
+    args = ["--data-dir", str(two_source_catalog(tmp_path)), "--runs-dir", str(tmp_path / "runs")]
+    bad = runner.invoke(app, ["stress", "latest", "--scenario", "fees_2x", *args])
+    assert bad.exit_code == 2
+    assert "--set data.source=" in " ".join(bad.output.split())
+    ok = runner.invoke(
+        app,
+        ["stress", "latest", "--scenario", "fees_2x", "--set", "data.source=binance", *args],
+    )
+    assert ok.exit_code == 0, ok.output
+    (d,) = research_dirs(tmp_path)
+    assert 'source = "binance"' in (d / "config.toml").read_text()
 
 
 def test_gate(tmp_path: Path, grid: Path) -> None:
