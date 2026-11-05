@@ -423,3 +423,50 @@ def test_named_data_source_is_recorded_in_config_toml(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     (d,) = visible(tmp_path / "runs")
     assert 'source = "binance"' in (d / "config.toml").read_text()
+
+
+def test_fresh_cwd_runs_example_by_name(tmp_path: Path, fresh_registry: Path) -> None:
+    assert not (fresh_registry / "strategies").exists()
+    runs = tmp_path / "runs"
+    args = ["run", "buy_hold", "--data-dir", str(FIXTURE_DIR), "--runs-dir", str(runs), *EW_ARGS]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+    assert len([p for p in runs.iterdir() if p.is_dir()]) == 1
+    assert "Drawdown kill switch: off" in res.output
+
+
+def test_list_strategies_shows_examples(fresh_registry: Path) -> None:
+    res = runner.invoke(app, ["list", "strategies"])
+    assert res.exit_code == 0, res.output
+    for name in ("buy_hold", "ma_cross", "equal_weight"):
+        assert f"{name}  (example)" in res.output
+
+
+def test_user_strategy_named_like_example_errors(tmp_path: Path, fresh_registry: Path) -> None:
+    src = tmp_path / "mine"
+    src.mkdir()
+    user = src / "buy_hold.py"
+    user.write_text(USER_STRATEGY.replace("t079_user", "buy_hold"))
+    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", str(src)))
+    assert res.exit_code == 2, res.output
+    out = " ".join(res.output.split())
+    assert str(user) in out
+    assert "examples" in out
+    assert "buy_hold.py" in out
+
+
+def test_missing_start_is_one_friendly_line(tmp_path: Path, fresh_registry: Path) -> None:
+    res = runner.invoke(app, ["run", "buy_hold", "--set", "run.end=2024-01-05"])
+    assert res.exit_code == 2, res.output
+    out = " ".join(res.output.split())
+    assert "run.start" in out
+    assert "--set run.start=" in out
+    assert "pydantic" not in out
+    assert "For further information" not in out
+
+
+def test_holdout_error_suggests_flag(tmp_path: Path, fresh_registry: Path) -> None:
+    args = ["run", "buy_hold", "--set", "run.start=2025-12-01", "--set", "run.end=2026-03-01"]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 2, res.output
+    assert "pass --holdout to `bt run` if you mean it" in " ".join(res.output.split())
