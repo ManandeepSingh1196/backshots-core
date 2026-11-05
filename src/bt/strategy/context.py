@@ -1,5 +1,6 @@
 """The strategy's only window on the world: read-only history, pinned to the bar just closed."""
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,7 +27,14 @@ class HistoryView(Protocol):
 
 
 class Context(Protocol):
-    """What a strategy may see. Nothing here reaches past `now`."""
+    """What a strategy may see. Nothing here reaches past `now`.
+
+    `buy_buffer` is a run setting (slippage plus gap buffer, as a fraction), constant for the
+    whole run: the extra cash the engine holds back on top of price and fee when it checks a buy.
+    """
+
+    @property
+    def buy_buffer(self) -> float: ...
 
     @property
     def now(self) -> datetime:
@@ -125,7 +133,7 @@ class StepContext:
     fresh, owned, read-only copies; no method takes a timestamp or reads the clock.
     """
 
-    __slots__ = ("_instruments", "_log", "_now", "_portfolio", "_source")
+    __slots__ = ("_buy_buffer", "_instruments", "_log", "_now", "_portfolio", "_source")
 
     def __init__(
         self,
@@ -134,8 +142,12 @@ class StepContext:
         portfolio: PortfolioView,
         instruments: Sequence[Instrument],
         log: EventLog,
+        buy_buffer: float = 0.0,
     ) -> None:
         self._now = ensure_utc(now, "StepContext.now")
+        if not math.isfinite(buy_buffer) or not 0.0 <= buy_buffer < 1.0:
+            raise EngineError(f"StepContext: buy_buffer must be in [0, 1), got {buy_buffer!r}")
+        self._buy_buffer = buy_buffer
         if not instruments:
             raise EngineError("StepContext: instruments must be non-empty")
         mapping: dict[str, Instrument] = {}
@@ -151,6 +163,10 @@ class StepContext:
     @property
     def now(self) -> datetime:
         return self._now
+
+    @property
+    def buy_buffer(self) -> float:
+        return self._buy_buffer
 
     @property
     def equity(self) -> float:

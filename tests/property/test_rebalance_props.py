@@ -41,6 +41,8 @@ class _Hist:
 
 
 class Ctx:
+    buy_buffer = 0.0
+
     def __init__(self, cash: float, held: Mapping[str, float], refs: Mapping[str, float]) -> None:
         self.cash = cash
         self.held = held
@@ -183,6 +185,8 @@ PINSTS = {s: _pinst(s) for s in SYMS}
 
 
 class PCtx:
+    buy_buffer = 0.0
+
     def __init__(
         self,
         cash: float,

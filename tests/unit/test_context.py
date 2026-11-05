@@ -413,3 +413,12 @@ def test_unhashable_symbol_is_strategy_error() -> None:
         ctx.position(bad)  # pyright: ignore[reportArgumentType]
     with pytest.raises(StrategyError):
         ctx.instrument(bad)  # pyright: ignore[reportArgumentType]
+
+
+def test_buy_buffer_is_exposed_read_only_and_validated() -> None:
+    ctx = StepContext(NOW, FakeSource(), FakePortfolio(), [_inst()], EventLog(), 0.025)  # pyright: ignore[reportArgumentType]
+    assert ctx.buy_buffer == pytest.approx(0.025, abs=1e-12)
+    with pytest.raises(AttributeError):
+        ctx.buy_buffer = 0.1  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(EngineError):
+        StepContext(NOW, FakeSource(), FakePortfolio(), [_inst()], EventLog(), 1.0)  # pyright: ignore[reportArgumentType]

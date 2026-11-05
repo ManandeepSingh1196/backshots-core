@@ -5,12 +5,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from bt.core.types import Order, Side
 from bt.strategy.base import Intent, NoAction, Orders, Strategy
 from bt.strategy.context import Context
-from bt.strategy.helpers import affordable_qty, has_bar_now, order_cost, spendable_cash
+from bt.strategy.helpers import affordable_qty, buy_notional, has_bar_now, order_cost
 from bt.strategy.registry import register
 
 
 class BuyHoldParams(BaseModel):
-    """alloc in (0, 1]: fraction of equity deployed, split equally over the universe."""
+    """alloc in (0, 1]: fraction of equity deployed, split equally over the universe.
+
+    Leave room for slippage + gap (`ctx.buy_buffer`) plus the fee, or a buy can be rejected at
+    fill when the next open is above the close.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -45,7 +49,7 @@ class BuyHold(Strategy):
                 continue
             close = float(ctx.history(sym, 1).close[-1])
             inst = ctx.instrument(sym)
-            qty = affordable_qty(min(budget, spendable_cash(ctx, reserved)), close, inst)
+            qty = affordable_qty(buy_notional(ctx, budget, reserved), close, inst)
             if qty == 0.0:
                 ctx.log("buy_hold_too_small", symbol=sym)
                 continue

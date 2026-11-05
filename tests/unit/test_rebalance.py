@@ -42,6 +42,7 @@ class _Hist:
 class FakeCtx:
     equity: float = 1000.0
     cash: float = 1000.0
+    buy_buffer: float = 0.0
     held: Mapping[str, float] = field(default_factory=dict[str, float])
     refs: Mapping[str, float | None] = field(default_factory=lambda: {"A": 100.0, "B": 50.0})
     insts: Mapping[str, Instrument] = field(

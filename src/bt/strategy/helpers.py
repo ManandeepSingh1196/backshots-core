@@ -13,10 +13,6 @@ from bt.strategy.context import Context
 # Mirrors bt.execution.rules.QTY_REL_TOL (strategy may not import bt.execution).
 _MIN_REL_TOL: Final = 1e-9
 
-# Share of cash a strategy leaves unspent so a buy still fits when it fills at the next open
-# (slippage, a gap). Matches the 0.995 default `alloc` of the bundled examples.
-CASH_RESERVE: Final = 0.005
-
 
 def _finite(name: str, x: object) -> float:
     if isinstance(x, bool):
@@ -52,16 +48,36 @@ def affordable_qty(notional: float, price: float, inst: Instrument) -> float:
     return float(qty)
 
 
-def spendable_cash(ctx: Context, reserved: float = 0.0) -> float:
-    """Cash a strategy can commit to buys this bar: (cash - reserved) less CASH_RESERVE, or 0.
+def spendable_cash(ctx: Context, reserved: float = 0.0, reserve: float = 0.0) -> float:
+    """Cash a strategy can commit to buys this bar, as a notional for `affordable_qty`.
 
-    `reserved` is what this bar's earlier buys already take (sum their `order_cost`). Sale
-    proceeds of orders sent this bar are not counted: they only arrive after the fill.
+    Mirrors the engine's submission check: (cash - reserved) / (1 + reserve), floored at 0;
+    `affordable_qty` then reserves the fee. `reserved` is what this bar's earlier buys already
+    take (sum their `order_cost`). `reserve` is an optional safety margin against the next open
+    being above the close (pass `ctx.buy_buffer` for slippage plus gap). Sale proceeds of orders
+    sent this bar are not counted: they only arrive after the fill.
     """
     r = _finite("reserved", reserved)
-    if r < 0:
-        raise StrategyError(f"spendable_cash: reserved must be >= 0, got {r!r}")
-    return max(ctx.cash - r, 0.0) * (1.0 - CASH_RESERVE)
+    m = _finite("reserve", reserve)
+    if r < 0 or m < 0:
+        raise StrategyError(f"spendable_cash: reserved and reserve must be >= 0, got {r!r}, {m!r}")
+    return max(ctx.cash - r, 0.0) / (1.0 + m)
+
+
+def buy_notional(ctx: Context, budget: float, reserved: float = 0.0) -> float:
+    """Notional for one buy: `budget`, or, when cash left is below it, that cash less the buffer.
+
+    While the cash left covers `budget` the engine's submission check is the only limit and
+    `budget` is returned unchanged (alloc is the caller's margin). When cash is the binding
+    limit the buy would spend every unit of it, so `ctx.buy_buffer` is held back to keep the
+    fill (at the next open, with slippage and gap) affordable.
+    """
+    b = _finite("budget", budget)
+    if b < 0:
+        raise StrategyError(f"buy_notional: budget must be >= 0, got {b!r}")
+    if spendable_cash(ctx, reserved) >= b:
+        return b
+    return spendable_cash(ctx, reserved, ctx.buy_buffer)
 
 
 def order_cost(qty: float, price: float, inst: Instrument) -> float:
