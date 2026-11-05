@@ -157,7 +157,11 @@ def test_byo_run_matches_hand_numbers(workspace: Path) -> None:
     assert sell["price"] == pytest.approx(499.5, abs=TOL)
     assert sell["notional"] == pytest.approx(8324.99999667, abs=TOL)
     meta = json.loads((data.run_dir / "meta.json").read_text(encoding="utf-8"))
-    assert [Path(f["path"]).name for f in meta["strategy_files"]] == ["buy_half.py"]
+    assert [
+        Path(f["path"]).name
+        for f in meta["strategy_files"]
+        if not f["module"].startswith("bt.examples")
+    ] == ["buy_half.py"]
 
 
 def test_byo_india_vda_tax_matches_hand_numbers(workspace: Path) -> None:

@@ -336,13 +336,8 @@ def _ew_run(tmp_path: Path, *extra: str) -> list[str]:
     ]
 
 
-def test_strategies_flag_loads_examples(tmp_path: Path, fresh_registry: Path) -> None:
-    from tests.support.examples import EXAMPLES_SOURCE
-
+def test_examples_available_without_strategies_flag(tmp_path: Path, fresh_registry: Path) -> None:
     res = runner.invoke(app, _ew_run(tmp_path))
-    assert res.exit_code == 2, res.output
-    assert "unknown strategy" in res.output
-    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", EXAMPLES_SOURCE))
     assert res.exit_code == 0, res.output
 
 
@@ -399,7 +394,9 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
         return json.loads((run_dir / "meta.json").read_text())
 
     meta = run_once("r1")
-    entries = cast("list[dict[str, str]]", meta["strategy_files"])
+    all_entries = cast("list[dict[str, str]]", meta["strategy_files"])
+    assert any(e["module"] == "bt.examples.buy_hold" for e in all_entries)
+    entries = [e for e in all_entries if not e["module"].startswith("bt.examples")]
     assert len(entries) == 1
     assert entries[0]["path"] == str(f.resolve())
     assert entries[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
@@ -411,7 +408,11 @@ def test_meta_strategy_files_hash_and_edit(tmp_path: Path, fresh_registry: Path)
 
     registry._REGISTRY.pop("t079_user")  # pyright: ignore[reportPrivateUsage]
     meta2 = run_once("r2")
-    entries2 = cast("list[dict[str, str]]", meta2["strategy_files"])
+    entries2 = [
+        e
+        for e in cast("list[dict[str, str]]", meta2["strategy_files"])
+        if not e["module"].startswith("bt.examples")
+    ]
     assert entries2[0]["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
     assert entries2[0]["sha256"] != first
 
@@ -428,3 +429,50 @@ def test_named_data_source_is_recorded_in_config_toml(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     (d,) = visible(tmp_path / "runs")
     assert 'source = "binance"' in (d / "config.toml").read_text()
+
+
+def test_fresh_cwd_runs_example_by_name(tmp_path: Path, fresh_registry: Path) -> None:
+    assert not (fresh_registry / "strategies").exists()
+    runs = tmp_path / "runs"
+    args = ["run", "buy_hold", "--data-dir", str(FIXTURE_DIR), "--runs-dir", str(runs), *EW_ARGS]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+    assert len([p for p in runs.iterdir() if p.is_dir()]) == 1
+    assert "Drawdown kill switch: off" in res.output
+
+
+def test_list_strategies_shows_examples(fresh_registry: Path) -> None:
+    res = runner.invoke(app, ["list", "strategies"])
+    assert res.exit_code == 0, res.output
+    for name in ("buy_hold", "ma_cross", "equal_weight"):
+        assert f"{name}  (example)" in res.output
+
+
+def test_user_strategy_named_like_example_errors(tmp_path: Path, fresh_registry: Path) -> None:
+    src = tmp_path / "mine"
+    src.mkdir()
+    user = src / "buy_hold.py"
+    user.write_text(USER_STRATEGY.replace("t079_user", "buy_hold"))
+    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", str(src)))
+    assert res.exit_code == 2, res.output
+    out = " ".join(res.output.split())
+    assert str(user) in out
+    assert "examples" in out
+    assert "buy_hold.py" in out
+
+
+def test_missing_start_is_one_friendly_line(tmp_path: Path, fresh_registry: Path) -> None:
+    res = runner.invoke(app, ["run", "buy_hold", "--set", "run.end=2024-01-05"])
+    assert res.exit_code == 2, res.output
+    out = " ".join(res.output.split())
+    assert "run.start" in out
+    assert "--set run.start=" in out
+    assert "pydantic" not in out
+    assert "For further information" not in out
+
+
+def test_holdout_error_suggests_flag(tmp_path: Path, fresh_registry: Path) -> None:
+    args = ["run", "buy_hold", "--set", "run.start=2025-12-01", "--set", "run.end=2026-03-01"]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 2, res.output
+    assert "pass --holdout to `bt run` if you mean it" in " ".join(res.output.split())

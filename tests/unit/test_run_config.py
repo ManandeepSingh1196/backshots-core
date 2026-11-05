@@ -119,7 +119,7 @@ def test_minimal_defaults(tmp_path: Path) -> None:
     assert c.universe.kind == "spot"
     assert c.costs.slippage.bps == pytest.approx(5.0, abs=1e-12)
     assert c.costs.tax == NoTaxConfig()
-    assert c.engine.max_drawdown_kill == pytest.approx(0.40, abs=1e-12)
+    assert c.engine.max_drawdown_kill == "off"
     assert c.engine.order_ttl_bars == 3
 
 
@@ -415,7 +415,7 @@ ramp = { model = "none" }
 rebalance_band = 0.02
 order_ttl_bars = 3
 global_max_leverage = 2.0
-max_drawdown_kill = 0.4
+max_drawdown_kill = "off"
 gap_buffer = 0.005
 perp_leverage = 2.0
 signal_delay_bars = 0

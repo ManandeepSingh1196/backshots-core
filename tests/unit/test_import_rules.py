@@ -28,7 +28,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "bt.execution": ("bt.core", "bt.execution"),
     "bt.portfolio": ("bt.core", "bt.portfolio"),
     "bt.costs": ("bt.core", "bt.costs"),
-    "examples.strategies": ("bt.core", "bt.strategy"),
+    "bt.examples": ("bt.core", "bt.strategy"),
 }
 
 
@@ -37,7 +37,7 @@ def _is_under(name: str, prefix: str) -> bool:
 
 
 def _is_internal(name: str) -> bool:
-    return _is_under(name, "bt") or _is_under(name, "examples")
+    return _is_under(name, "bt")
 
 
 def _module_name(path: Path, root: Path) -> tuple[str, bool]:
@@ -74,14 +74,13 @@ def _imported_modules(tree: ast.AST, module: str, is_pkg: bool) -> list[str]:
     return found
 
 
-def _check_tree(src_root: Path, strategies_root: Path) -> list[str]:
+def _check_tree(src_root: Path) -> list[str]:
     """Return violations as '<file>: <module> not allowed in <owner>'.
 
-    Files under src_root are named relative to it (bt/core/x.py); files under
-    strategies_root are named relative to the repo root (examples/strategies/s.py).
+    Files are named relative to src_root (bt/core/x.py).
     """
     violations: list[str] = []
-    for scan, base in ((src_root, src_root), (strategies_root, strategies_root.parent.parent)):
+    for scan, base in ((src_root, src_root),):
         if not scan.exists():
             continue
         for path in sorted(scan.rglob("*.py")):
@@ -103,11 +102,11 @@ def _write(root: Path, rel: str, text: str) -> None:
 
 
 def _run(root: Path) -> list[str]:
-    return _check_tree(root / "src", root / "examples" / "strategies")
+    return _check_tree(root / "src")
 
 
 def test_repo_obeys_import_rule() -> None:
-    assert _check_tree(REPO_ROOT / "src", REPO_ROOT / "examples" / "strategies") == []
+    assert _check_tree(REPO_ROOT / "src") == []
 
 
 def test_checker_flags_core_importing_engine(tmp_path: Path) -> None:
@@ -130,21 +129,21 @@ def test_checker_resolves_relative_imports(tmp_path: Path) -> None:
 
 
 def test_checker_flags_strategy_importing_data(tmp_path: Path) -> None:
-    _write(tmp_path, "examples/strategies/s.py", "import bt.data.catalog\n")
+    _write(tmp_path, "src/bt/examples/s.py", "import bt.data.catalog\n")
     assert len(_run(tmp_path)) == 1
 
 
 def test_checker_allows_strategies_using_core_and_strategy(tmp_path: Path) -> None:
     _write(
         tmp_path,
-        "examples/strategies/s.py",
+        "src/bt/examples/s.py",
         "from bt.core.types import Bar\nfrom bt.strategy.base import Strategy\n",
     )
     assert _run(tmp_path) == []
 
 
 def test_checker_flags_strategies_importing_strategies(tmp_path: Path) -> None:
-    _write(tmp_path, "examples/strategies/s.py", "from examples.strategies import other\n")
+    _write(tmp_path, "src/bt/examples/s.py", "from bt.examples import other\n")
     assert len(_run(tmp_path)) == 1
 
 
