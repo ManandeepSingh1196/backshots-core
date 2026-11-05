@@ -1,0 +1,10 @@
+# SYNTHETIC sample instruments for the bundled sample data. Not real markets.
+[[instrument]]
+venue_symbol = "SAMPLEAUSDT"
+kind = "spot"
+taker_fee = 0.001
+
+[[instrument]]
+venue_symbol = "SAMPLEBUSDT"
+kind = "spot"
+taker_fee = 0.001
