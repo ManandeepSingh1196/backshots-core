@@ -2,6 +2,7 @@
 name = "backshots"
 version = "0.1.0"
 description = "Honest crypto backtesting engine with costs, funding and tax built in"
+readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 classifiers = [
