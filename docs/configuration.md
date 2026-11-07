@@ -1,0 +1,162 @@
+# Configuration
+
+A run is described by one TOML file. Every setting has a default except `run.strategy`, `run.start` and `run.end`. Any key can be overridden from the command line:
+
+```sh
+uv run bt run --config run.toml --set run.start=2024-01-01 --set params.fast=10
+```
+
+`--set` values are read as TOML, so lists and strings work too: `--set 'universe.symbols=["BTCUSDT"]'`. Misspelled keys are errors, not silently ignored.
+
+The resolved config, with every default filled in, is saved to each run's folder as `config.toml`. You can rerun it as-is.
+
+Here's every section with its defaults.
+
+## [run]
+
+```toml
+[run]
+strategy = "ma_cross"          # required, the name a bot registered under
+start = 2022-01-01             # required, first day (inclusive)
+end = 2023-12-31               # required, last day (inclusive)
+strategies = []                # where to load bots from: folders, .py files or module names
+timeframe = "1d"               # "1d" or "4h"
+initial_equity = 10000         # starting cash, in the quote currency (USDT)
+report_currency = "USDT"       # currency used for amounts in the report
+report_fx = 1.0                # report currency per 1 USDT, fixed for the run
+close_at_end = true            # sell everything on the last bar so the results are realised
+seed = 7                       # seed for anything random
+```
+
+`report_currency` and `report_fx` only change how the report is shown. Internally everything stays in USDT. For a report in rupees, set `report_currency = "INR"` and `report_fx` to the rate you want to use.
+
+## [universe]
+
+```toml
+[universe]
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
+kind = "spot"                  # "spot" or "perp"
+```
+
+Use venue symbols here. For a perp run, the engine adds the `-PERP` suffix itself.
+
+## [params]
+
+Your bot's parameters, passed to its `Params` model. Anything you leave out uses the model's default.
+
+```toml
+[params]
+fast = 20
+slow = 100
+```
+
+## [costs]
+
+```toml
+[costs]
+fees = "venue"                 # each instrument's maker/taker fee
+
+[costs.slippage]
+model = "fixed_bps"
+bps = 5.0                      # charged against you on every fill
+
+[costs.tax]
+model = "none"                 # "none", "india_vda" or "plugin"
+
+[costs.ramp]
+model = "none"                 # "none" or "assumed"
+```
+
+### Tax
+
+Tax is off by default. When it's off, after-tax results equal pre-tax ones, and the report says tax wasn't modelled.
+
+`india_vda` applies India's rules for crypto (VDA) on spot:
+
+```toml
+[costs.tax]
+model = "india_vda"
+rate = 0.30                    # flat tax on gains
+cess = 0.04                    # on top of the tax
+tds_rate = 0.01                # withheld on each sale
+fees_deductible = false
+```
+
+To use your own rules, write a plugin:
+
+```toml
+[costs.tax]
+model = "plugin"
+target = "my_tax.uk:make_model"    # module:function
+params = { rate = 0.2 }            # passed to the function as keyword arguments
+```
+
+The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods. See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
+
+Tax on perps isn't modelled. A perp run with any tax model other than `none` fails with an error, so you never get a silent zero.
+
+### Ramp
+
+The cost of moving money between your bank and the exchange. It's shown in the report but isn't part of the equity curve.
+
+```toml
+[costs.ramp]
+model = "assumed"
+on_bps = 100.0                 # 1% going in
+off_bps = 100.0                # 1% coming out
+```
+
+## [engine]
+
+```toml
+[engine]
+rebalance_band = 0.02          # skip target-weight trades smaller than this share of equity
+order_ttl_bars = 3             # unfilled orders expire after this many bars
+global_max_leverage = 2.0      # cap on total exposure / equity
+max_drawdown_kill = "off"      # or a fraction like 0.5: close everything and stop past this drawdown
+gap_buffer = 0.005             # extra cash held back on buys in case the next open gaps up
+perp_leverage = 2.0            # isolated margin leverage, capped by each instrument's max_leverage
+signal_delay_bars = 0          # send each decision this many bars late
+```
+
+Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
+
+## [data]
+
+```toml
+[data]
+source = "binance"             # which source in the data folder; can be left out if there's only one
+```
+
+## [research]
+
+These settings are used by `sweep`, `walkforward`, `stress` and `gate`.
+
+```toml
+[research.splits]
+design_end = 2023-12-31        # validation starts the next day
+validation_end = 2025-12-31    # holdout starts the next day
+
+[research.walk]
+walk_start = 2022-01-01        # the walk-forward ends at validation_end
+train_months = 24
+test_months = 6
+
+[research.gate]
+min_oos_sharpe = 0.8           # out-of-sample Sharpe, after tax
+max_oos_drawdown = 0.35
+min_stress_sharpe = 0.4        # Sharpe under 2x fees and 2x slippage
+max_btc_correlation = 0.5
+stability_tolerance = 0.30     # how far neighbouring parameters may fall off
+min_positive_regimes = 3       # regimes that have to end positive
+
+[[research.regimes]]
+name = "2020-21 bull"
+start = 2020-01-01
+end = 2021-12-31
+# ...plus "2022 bear", "2023-24 recovery" and "2025" by default
+```
+
+If you set `regimes`, your list replaces the defaults entirely, and `min_positive_regimes` can't be more than the number of regimes you list. Regimes and the walk-forward can't reach past `validation_end`. The holdout stays untouched.
+
+Every run and gate report prints the splits it used, so you can always tell if a result came from custom splits.
