@@ -19,7 +19,7 @@ from bt.core.types import (
 )
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.rules import CASH_ABS_TOL, QTY_REL_TOL, round_qty_down, validate_order
-from bt.strategy.context import HistoryView
+from bt.strategy.context import HistoryView, OpenInterestView
 
 TS = datetime(2024, 1, 2, tzinfo=UTC)
 SYMS = ("A", "B", "C")
@@ -59,6 +59,12 @@ class Ctx:
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
+
+    def open_interest(self, symbol: str, n: int) -> OpenInterestView:
+        raise NotImplementedError
+
+    def is_signal(self, symbol: str) -> bool:
+        return False
 
     def sale_credit(self, symbol: str, qty: float) -> float:
         return 0.0
@@ -219,6 +225,12 @@ class PCtx:
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
+
+    def open_interest(self, symbol: str, n: int) -> OpenInterestView:
+        raise NotImplementedError
+
+    def is_signal(self, symbol: str) -> bool:
+        return False
 
     def sale_credit(self, symbol: str, qty: float) -> float:
         return 0.0

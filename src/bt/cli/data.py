@@ -25,6 +25,7 @@ from bt.data.ingest import (
     ingest_funding,
     ingest_instruments,
     ingest_klines,
+    ingest_metrics,
 )
 from bt.data.instruments_file import load_instruments_file, merge_instruments
 from bt.data.validate import Market, Timeframe, ValidationReport, check_symbol
@@ -216,6 +217,10 @@ def fetch(
         str | None, typer.Option("--end", help="Last day, YYYY-MM-DD (default today).")
     ] = None,
     no_funding: Annotated[bool, typer.Option("--no-funding", help="Skip funding rates.")] = False,
+    open_interest: Annotated[
+        bool,
+        typer.Option("--open-interest", help="Also download open interest (perp, daily archives)."),
+    ] = False,
     concurrency: Annotated[
         int,
         typer.Option("--concurrency", min=1, help="Parallel archive downloads (1 = sequential)."),
@@ -232,6 +237,8 @@ def fetch(
     now = _now()
     if start_d > (now.date() if end_d is None else end_d):
         raise _usage_error(console, f"start {start_d} is after end {end_d or now.date()}")
+    if open_interest and "perp" not in mkts:
+        raise _usage_error(console, "--open-interest needs --markets perp")
 
     catalog = Catalog(data_dir)
     rows: list[_Row] = []
@@ -266,6 +273,17 @@ def fetch(
                         f"perp/funding/{symbol}",
                         lambda s=symbol: ingest_funding(
                             catalog, client, exchange, s, start_d, end_d, now
+                        ),
+                    )
+                )
+        if open_interest:
+            for symbol in syms:
+                rows.append(
+                    _attempt(
+                        console,
+                        f"perp/metrics/{symbol}",
+                        lambda s=symbol: ingest_metrics(
+                            catalog, client, s, start_d, end_d, now, concurrency=concurrency
                         ),
                     )
                 )

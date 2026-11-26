@@ -15,6 +15,7 @@ from bt.research.simulate import (
     SimResult,
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
+    _select_signals,  # pyright: ignore[reportPrivateUsage]
     check_slice_coverage,
     run_jobs,
 )
@@ -86,7 +87,8 @@ def run_sweep(
     bench = _benchmark_instrument(catalog, base.run.timeframe)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
-    fp = data_fingerprint(catalog, insts, base.universe.kind, base.run.timeframe)
+    fp_insts = (*insts, *_select_signals(catalog, base))
+    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
 
     results = tuple(
         run_jobs([SimJob(c, access=access) for c in configs], data_dir=data_dir, workers=workers)

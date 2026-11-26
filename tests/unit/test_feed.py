@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -634,3 +635,223 @@ def test_unsorted_catalog_ts_is_a_data_error(cat: Catalog) -> None:
 
     with pytest.raises(DataError):
         ParquetFeed(Shuffled(cat.root), [AAA], "1d", D(2), D(6))
+
+
+# ------------------------------------------------------------------ signals + open interest
+
+PERP_A = inst("AAAUSDT", InstrumentKind.PERP)
+MIN = timedelta(minutes=1)
+
+
+def hourly_klines(first: datetime, n: int, minutes: int = 60) -> pl.DataFrame:
+    step = timedelta(minutes=minutes)
+    closes = [100.0 + i for i in range(n)]
+    return pl.DataFrame(
+        {
+            "ts": [first + step * i for i in range(n)],
+            "open": closes,
+            "high": [c + 1 for c in closes],
+            "low": [c - 1 for c in closes],
+            "close": closes,
+            "volume": [10.0] * n,
+            "quote_volume": [1000.0] * n,
+            "trades": [5] * n,
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+
+
+def put_metrics(cat: Catalog, venue: str, stamps: list[datetime]) -> None:
+    from bt.data.catalog import ManifestEntry
+
+    df = pl.DataFrame(
+        {
+            "ts": stamps,
+            "open_interest": [float(i) + 1.0 for i in range(len(stamps))],
+            "open_interest_value": [(float(i) + 1.0) * 10 for i in range(len(stamps))],
+        },
+        schema={
+            "ts": pl.Datetime("us", "UTC"),
+            "open_interest": pl.Float64(),
+            "open_interest_value": pl.Float64(),
+        },
+    )
+    entry = ManifestEntry("", (), {}, 0, stamps[0], stamps[-1], T0, "")
+    cat.write_metrics(venue, df, entry)
+
+
+def samples(first: datetime, last: datetime, every: int = 5) -> list[datetime]:
+    out: list[datetime] = []
+    t = first
+    while t <= last:
+        out.append(t)
+        t += timedelta(minutes=every)
+    return out
+
+
+def at_h(h: int, m: int = 0) -> datetime:
+    return datetime(2024, 1, 1, h, m, tzinfo=UTC)
+
+
+def signal_feed(tmp_path: Path, tf: Timeframe = "1d") -> ParquetFeed:
+    c = Catalog(tmp_path)
+    put(c, "spot", "AAAUSDT", klines(100.0, range(1, 8)))
+    put(c, "perp", "AAAUSDT", klines(200.0, range(1, 8)))
+    c.write_funding("AAAUSDT", fdf(eight_hourly(1, 8)), (), {}, T0)
+    return ParquetFeed(c, [AAA], tf, D(3), D(7), warmup_bars=2, signals=[PERP_A])
+
+
+def test_signals_not_in_steps_or_instruments(tmp_path: Path) -> None:
+    feed = signal_feed(tmp_path)
+    assert [i.symbol for i in feed.instruments()] == ["AAAUSDT"]
+    assert [i.symbol for i in feed.signal_instruments()] == ["AAAUSDT-PERP"]
+    steps = list(feed.steps())
+    assert all(list(s.bars) == ["AAAUSDT"] for s in steps)
+    assert all(s.funding == () for s in steps)
+    assert feed.trailing_funding() == ()
+
+
+def test_signal_history_and_funding_use_the_same_bound(tmp_path: Path) -> None:
+    feed = signal_feed(tmp_path)
+    it = feed.steps()
+    next(it)  # step D(3)
+    h = feed.history("AAAUSDT-PERP", D(3), 10)
+    assert h.close.tolist() == pytest.approx([200.0, 201.0, 202.0], abs=1e-12)  # incl. warmup
+    assert max(e.ts for e in feed.funding_history("AAAUSDT-PERP", D(3), 50)) == D(3)
+    with pytest.raises(LookAheadError):
+        feed.history("AAAUSDT-PERP", D(4), 1)
+    with pytest.raises(LookAheadError):
+        feed.funding_history("AAAUSDT-PERP", D(4), 1)
+    with pytest.raises(LookAheadError):
+        feed.open_interest("AAAUSDT-PERP", D(4), 1)
+
+
+def test_signal_must_be_perp_and_distinct(tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    put(c, "spot", "AAAUSDT", klines(100.0, range(1, 8)))
+    with pytest.raises(DataError, match="perp"):
+        ParquetFeed(c, [BBB], "1d", D(3), D(7), signals=[AAA])
+    with pytest.raises(DataError, match="duplicate signal"):
+        ParquetFeed(c, [AAA], "1d", D(3), D(7), signals=[AAA_PERP, AAA_PERP])
+
+
+def oi_feed(
+    tmp_path: Path, stamps: list[datetime], tf: Timeframe, n: int, step_min: int
+) -> ParquetFeed:
+    c = Catalog(tmp_path)
+    c.write_klines("perp", tf, "AAAUSDT", hourly_klines(at_h(0), n, step_min), (), {}, T0)
+    c.write_funding("AAAUSDT", fdf([at_h(0), at_h(8)]), (), {}, T0)
+    put_metrics(c, "AAAUSDT", stamps)
+    return ParquetFeed(c, [PERP_A], tf, at_h(0), at_h(0) + timedelta(minutes=n * step_min))
+
+
+def advance_to(feed: ParquetFeed, ts: datetime) -> None:
+    it = feed.steps()
+    for s in it:
+        if s.ts == ts:
+            return
+    raise AssertionError("step not reached")
+
+
+def test_open_interest_1h_takes_close_sample_not_later(tmp_path: Path) -> None:
+    feed = oi_feed(tmp_path, samples(at_h(0), at_h(12)), "1h", 12, 60)
+    advance_to(feed, at_h(10))
+    v = feed.open_interest("AAAUSDT-PERP", at_h(10), 1)
+    # bar 10:00 closes 11:00 -> sample 11:00 is index 132 -> value 133, not the 11:05 one (134)
+    assert v.ts.tolist() == [np.datetime64("2024-01-01T10:00", "us")]
+    assert v.open_interest.tolist() == pytest.approx([133.0], abs=1e-12)
+    assert v.open_interest_value.tolist() == pytest.approx([1330.0], abs=1e-9)
+    assert not v.open_interest.flags.writeable
+
+
+def test_open_interest_1h_stale_after_samples_stop(tmp_path: Path) -> None:
+    feed = oi_feed(tmp_path, samples(at_h(0), at_h(9, 30)), "1h", 12, 60)
+    advance_to(feed, at_h(11))
+    v = feed.open_interest("AAAUSDT-PERP", at_h(11), 12)
+    got = v.open_interest
+    # bar 8:00 closes 9:00 (sample 9:00, fresh); bar 9:00 closes 10:00 (9:30 is 30 min old: ok)
+    assert not np.isnan(got[8])
+    assert not np.isnan(got[9])
+    # bar 10:00 closes 11:00: newest sample 09:30 is 90 min old > 1h
+    assert np.isnan(got[10])
+    assert np.isnan(got[11])
+
+
+def oi_1m(tmp_path: Path, last_sample: datetime) -> ParquetFeed:
+    c = Catalog(tmp_path)
+    first = at_h(9)
+    c.write_klines("perp", "1m", "AAAUSDT", hourly_klines(first, 120, 1), (), {}, T0)
+    c.write_funding("AAAUSDT", fdf([at_h(8), at_h(16)]), (), {}, T0)
+    put_metrics(c, "AAAUSDT", samples(at_h(9), last_sample))
+    return ParquetFeed(c, [PERP_A], "1m", first, first + timedelta(minutes=120))
+
+
+def test_open_interest_1m_bar_gets_last_5min_sample(tmp_path: Path) -> None:
+    feed = oi_1m(tmp_path, at_h(10, 30))
+    advance_to(feed, at_h(10, 2))
+    v = feed.open_interest("AAAUSDT-PERP", at_h(10, 2), 1)
+    # bar 10:02 closes 10:03 -> the 10:00 sample (index 12 -> value 13), 3 min old
+    assert v.open_interest.tolist() == pytest.approx([13.0], abs=1e-12)
+
+
+def test_open_interest_1m_nan_when_samples_stopped(tmp_path: Path) -> None:
+    feed = oi_1m(tmp_path, at_h(9, 55))
+    advance_to(feed, at_h(10, 2))
+    v = feed.open_interest("AAAUSDT-PERP", at_h(10, 2), 4)
+    # bars 09:59..10:02; sample 09:55 is 8 min old at 10:03 > 5 min; 6 min at 10:01 > 5 min
+    assert np.isnan(v.open_interest[-1])
+    assert np.isnan(v.open_interest_value[-1])
+    assert not np.isnan(v.open_interest[0])  # bar 09:59 closes 10:00: 5 min old, boundary ok
+
+
+def test_open_interest_without_metrics_is_nan_and_noted(tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    put(c, "perp", "AAAUSDT", klines(100.0, range(1, 8)))
+    c.write_funding("AAAUSDT", fdf(eight_hourly(1, 8)), (), {}, T0)
+    feed = ParquetFeed(c, [AAA_PERP], "1d", D(2), D(6))
+    assert feed.missing_open_interest() == ()
+    next(feed.steps())
+    v = feed.open_interest("AAAUSDT-PERP", D(2), 2)
+    assert np.isnan(v.open_interest).all()
+    assert len(v.ts) == 1
+    assert feed.missing_open_interest() == ("AAAUSDT-PERP",)
+
+
+def test_open_interest_unknown_symbol_and_bad_n(tmp_path: Path) -> None:
+    feed = signal_feed(tmp_path)
+    with pytest.raises(DataError):
+        feed.open_interest("NOPE", D(1), 1)
+    with pytest.raises(DataError):
+        feed.open_interest("AAAUSDT-PERP", D(1), -1)
+
+
+def test_sample_period_ignores_samples_after_window_start() -> None:
+    from bt.data.feed import _Samples  # pyright: ignore[reportPrivateUsage]
+
+    early = samples(at_h(8), at_h(9), 10)  # 10-minute spacing up to the window start
+    late = samples(at_h(9, 1), at_h(9, 30), 1)  # a flood of 1-minute samples afterwards
+    stamps = early + late
+    df = pl.DataFrame(
+        {
+            "ts": stamps,
+            "open_interest": [1.0] * len(stamps),
+            "open_interest_value": [1.0] * len(stamps),
+        },
+        schema={
+            "ts": pl.Datetime("us", "UTC"),
+            "open_interest": pl.Float64(),
+            "open_interest_value": pl.Float64(),
+        },
+    )
+    s = _Samples(df, at_h(9), at_h(10))
+    assert s.period == np.timedelta64(10 * 60 * 1_000_000, "us")
+    one = _Samples(df.head(1), at_h(9), at_h(10))
+    assert one.period == np.timedelta64(5 * 60 * 1_000_000, "us")
+
+
+def test_open_interest_on_spot_symbol_is_data_error_and_not_noted(tmp_path: Path) -> None:
+    feed = signal_feed(tmp_path)
+    next(feed.steps())
+    with pytest.raises(DataError, match="not a perp"):
+        feed.open_interest("AAAUSDT", D(3), 1)
+    assert feed.missing_open_interest() == ()

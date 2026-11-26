@@ -44,6 +44,17 @@ kind = "spot"                  # "spot" or "perp"
 
 Use venue symbols here. For a perp run, the engine adds the `-PERP` suffix itself.
 
+A spot run can also list perp symbols as read-only signals. Here you write the `-PERP` suffix yourself:
+
+```toml
+[universe]
+symbols = ["BTCUSDT"]
+kind = "spot"
+signals = ["BTCUSDT-PERP"]     # readable through ctx, never traded
+```
+
+Each signal must be a perp in your instrument snapshot, and it needs perp klines at the run's timeframe (and funding, if you read it). `signals` only works with `kind = "spot"`, and it is left out of the saved config when empty. See "Signals" in the strategy guide.
+
 ## [params]
 
 Your bot's parameters, passed to its `Params` model. Anything you leave out uses the model's default.

@@ -22,12 +22,14 @@ from bt.core.types import Instrument, InstrumentKind
 from bt.data.validate import (
     FUNDING_SCHEMA,
     KLINE_SCHEMA,
+    METRICS_SCHEMA,
     Market,
     Timeframe,
     ValidationReport,
     check_symbol,
     validate_funding,
     validate_klines,
+    validate_metrics,
 )
 
 _MANIFEST_VERSION: Final = 1
@@ -279,6 +281,10 @@ class Catalog:
         check_symbol(symbol)
         return self._root / self._source / "perp" / "funding" / f"{symbol}.parquet"
 
+    def metrics_path(self, symbol: str) -> Path:
+        check_symbol(symbol)
+        return self._root / self._source / "perp" / "metrics" / f"{symbol}.parquet"
+
     def cache_dir(self) -> Path:
         return self._root / "cache"
 
@@ -379,6 +385,18 @@ class Catalog:
 
     def read_funding(self, symbol: str) -> pl.DataFrame:
         return _read_parquet(self.funding_path(symbol), FUNDING_SCHEMA)
+
+    def write_metrics(self, symbol: str, df: pl.DataFrame, entry: ManifestEntry) -> None:
+        """Validate and store open-interest samples; `entry` carries sources, checksums and
+        the ingest time (its path, rows and bounds are recomputed from the data)."""
+        path = self.metrics_path(symbol)
+        report = validate_metrics(df, f"perp/metrics/{symbol}")
+        self._store(
+            path, df, report, entry.sources, entry.checksums, entry.ingested_at, entry.notes
+        )
+
+    def read_metrics(self, symbol: str) -> pl.DataFrame:
+        return _read_parquet(self.metrics_path(symbol), METRICS_SCHEMA)
 
     def write_instruments(self, instruments: Sequence[Instrument], fetched_at: datetime) -> None:
         fetched = ensure_utc(fetched_at, "fetched_at")

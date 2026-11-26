@@ -1,4 +1,4 @@
-"""Schemas and validation for stored klines and funding.
+"""Schemas and validation for stored klines, funding and open interest.
 
 Validation is pure: it never raises on bad data, never fixes it, and returns a report.
 Errors block storage; gaps are reported and never filled; flags mark suspicious bars
@@ -62,6 +62,11 @@ KLINE_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
 FUNDING_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
     {"ts": _TS, "rate": pl.Float64(), "mark_price": pl.Float64()}
 )
+METRICS_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
+    {"ts": _TS, "open_interest": pl.Float64(), "open_interest_value": pl.Float64()}
+)
+# Binance publishes metrics every five minutes; a wider spacing is a gap.
+METRICS_INTERVAL: Final[timedelta] = timedelta(minutes=5)
 # Longest regular spacing. Shorter intervals (4h, 2h, 1h) are inferred from neighbouring spacings
 # by `_inferred_gaps`, so storage needs no interval column.
 FUNDING_INTERVAL: Final[timedelta] = timedelta(hours=8)
@@ -322,3 +327,36 @@ def validate_funding(df: pl.DataFrame, dataset: str) -> ValidationReport:
     return ValidationReport(
         dataset, df.height, first_ts, last_ts, tuple(errors), tuple(gaps), _sorted_flags(flags)
     )
+
+
+def validate_metrics(df: pl.DataFrame, dataset: str) -> ValidationReport:
+    """Validate an open-interest frame against METRICS_SCHEMA.
+
+    Errors: schema, empty, nulls, duplicate or unsorted ts, non-finite or negative values.
+    Spacings above the 5-minute sample period (plus 60 s tolerance) are reported as gaps and
+    never filled.
+    """
+    schema_err = _schema_error(df, METRICS_SCHEMA)
+    if schema_err is not None:
+        return ValidationReport(dataset, df.height, None, None, (schema_err,), (), ())
+    first_ts, last_ts = _bounds(df)
+    if df.height == 0:
+        return ValidationReport(dataset, 0, None, None, ("empty",), (), ())
+
+    errors = _null_errors(df, list(METRICS_SCHEMA))
+    ordered = False
+    if df["ts"].null_count() == 0:
+        order_errors, ordered = _order_errors(df)
+        errors += order_errors
+    values = ["open_interest", "open_interest_value"]
+    errors += _finite_errors(df, values)
+    for name in values:
+        errors += _rule(df, pl.col(name) < 0, f"negative {name}")
+
+    gaps: list[Gap] = []
+    if ordered:
+        step_us = METRICS_INTERVAL // _US
+        limit_us = (METRICS_INTERVAL + _FUNDING_TOLERANCE) // _US
+        d = _diffs(df).filter(pl.col("d_us") > limit_us)
+        gaps = [Gap(a, b, max(1, round(d_us / step_us) - 1)) for a, b, d_us in d.iter_rows()]
+    return ValidationReport(dataset, df.height, first_ts, last_ts, tuple(errors), tuple(gaps), ())

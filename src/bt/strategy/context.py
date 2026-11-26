@@ -33,6 +33,19 @@ class HistoryView(Protocol):
     volume: np.ndarray
 
 
+class OpenInterestView(Protocol):
+    """Numpy arrays, flags.writeable = False, oldest first, one row per bar.
+
+    `ts` is the bar ts (datetime64[us]); each value is the last open-interest sample at or
+    before the bar's close, NaN when that sample is older than max(bar delta, sample period)
+    or absent.
+    """
+
+    ts: np.ndarray
+    open_interest: np.ndarray
+    open_interest_value: np.ndarray
+
+
 class Context(Protocol):
     """What a strategy may see. Nothing here reaches past `now`.
 
@@ -63,6 +76,15 @@ class Context(Protocol):
         ...
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]: ...
+
+    def open_interest(self, symbol: str, n: int) -> OpenInterestView:
+        """Open interest of the last n bars of a perp (traded or signal); see OpenInterestView.
+        All NaN when the symbol has no metrics data."""
+        ...
+
+    def is_signal(self, symbol: str) -> bool:
+        """True for a read-only signal symbol (universe.signals): readable, never tradable."""
+        ...
 
     def sale_credit(self, symbol: str, qty: float) -> float:
         """Haircut net proceeds the engine credits a MARKET SELL of `qty` now:
@@ -195,6 +217,48 @@ class HistorySource(Protocol):
 
 
 @runtime_checkable
+class OpenInterestSource(Protocol):
+    """A HistorySource that also serves open interest, bounded by `end` like history()."""
+
+    def open_interest(self, symbol: str, end: datetime, n: int) -> OpenInterestView: ...
+
+
+@runtime_checkable
+class SignalSource(Protocol):
+    """A feed with read-only signal symbols (never steps, never traded)."""
+
+    def signal_instruments(self) -> Sequence[Instrument]: ...
+
+
+@dataclass(slots=True, eq=False)
+class OpenInterestArrays:
+    """Concrete OpenInterestView.
+
+    Invariants: every array is 1-D, the same length, owns its data and is read-only; ts is
+    datetime64[us] and strictly increasing; the other two are float64 (NaN allowed).
+    """
+
+    ts: np.ndarray
+    open_interest: np.ndarray
+    open_interest_value: np.ndarray
+
+    def __post_init__(self) -> None:
+        self.ts = _frozen_copy(self.ts, "datetime64[us]")
+        self.open_interest = _frozen_copy(self.open_interest, np.float64)
+        self.open_interest_value = _frozen_copy(self.open_interest_value, np.float64)
+        arrays = (self.ts, self.open_interest, self.open_interest_value)
+        if any(a.ndim != 1 for a in arrays) or len({a.shape[0] for a in arrays}) != 1:
+            raise InvariantError("OpenInterestArrays: arrays must be 1-D and equally long")
+        if np.isnat(self.ts).any():
+            raise InvariantError("OpenInterestArrays: ts contains NaT")
+        if len(self.ts) > 1 and not bool((np.diff(self.ts) > np.timedelta64(0, "us")).all()):
+            raise InvariantError("OpenInterestArrays: ts must be strictly increasing")
+
+    def __len__(self) -> int:
+        return int(self.ts.shape[0])
+
+
+@runtime_checkable
 class BookedView(Protocol):
     """A PortfolioView of a mixed run: it knows its books' cash separately."""
 
@@ -207,7 +271,10 @@ class StepContext:
     Invariants: `now` is UTC and fixed at construction; every history read is bounded by
     `now` and re-checked here (LookAheadError on any later ts: the newest one for a
     ValidatedHistory, every one for any other source); history arrays handed out are
-    fresh, owned, read-only copies; no method takes a timestamp or reads the clock.
+    fresh, owned, read-only copies; no method takes a timestamp or reads the clock. Signal
+    symbols (read-only perps of a spot run) are readable through history, funding_history,
+    open_interest and instrument under the same `now` bound, but are not in symbols() and
+    have no position.
     """
 
     __slots__ = (
@@ -217,6 +284,7 @@ class StepContext:
         "_now",
         "_portfolio",
         "_sale_credit",
+        "_signals",
         "_source",
     )
 
@@ -229,6 +297,7 @@ class StepContext:
         log: EventLog,
         buy_buffer: float = 0.0,
         sale_credit: Callable[[str, float], float] | None = None,
+        signals: Sequence[Instrument] = (),
     ) -> None:
         self._sale_credit = sale_credit
         self._now = ensure_utc(now, "StepContext.now")
@@ -243,6 +312,12 @@ class StepContext:
                 raise EngineError(f"StepContext: duplicate instrument {inst.symbol!r}")
             mapping[inst.symbol] = inst
         self._instruments = mapping
+        sigs: dict[str, Instrument] = {}
+        for inst in signals:
+            if inst.symbol in mapping or inst.symbol in sigs:
+                raise EngineError(f"StepContext: duplicate signal {inst.symbol!r}")
+            sigs[inst.symbol] = inst
+        self._signals = sigs
         self._source = source
         self._portfolio = portfolio
         self._log = log
@@ -280,10 +355,20 @@ class StepContext:
         except TypeError:
             known = False
         if not known:
+            if self.is_signal(symbol):
+                raise StrategyError(f"{symbol!r} is a signal symbol and has no position")
+            raise StrategyError(f"unknown symbol {symbol!r}")
+
+    def _readable(self, symbol: str) -> None:
+        try:
+            known = symbol in self._instruments or symbol in self._signals
+        except TypeError:
+            known = False
+        if not known:
             raise StrategyError(f"unknown symbol {symbol!r}")
 
     def _check_args(self, symbol: str, n: int) -> None:
-        self._known(symbol)
+        self._readable(symbol)
         if isinstance(n, bool) or not isinstance(n, int):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise StrategyError(f"n must be an int, got {type(n).__name__}")
         if n < 0:
@@ -343,6 +428,40 @@ class StepContext:
             raise EngineError(f"funding_history({symbol!r}) events are not ascending")
         return events
 
+    def open_interest(self, symbol: str, n: int) -> OpenInterestView:
+        self._check_args(symbol, n)
+        if self.instrument(symbol).kind is not InstrumentKind.PERP:
+            raise StrategyError(f"open_interest: {symbol!r} is not a perp")
+        if n == 0:
+            return OpenInterestArrays(
+                np.empty(0, dtype="datetime64[us]"),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+            )
+        source = self._source
+        if not isinstance(source, OpenInterestSource):
+            raise StrategyError("this data source has no open interest")
+        raw = source.open_interest(symbol, self._now, n)
+        ts, oi, value = raw.ts, raw.open_interest, raw.open_interest_value
+        for a in (ts, oi, value):
+            if a.flags.writeable:
+                raise EngineError(f"open_interest({symbol!r}) returned a writeable array")
+        view = OpenInterestArrays(ts, oi, value)
+        now64 = np.datetime64(self._now.replace(tzinfo=None), "us")
+        if len(view) and view.ts[-1] > now64:
+            raise LookAheadError(
+                f"open_interest({symbol!r}) returned ts after now={self._now.isoformat()}"
+            )
+        if len(view) > n:
+            raise EngineError(f"open_interest({symbol!r}) returned {len(view)} rows for n={n}")
+        return view
+
+    def is_signal(self, symbol: str) -> bool:
+        try:
+            return symbol in self._signals
+        except TypeError:
+            return False
+
     def sale_credit(self, symbol: str, qty: float) -> float:
         self._known(symbol)
         if self._sale_credit is None:
@@ -354,8 +473,8 @@ class StepContext:
         return self._portfolio.position(symbol)
 
     def instrument(self, symbol: str) -> Instrument:
-        self._known(symbol)
-        return self._instruments[symbol]
+        self._readable(symbol)
+        return self._instruments.get(symbol) or self._signals[symbol]
 
     def symbols(self) -> Sequence[str]:
         return tuple(sorted(self._instruments))

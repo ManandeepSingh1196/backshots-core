@@ -13,6 +13,7 @@ from bt.data.validate import (
     FUNDING_INTERVAL,
     FUNDING_SCHEMA,
     KLINE_SCHEMA,
+    METRICS_SCHEMA,
     TIMEFRAME_DELTA,
     BarFlag,
     Gap,
@@ -20,6 +21,7 @@ from bt.data.validate import (
     parse_timeframe,
     validate_funding,
     validate_klines,
+    validate_metrics,
 )
 
 T0 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -401,3 +403,39 @@ def test_timeframe_deltas() -> None:
     assert TIMEFRAME_DELTA["15m"] == timedelta(minutes=15)
     assert TIMEFRAME_DELTA["5m"] == timedelta(minutes=5)
     assert TIMEFRAME_DELTA["1m"] == timedelta(minutes=1)
+
+
+# --------------------------------------------------------------------------- metrics
+
+
+def metrics(rows: list[tuple[datetime, float, float]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ts": pl.Series([r[0] for r in rows], dtype=pl.Datetime("us", "UTC")),
+            "open_interest": [r[1] for r in rows],
+            "open_interest_value": [r[2] for r in rows],
+        }
+    )
+
+
+def M(minutes: int) -> datetime:  # noqa: N802
+    return T0 + timedelta(minutes=minutes)
+
+
+def test_metrics_clean_and_gap_reported_not_filled() -> None:
+    df = metrics([(M(0), 1.0, 2.0), (M(5), 1.0, 2.0), (M(10), 0.0, 0.0), (M(30), 1.0, 2.0)])
+    r = validate_metrics(df, "perp/metrics/X")
+    assert r.ok
+    assert dict(df.schema) == dict(METRICS_SCHEMA)
+    assert r.gaps == (Gap(M(10), M(30), 3),)
+    assert r.rows == 4
+
+
+def test_metrics_errors() -> None:
+    assert not validate_metrics(metrics([(M(0), -1.0, 2.0)]), "d").ok
+    assert not validate_metrics(metrics([(M(0), 1.0, -2.0)]), "d").ok
+    assert not validate_metrics(metrics([(M(0), float("nan"), 2.0)]), "d").ok
+    assert not validate_metrics(metrics([(M(5), 1.0, 2.0), (M(5), 1.0, 2.0)]), "d").ok
+    assert not validate_metrics(metrics([(M(5), 1.0, 2.0), (M(0), 1.0, 2.0)]), "d").ok
+    assert not validate_metrics(metrics([]), "d").ok
+    assert not validate_metrics(pl.DataFrame({"ts": [1]}), "d").ok

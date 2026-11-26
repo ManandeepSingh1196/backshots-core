@@ -40,7 +40,7 @@ from bt.execution.broker import BacktestBroker
 from bt.execution.rules import validate_order
 from bt.portfolio.portfolio import Portfolio
 from bt.strategy.base import NoAction, Orders, Strategy, TargetWeights
-from bt.strategy.context import Context, StepContext
+from bt.strategy.context import Context, SignalSource, StepContext
 
 _KILL_REL_TOL: Final = 1e-9
 _RESERVED_PREFIX: Final = "bt-"
@@ -642,6 +642,7 @@ def run_engine(
         raise EngineError("run_engine: tax and lots must be given together")
     instruments, warmup, perp = _check_wiring(strategy, feed)
     inst_by_sym = {i.symbol: i for i in instruments}
+    signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
     withholding = None if taxing is None else taxing.withholding
     if perp and taxing is not None:
@@ -703,6 +704,7 @@ def run_engine(
             _sale_credit_fn(
                 portfolio, broker, inst_by_sym, last_close, config.buy_buffer, withholding
             ),
+            signal_insts,
         )
         if killed_at is None:
             for fill in fills:
@@ -875,6 +877,10 @@ def _submit_intent(
         return
     if not isinstance(raw, Orders | TargetWeights):
         raise StrategyError(f"on_bar returned {type(raw).__name__}, not an Intent")
+    named = raw.weights if isinstance(raw, TargetWeights) else (o.symbol for o in raw.orders)
+    for sym in named:
+        if ctx.is_signal(sym):
+            raise StrategyError(f"{sym!r} is a signal symbol and cannot be traded")
     view = _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
     open_orders = broker.open_orders()
     for o in open_orders:

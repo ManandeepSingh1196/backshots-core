@@ -135,6 +135,9 @@ class RunSection(BaseModel):
         return self
 
 
+SIGNAL_SUFFIX = "-PERP"
+
+
 def _check_venue_symbols(v: tuple[str, ...], name: str) -> tuple[str, ...]:
     if len(set(v)) != len(v):
         raise ValueError(f"{name} must be unique")
@@ -152,7 +155,9 @@ class UniverseSection(BaseModel):
     Invariants: frozen; symbols non-empty, unique, valid. `spot` and `perp` (venue symbols,
     unique, valid, perp ones without -PERP) are the mixed form: if either is non-empty,
     `symbols` and `kind` must not be given. The mixed form serialises without symbols/kind, the
-    classic form without spot/perp, so classic configs keep their hash.
+    classic form without spot/perp, so classic configs keep their hash. `signals` (perp symbols
+    written with the -PERP suffix, unique, valid) is allowed only with kind "spot" in the classic
+    form; it is omitted from the serialised config while empty, so existing hashes do not change.
     """
 
     model_config = _MODEL
@@ -161,6 +166,7 @@ class UniverseSection(BaseModel):
     kind: Market = "spot"
     spot: tuple[str, ...] = ()
     perp: tuple[str, ...] = ()
+    signals: tuple[str, ...] = ()
 
     @model_validator(mode="before")
     @classmethod
@@ -190,11 +196,30 @@ class UniverseSection(BaseModel):
     def _check_perp(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         return _check_venue_symbols(v, "perp")
 
+    @field_validator("signals")
+    @classmethod
+    def _check_signals(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(v)) != len(v):
+            raise ValueError("signals must be unique")
+        for s in v:
+            if not s.endswith(SIGNAL_SUFFIX):
+                raise ConfigError(f"signal {s!r} must carry the {SIGNAL_SUFFIX} suffix")
+        _check_venue_symbols(tuple(s.removesuffix(SIGNAL_SUFFIX) for s in v), "signals")
+        return v
+
+    @model_validator(mode="after")
+    def _check_signals_market(self) -> "UniverseSection":
+        if self.signals and (self.kind != "spot" or self.spot or self.perp):
+            raise ConfigError('universe.signals is allowed only on a spot run (kind = "spot")')
+        return self
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         out = cast("dict[str, object]", handler(self))
         for key in ("symbols", "kind") if (self.spot or self.perp) else ("spot", "perp"):
             out.pop(key, None)
+        if not self.signals:
+            out.pop("signals", None)
         return out
 
 
@@ -743,6 +768,8 @@ def resolve_config(config: RunConfig) -> RunConfig:
         )
     else:
         universe = u.model_copy(update={"symbols": tuple(sorted(u.symbols))})
+    if u.signals:
+        universe = universe.model_copy(update={"signals": tuple(sorted(u.signals))})
     return config.model_copy(update={"params": params, "universe": universe})
 
 

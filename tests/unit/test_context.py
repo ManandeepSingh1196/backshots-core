@@ -19,6 +19,8 @@ from bt.strategy.context import (
     Context,
     HistorySource,
     HistoryView,
+    OpenInterestArrays,
+    OpenInterestView,
     StepContext,
     ValidatedHistory,
 )
@@ -602,3 +604,127 @@ def test_sale_credit_delegates_and_checks_symbol() -> None:
     with pytest.raises(StrategyError):
         ctx.sale_credit("ZZZUSDT", 1.0)
     assert _ctx().sale_credit("AAAUSDT", 1.0) == pytest.approx(0.0, abs=1e-12)  # no credit fn
+
+
+# --------------------------------------------------------------------------- signals
+
+
+def _perp(symbol: str = "AAAUSDT-PERP") -> Instrument:
+    return Instrument(
+        symbol,
+        "AAAUSDT",
+        InstrumentKind.PERP,
+        "AAA",
+        "USDT",
+        0.001,
+        0.001,
+        5.0,
+        0.01,
+        0.001,
+        0.001,
+        5.0,
+    )
+
+
+class OiSource(FakeSource):
+    """FakeSource that also serves open interest, one row per history bar."""
+
+    def open_interest(self, symbol: str, end: datetime, n: int) -> OpenInterestView:
+        h = self.history(symbol, end, n)
+        vals = np.asarray(h.close) * 10.0
+        arr = [h.ts.copy(), vals, vals * 2.0]
+        for a in arr:
+            a.flags.writeable = False
+        return OpenInterestArrays(*arr)
+
+
+def _sig_ctx(source: HistorySource | None = None) -> StepContext:
+    return StepContext(
+        NOW,
+        source or OiSource(),
+        FakePortfolio(),
+        [_inst()],
+        EventLog(),
+        signals=[_perp()],
+    )
+
+
+def test_signal_readable_but_not_a_symbol() -> None:
+    ctx = _sig_ctx()
+    assert ctx.symbols() == ("AAAUSDT",)
+    assert ctx.is_signal("AAAUSDT-PERP")
+    assert not ctx.is_signal("AAAUSDT")
+    assert not ctx.is_signal("nope")
+    assert ctx.instrument("AAAUSDT-PERP").kind is InstrumentKind.PERP
+    assert ctx.history("AAAUSDT-PERP", 2).close.tolist() == pytest.approx([11.0, 12.0], abs=1e-12)
+    assert len(ctx.funding_history("AAAUSDT-PERP", 1)) == 1
+
+
+def test_signal_has_no_position_or_sale_credit() -> None:
+    ctx = _sig_ctx()
+    with pytest.raises(StrategyError, match="signal"):
+        ctx.position("AAAUSDT-PERP")
+    with pytest.raises(StrategyError, match="signal"):
+        ctx.sale_credit("AAAUSDT-PERP", 1.0)
+    with pytest.raises(StrategyError, match="unknown"):
+        ctx.history("NOPE", 1)
+
+
+def test_open_interest_arrays_read_only_owned_and_bounded() -> None:
+    ctx = _sig_ctx()
+    v = ctx.open_interest("AAAUSDT-PERP", 2)
+    assert v.open_interest.tolist() == pytest.approx([110.0, 120.0], abs=1e-9)
+    assert v.open_interest_value.tolist() == pytest.approx([220.0, 240.0], abs=1e-9)
+    for a in (v.ts, v.open_interest, v.open_interest_value):
+        assert not a.flags.writeable
+        assert a.base is None
+    assert len(ctx.open_interest("AAAUSDT-PERP", 0).ts) == 0
+    with pytest.raises(StrategyError):
+        ctx.open_interest("AAAUSDT-PERP", -1)
+    with pytest.raises(StrategyError):
+        ctx.open_interest("AAAUSDT-PERP", True)  # pyright: ignore[reportArgumentType]
+
+
+def test_open_interest_without_source_support_is_strategy_error() -> None:
+    with pytest.raises(StrategyError, match="open interest"):
+        _sig_ctx(FakeSource()).open_interest("AAAUSDT-PERP", 1)
+
+
+def test_signal_read_cannot_reach_past_now() -> None:
+    class Leaky(OiSource):
+        def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+            return _hist(CLOSES)  # ts up to D1+4 days, after NOW
+
+    with pytest.raises(LookAheadError):
+        _sig_ctx(Leaky()).history("AAAUSDT-PERP", 5)
+
+    class LeakyOi(FakeSource):
+        def open_interest(self, symbol: str, end: datetime, n: int) -> OpenInterestView:
+            h = _hist(CLOSES)
+            arr = [h.ts, h.close * 1.0, h.close * 1.0]
+            for a in arr:
+                a.flags.writeable = False
+            return OpenInterestArrays(*arr)
+
+    with pytest.raises(LookAheadError):
+        _sig_ctx(LeakyOi()).open_interest("AAAUSDT-PERP", 5)
+
+    class LeakyFunding(OiSource):
+        def funding_history(self, symbol: str, end: datetime, n: int) -> Sequence[FundingEvent]:
+            return [FundingEvent(symbol, NOW + timedelta(days=1), 0.0001)]
+
+    with pytest.raises(LookAheadError):
+        _sig_ctx(LeakyFunding()).funding_history("AAAUSDT-PERP", 1)
+
+
+def test_signal_duplicate_of_traded_symbol_rejected() -> None:
+    with pytest.raises(EngineError, match="duplicate signal"):
+        StepContext(NOW, FakeSource(), FakePortfolio(), [_inst()], EventLog(), signals=[_inst()])
+
+
+def test_open_interest_on_spot_symbol_is_strategy_error() -> None:
+    ctx = _sig_ctx()
+    with pytest.raises(StrategyError, match="not a perp"):
+        ctx.open_interest("AAAUSDT", 1)
+    with pytest.raises(StrategyError, match="not a perp"):
+        ctx.open_interest("AAAUSDT", 0)

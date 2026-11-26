@@ -109,7 +109,8 @@ def data_fingerprint(
     market: Market,
     timeframe: Timeframe,
 ) -> DataFingerprint:
-    """Hash the klines file of every instrument, and the funding file of every perp, against the
+    """Hash the klines file of every instrument, and the funding file of every perp (plus its
+    open-interest metrics file when present), against the
     manifest and fingerprint the set. The kline path comes from each instrument's own kind;
     `market` is kept for signature stability."""
     insts = _check_instruments(instruments)
@@ -119,6 +120,9 @@ def data_fingerprint(
         paths = [catalog.klines_path(inst.kind.value, timeframe, inst.venue_symbol)]
         if inst.kind == InstrumentKind.PERP:
             paths.append(catalog.funding_path(inst.venue_symbol))
+            metrics = catalog.metrics_path(inst.venue_symbol)
+            if metrics.is_file():  # open interest is optional; hashed only when present
+                paths.append(metrics)
         for path in paths:
             files.append(_verified_file(catalog, manifest, path))
     files.sort(key=lambda f: f.path)

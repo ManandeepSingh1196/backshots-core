@@ -146,6 +146,20 @@ After its last bar a coin is treated as delisted, from the first step that has a
 
 Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`. With `india_vda` on, each close is taxed on its own gain and funding you receive is taxed too, so a strategy that flips often pays tax on every winning leg while its losing legs offset nothing.
 
+## Signals
+
+A spot run can read perp data without trading it. Put the perp in `universe.signals` (with the `-PERP` suffix) and the strategy can read its bars, funding and open interest through `ctx`:
+
+```python
+h = ctx.history("BTCUSDT-PERP", 24)  # same bound as any traded symbol
+f = ctx.funding_history("BTCUSDT-PERP", 3)
+oi = ctx.open_interest("BTCUSDT-PERP", 24)  # oi.ts, oi.open_interest, oi.open_interest_value
+```
+
+Signals follow the same look-ahead rule as everything else: nothing after the bar just closed. A signal is not in `ctx.symbols()`, has no position (`ctx.position` raises `StrategyError`), and never touches equity. `ctx.is_signal(sym)` tells them apart, and `ctx.instrument(sym)` returns the perp instrument. If you return an order or a weight for a signal symbol, the run stops with a `StrategyError`: that's a bug in the strategy, not a market rejection.
+
+`ctx.open_interest(sym, n)` works for signals and for perps you trade. It returns read-only arrays, one row per bar, oldest first. Each value is the last open-interest sample taken at or before that bar's close (bar time plus the bar length). It is NaN when that sample is older than the staleness window, which is the larger of the bar length and the sample period (the most common spacing between stored samples, 5 minutes on Binance), or when there is no sample at all. So on 1h bars the window is an hour, and on 1m bars it is 5 minutes, so the bars between two 5-minute samples are not all NaN. A sample taken after the bar's close is never used. If the symbol has no open-interest file, every value is NaN and the report adds one note naming the symbol; the run never fails for that. Fetch the data with `bt data fetch --markets perp --open-interest`.
+
 ## Delays
 
 `engine.signal_delay_bars = 1` sends each decision one bar late. It's a quick way to see how much your edge depends on reacting instantly. The `delay_1bar` stress scenario does the same thing to a run that's already finished.

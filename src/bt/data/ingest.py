@@ -29,8 +29,10 @@ from bt.data.fetch_binance import (
     download_archive,
     funding_archive_files,
     kline_archive_files,
+    metrics_archive_files,
     parse_funding_csv,
     parse_klines_csv,
+    parse_metrics_csv,
     prefetch_archives,
 )
 from bt.data.fetch_ccxt import (
@@ -42,6 +44,7 @@ from bt.data.fetch_ccxt import (
 from bt.data.validate import (
     FUNDING_SCHEMA,
     KLINE_SCHEMA,
+    METRICS_SCHEMA,
     TIMEFRAME_DELTA,
     Market,
     Timeframe,
@@ -50,6 +53,7 @@ from bt.data.validate import (
     parse_timeframe,
     validate_funding,
     validate_klines,
+    validate_metrics,
 )
 
 DEFAULT_SYMBOLS: Final[tuple[str, ...]] = (
@@ -268,6 +272,60 @@ def ingest_funding(
     )
 
 
+def ingest_metrics(
+    catalog: Catalog,
+    client: httpx.Client,
+    symbol: str,
+    start: date,
+    end: date | None,
+    now: datetime,
+    *,
+    concurrency: int = 8,
+) -> IngestResult:
+    """Rebuild one open-interest dataset from the daily archives; store it only if valid.
+
+    There is no monthly archive and no ccxt tail: samples end at the last published day."""
+    now = ensure_utc(now, "now")
+    today = now.date()
+    end_d = today if end is None else end
+    dataset = f"perp/metrics/{symbol}"
+
+    files = metrics_archive_files(symbol, start, end_d, today)
+    prefetch_archives(client, files, catalog.cache_dir(), concurrency=concurrency)
+    archives = _collect(client, catalog.cache_dir(), files, today, None)
+    frames = [parse_metrics_csv(a.csv) for a in archives.used]
+    df = (
+        _bounded(pl.concat(frames), start, end_d).unique(maintain_order=True)
+        if frames
+        else pl.DataFrame(schema=dict(METRICS_SCHEMA))
+    )
+    sources = [a.file.url for a in archives.used]
+    checksums = {a.file.url: a.sha256 for a in archives.used}
+    report = validate_metrics(df, dataset)
+
+    def store() -> ManifestEntry:
+        assert report.first_ts is not None
+        assert report.last_ts is not None
+        entry = ManifestEntry(
+            path="",
+            sources=tuple(sources),
+            checksums=checksums,
+            rows=report.rows,
+            first_ts=report.first_ts,
+            last_ts=report.last_ts,
+            ingested_at=now,
+            sha256="",
+        )
+        catalog.write_metrics(symbol, df, entry)
+        return catalog.manifest()[_manifest_key(catalog, symbol)]
+
+    return _result(dataset, report, archives.missing, store)
+
+
+def _manifest_key(catalog: Catalog, symbol: str) -> str:
+    return catalog.metrics_path(symbol).relative_to(catalog.root).as_posix()
+
+
 def ingest_instruments(
     catalog: Catalog,
     exchange: CcxtExchange,
@@ -308,6 +366,8 @@ def _validate_stored(rel: str, df: pl.DataFrame) -> ValidationReport:
         return validate_klines(df, timeframe, dataset)
     if len(parts) == 3 and parts[1] == "funding":
         return validate_funding(df, dataset)
+    if len(parts) == 3 and parts[1] == "metrics":
+        return validate_metrics(df, dataset)
     return _failed(dataset, "unrecognized dataset path")
 
 

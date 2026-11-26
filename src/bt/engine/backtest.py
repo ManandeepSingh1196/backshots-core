@@ -89,6 +89,26 @@ def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, .
     return tuple(sorted(selected, key=lambda i: i.symbol))
 
 
+def _select_signals(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
+    """The perp instruments named by universe.signals; DataError names any not in the snapshot."""
+    if not cfg.universe.signals:
+        return ()
+    all_insts, _ = catalog.read_instruments()
+    perps = {i.symbol: i for i in all_insts if i.kind.value == "perp"}
+    missing = sorted(set(cfg.universe.signals) - set(perps))
+    if missing:
+        raise DataError(f"signal symbols not in the instrument snapshot as perps: {missing}")
+    return tuple(sorted((perps[s] for s in cfg.universe.signals), key=lambda i: i.symbol))
+
+
+def _open_interest_notes(feed: ParquetFeed) -> tuple[str, ...]:
+    """One report line per symbol whose open interest the strategy read without metrics data."""
+    return tuple(
+        f"open interest: no metrics data for {sym}, read as NaN"
+        for sym in feed.missing_open_interest()
+    )
+
+
 def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
     """BTCUSDT spot if it is in the snapshot and its klines file exists, else None."""
     all_insts, _ = catalog.read_instruments()
@@ -298,6 +318,7 @@ def run_backtest(
 
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
+    signals = _select_signals(catalog, cfg)
     perp = cfg.universe.kind == "perp"
     if perp:
         _check_perp_margin(insts, cfg.engine.perp_leverage)
@@ -311,9 +332,9 @@ def run_backtest(
     end = datetime.combine(cfg.run.end + timedelta(days=1), time(0), UTC)  # end is inclusive
 
     bench = _benchmark_instrument(catalog, tf)
-    fp_insts = insts
+    fp_insts = (*insts, *signals)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
-        fp_insts = (*insts, bench)
+        fp_insts = (*fp_insts, bench)
     fp = data_fingerprint(catalog, fp_insts, market, tf)
     hash8 = run_hash(cfg, fp)[:8]
     config_sha256 = hashlib.sha256(canonical_json(cfg.model_dump(mode="json")).encode()).hexdigest()
@@ -333,9 +354,12 @@ def run_backtest(
     started_at = _utcnow()
     run_id = next_run_id(runs_dir, started_at, cfg.run.strategy, hash8)
 
+    feeds: list[ParquetFeed] = []
+
     def one_pass(p: _TaxParts | None) -> EngineResult:
         # Fresh strategy and feed per pass: both are stateful.
-        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
+        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals)
+        feeds.append(feed)
         return _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
 
     # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
@@ -400,6 +424,7 @@ def run_backtest(
         data_notes=(
             *_derived_volume_note(catalog, fp),
             *(delist_note(d) for d in result.delistings),
+            *_open_interest_notes(feeds[-1]),
         ),
         splits=Splits.from_config(cfg),
     )

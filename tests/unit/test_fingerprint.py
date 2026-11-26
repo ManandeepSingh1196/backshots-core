@@ -12,7 +12,7 @@ import pytest
 
 from bt.core.errors import DataError, InvariantError
 from bt.core.types import Instrument, InstrumentKind
-from bt.data.catalog import Catalog
+from bt.data.catalog import Catalog, ManifestEntry
 from bt.data.feed import ParquetFeed
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 from bt.runs.fingerprint import (
@@ -327,3 +327,56 @@ def test_funding_gaps_invalid_data_raises(tmp_path: Path) -> None:
     _funding([times[0], times[2], times[1], times[3]]).write_parquet(path)
     with pytest.raises(DataError, match="funding data invalid"):
         funding_gaps(cat, [_perp("AAAUSDT")], D(1), D(3))
+
+
+def _metrics(oi: float) -> pl.DataFrame:
+    stamps = [D(1) + timedelta(minutes=5 * i) for i in range(4)]
+    return pl.DataFrame(
+        {"ts": stamps, "open_interest": [oi] * 4, "open_interest_value": [oi * 2] * 4},
+        schema={
+            "ts": pl.Datetime("us", "UTC"),
+            "open_interest": pl.Float64(),
+            "open_interest_value": pl.Float64(),
+        },
+    )
+
+
+def test_signal_metrics_file_changes_the_fingerprint(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path)
+    kl = pl.DataFrame(
+        {
+            "ts": [D(1), D(2)],
+            "open": [10.0, 11.0],
+            "high": [12.0, 12.0],
+            "low": [9.0, 9.0],
+            "close": [11.0, 11.5],
+            "volume": [1.0, 1.0],
+            "quote_volume": [10.0, 10.0],
+            "trades": [1, 1],
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    fund = pl.DataFrame(
+        {"ts": [D(1)], "rate": [0.0001], "mark_price": [None]}, schema=dict(FUNDING_SCHEMA)
+    )
+    cat.write_klines("perp", "1d", "AAAUSDT", kl, (), {}, D(3))
+    cat.write_funding("AAAUSDT", fund, (), {}, D(3))
+    sig = Instrument(
+        "AAAUSDT-PERP", "AAAUSDT", InstrumentKind.PERP, "AAA", "USDT", 0.001, 0.001, 5.0, 0.01,
+        0.001, 0.001, 5.0,
+    )  # fmt: skip
+
+    def write(oi: float) -> None:
+        df = _metrics(oi)
+        entry = ManifestEntry("", (), {}, 0, df["ts"][0], df["ts"][-1], D(3), "")
+        cat.write_metrics("AAAUSDT", df, entry)
+
+    none = data_fingerprint(cat, [sig], "perp", "1d")
+    assert not any("metrics" in f.path for f in none.files)
+    write(100.0)
+    one = data_fingerprint(cat, [sig], "perp", "1d")
+    assert "binance/perp/metrics/AAAUSDT.parquet" in [f.path for f in one.files]
+    assert one.sha256 != none.sha256
+    write(200.0)
+    two = data_fingerprint(cat, [sig], "perp", "1d")
+    assert two.sha256 not in (none.sha256, one.sha256)

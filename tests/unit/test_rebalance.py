@@ -20,7 +20,7 @@ from bt.core.types import (
 from bt.costs.tax import IndiaVDA
 from bt.engine.rebalance import REBALANCE_TAG, rebalance_order_id, weights_to_orders
 from bt.portfolio.lots import FifoLotBook
-from bt.strategy.context import HistoryView
+from bt.strategy.context import HistoryView, OpenInterestView
 
 TS = datetime(2024, 1, 2, tzinfo=UTC)
 
@@ -63,6 +63,12 @@ class FakeCtx:
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
+
+    def open_interest(self, symbol: str, n: int) -> OpenInterestView:
+        raise NotImplementedError
+
+    def is_signal(self, symbol: str) -> bool:
+        return False
 
     def sale_credit(self, symbol: str, qty: float) -> float:
         return 0.0

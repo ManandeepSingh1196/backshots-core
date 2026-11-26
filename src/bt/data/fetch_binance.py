@@ -18,7 +18,7 @@ import zipfile
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
@@ -35,7 +35,14 @@ from tenacity import (
 )
 
 from bt.core.errors import ArchiveError, ChecksumMismatchError, DataError
-from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA, Market, Timeframe, check_symbol
+from bt.data.validate import (
+    FUNDING_SCHEMA,
+    KLINE_SCHEMA,
+    METRICS_SCHEMA,
+    Market,
+    Timeframe,
+    check_symbol,
+)
 
 ARCHIVE_BASE: Final = "https://data.binance.vision"
 MICROS_THRESHOLD: Final = 10**14  # raw ts >= this is microseconds, else milliseconds
@@ -141,6 +148,23 @@ def funding_archive_files(symbol: str, start: date, end: date, today: date) -> l
         )
         for m in _complete_months(start, end, today)
     ]
+
+
+def metrics_archive_files(symbol: str, start: date, end: date, today: date) -> list[ArchiveFile]:
+    """Daily open-interest files up to yesterday (Binance has no monthly metrics archive)."""
+    check_symbol(symbol)
+    end = _check_range(start, end, today)
+    last = min(end, today - timedelta(days=1))
+    files: list[ArchiveFile] = []
+    day = start
+    while day <= last:
+        url = (
+            f"{ARCHIVE_BASE}/data/futures/um/daily/metrics/{symbol}/"
+            f"{symbol}-metrics-{day:%Y-%m-%d}.zip"
+        )
+        files.append(_file(url, f"{day:%Y-%m-%d}"))
+        day += timedelta(days=1)
+    return files
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,3 +434,51 @@ def parse_funding_csv(raw: bytes) -> pl.DataFrame:
         }
     )
     return df.sort("ts", maintain_order=True).cast(pl.Schema(dict(FUNDING_SCHEMA)))
+
+
+_METRICS_REQUIRED: Final = ("create_time", "sum_open_interest", "sum_open_interest_value")
+
+
+def _create_time_us(field: str, line: int) -> int:
+    """Microseconds since epoch of a `create_time`: "YYYY-MM-DD HH:MM:SS" (UTC) or an epoch."""
+    text = field.strip()
+    if text.isdigit():
+        return _to_us(int(text))
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise ArchiveError(f"line {line}: bad create_time {field!r}") from exc
+    return int(parsed.timestamp()) * 1_000_000
+
+
+def parse_metrics_csv(raw: bytes) -> pl.DataFrame:
+    """Parse a Binance futures metrics CSV into METRICS_SCHEMA, sorted by ts.
+
+    Reads create_time, sum_open_interest and sum_open_interest_value by header name; the other
+    columns (long/short ratios) are ignored. Negative values are kept: validation rejects them.
+    """
+    rows = _rows(raw)
+    if not rows or rows[0][1][0].strip() != "create_time":
+        raise ArchiveError("metrics CSV has no header starting with create_time")
+    header = [h.strip() for h in rows[0][1]]
+    missing = [h for h in _METRICS_REQUIRED if h not in header]
+    if missing:
+        raise ArchiveError(f"line {rows[0][0]}: metrics header lacks {missing}")
+    t_idx, oi_idx, ov_idx = (header.index(h) for h in _METRICS_REQUIRED)
+    ts: list[int] = []
+    oi: list[float] = []
+    ov: list[float] = []
+    for line, f in rows[1:]:
+        if len(f) != len(header):
+            raise ArchiveError(f"line {line}: expected {len(header)} columns, got {len(f)}")
+        ts.append(_create_time_us(f[t_idx], line))
+        oi.append(_num(f[oi_idx], line, "sum_open_interest"))
+        ov.append(_num(f[ov_idx], line, "sum_open_interest_value"))
+    df = pl.DataFrame(
+        {
+            "ts": _ts_series(ts),
+            "open_interest": pl.Series("open_interest", oi, dtype=pl.Float64),
+            "open_interest_value": pl.Series("open_interest_value", ov, dtype=pl.Float64),
+        }
+    )
+    return df.sort("ts", maintain_order=True).cast(pl.Schema(dict(METRICS_SCHEMA)))

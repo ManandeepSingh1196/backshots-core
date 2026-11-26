@@ -13,8 +13,8 @@ from bt.core.clock import ensure_utc
 from bt.core.errors import DataError, InvariantError, LookAheadError, TimezoneError
 from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
 from bt.data.catalog import Catalog
-from bt.data.validate import TIMEFRAME_DELTA, Timeframe
-from bt.strategy.context import HistoryView, ValidatedHistory
+from bt.data.validate import METRICS_INTERVAL, TIMEFRAME_DELTA, Timeframe
+from bt.strategy.context import HistoryView, OpenInterestView, ValidatedHistory
 
 
 class DataFeed(Protocol):
@@ -35,6 +35,46 @@ class DataFeed(Protocol):
     def trailing_funding(self) -> Sequence[FundingEvent]:
         """Events inside the last bar, (L, L + delta]; LookAheadError until steps() is consumed."""
         ...
+
+
+class _OpenInterest:
+    """An open_interest() result: read-only arrays, one row per bar, oldest first."""
+
+    __slots__ = ("open_interest", "open_interest_value", "ts")
+
+    def __init__(self, ts: np.ndarray, oi: np.ndarray, value: np.ndarray) -> None:
+        self.ts = ts
+        self.open_interest = oi
+        self.open_interest_value = value
+        for a in (ts, oi, value):
+            a.flags.writeable = False
+
+
+class _Samples:
+    """One perp's open-interest samples as read-only numpy columns, with the sample period."""
+
+    __slots__ = ("open_interest", "open_interest_value", "period", "ts")
+
+    def __init__(self, df: pl.DataFrame, start: datetime, end: datetime) -> None:
+        df = df.filter(pl.col("ts") <= end)
+        self.ts = df["ts"].dt.epoch("us").to_numpy().astype("datetime64[us]")
+        self.open_interest = df["open_interest"].to_numpy().astype(np.float64)
+        self.open_interest_value = df["open_interest_value"].to_numpy().astype(np.float64)
+        n = len(self.ts)
+        if np.isnat(self.ts).any() or (
+            n > 1 and not bool((np.diff(self.ts) > np.timedelta64(0, "us")).all())
+        ):
+            raise DataError("metrics ts must be strictly increasing and free of NaT")
+        # The most common spacing of the samples at or before the window start (the warmup
+        # data), so no later sample informs it; 5 minutes when there are fewer than two.
+        period = np.timedelta64(int(METRICS_INTERVAL.total_seconds() * 1_000_000), "us")
+        early = self.ts[self.ts <= np.datetime64(start.replace(tzinfo=None), "us")]
+        if early.shape[0] > 1:
+            spacings, counts = np.unique(np.diff(early), return_counts=True)
+            period = spacings[int(np.argmax(counts))]
+        self.period = period
+        for a in (self.ts, self.open_interest, self.open_interest_value):
+            a.flags.writeable = False
 
 
 class _History(ValidatedHistory):
@@ -106,6 +146,7 @@ class ParquetFeed:
         start: datetime,
         end: datetime,
         warmup_bars: int = 0,
+        signals: Sequence[Instrument] = (),
     ) -> None:
         start = ensure_utc(start, "start")
         end = ensure_utc(end, "end")
@@ -123,7 +164,13 @@ class ParquetFeed:
         if len(set(symbols)) != len(symbols):
             raise DataError(f"duplicate instrument symbols: {sorted(symbols)}")
 
+        sig_symbols = [i.symbol for i in signals]
+        if len(set(sig_symbols)) != len(sig_symbols) or set(sig_symbols) & set(symbols):
+            raise DataError(f"duplicate signal symbols: {sorted(sig_symbols)}")
+        if any(i.kind is not InstrumentKind.PERP for i in signals):
+            raise DataError("signals must be perp instruments")
         self._instruments = tuple(sorted(instruments, key=lambda i: i.symbol))
+        self._signals = tuple(sorted(signals, key=lambda i: i.symbol))
         self._series: dict[str, _Series] = {}
         self._funding: dict[str, tuple[FundingEvent, ...]] = {}
         self._funding_ts: dict[str, np.ndarray] = {}
@@ -143,6 +190,33 @@ class ParquetFeed:
             window_bars[inst.symbol] = window
             raw_funding[inst.symbol] = self._load_funding(catalog, inst, end)
 
+        # Signals: loaded like traded symbols but kept out of window_bars, so they never make a
+        # step, never reach `instruments()` and never carry funding into a Step.
+        for inst in self._signals:
+            df = catalog.read_klines(
+                inst.kind.value,
+                timeframe,
+                inst.venue_symbol,
+                start=start,
+                end=end,
+                warmup_bars=warmup_bars,
+            )
+            kept, _ = self._load_bars(inst, df, start, end, warmup_bars)
+            self._series[inst.symbol] = _Series(kept)
+            raw_funding[inst.symbol] = self._load_funding(catalog, inst, end)
+        self._samples: dict[str, _Samples] = {}
+        self._oi_missing: set[str] = set()
+        self._perp_symbols = {
+            i.symbol for i in (*self._instruments, *self._signals) if i.kind is InstrumentKind.PERP
+        }
+        for inst in (*self._instruments, *self._signals):
+            if inst.kind is not InstrumentKind.PERP:
+                continue
+            if catalog.metrics_path(inst.venue_symbol).is_file():
+                self._samples[inst.symbol] = _Samples(
+                    catalog.read_metrics(inst.venue_symbol), start, end
+                )
+
         step_ts = sorted({ts for bars in window_bars.values() for ts in bars})
         for sym, bars in window_bars.items():
             if not bars:
@@ -156,7 +230,8 @@ class ParquetFeed:
         trailing: list[FundingEvent] = []
         for sym, events in raw_funding.items():
             kept = tuple(ev for ev in events if ev.ts <= last)
-            trailing.extend(ev for ev in events if last < ev.ts <= horizon)
+            if sym in window_bars:  # a signal's funding is never settled
+                trailing.extend(ev for ev in events if last < ev.ts <= horizon)
             self._funding[sym] = kept
             self._funding_ts[sym] = np.array(
                 [ev.ts.replace(tzinfo=None) for ev in kept], dtype="datetime64[us]"
@@ -235,7 +310,8 @@ class ParquetFeed:
         self, step_ts: list[datetime], window_bars: dict[str, dict[datetime, Bar]], start: datetime
     ) -> tuple[Step, ...]:
         all_events = sorted(
-            (ev for evs in self._funding.values() for ev in evs), key=lambda e: (e.ts, e.symbol)
+            (ev for sym, evs in self._funding.items() if sym in window_bars for ev in evs),
+            key=lambda e: (e.ts, e.symbol),
         )
         steps: list[Step] = []
         symbols = sorted(window_bars)
@@ -255,6 +331,14 @@ class ParquetFeed:
 
     def instruments(self) -> Sequence[Instrument]:
         return self._instruments
+
+    def signal_instruments(self) -> Sequence[Instrument]:
+        """The read-only signal perps, sorted by symbol; never in steps() or instruments()."""
+        return self._signals
+
+    def missing_open_interest(self) -> tuple[str, ...]:
+        """Symbols whose open interest was read but have no metrics file, sorted."""
+        return tuple(sorted(self._oi_missing))
 
     def last_bar_ts(self, symbol: str) -> datetime:
         """Ts of the symbol's last bar in the window. Engine-only: strategies never see it."""
@@ -321,3 +405,32 @@ class ParquetFeed:
         hi = int(np.searchsorted(ts, end64, "right"))
         lo = max(0, hi - n)
         return self._funding[symbol][lo:hi]
+
+    def open_interest(self, symbol: str, end: datetime, n: int) -> OpenInterestView:
+        """Open interest for the last n bars of `symbol` ending at `end` (same bound as history).
+
+        Per bar: the last sample at or before the bar's close (bar ts + delta), NaN when it is
+        older than max(bar delta, sample period) or absent. No sample file: all NaN, and the
+        symbol is listed by missing_open_interest().
+        """
+        _, end64 = self._check("open_interest", symbol, end, n)
+        if symbol not in self._perp_symbols:
+            raise DataError(f"open_interest: {symbol!r} is not a perp")
+        s = self._series[symbol]
+        hi = int(np.searchsorted(s.ts, end64, "right"))
+        ts = s.ts[max(0, hi - n) : hi]
+        oi = np.full(ts.shape[0], np.nan, dtype=np.float64)
+        value = oi.copy()
+        samples = self._samples.get(symbol)
+        if samples is None:
+            self._oi_missing.add(symbol)
+        elif ts.shape[0] and samples.ts.shape[0]:
+            delta = np.timedelta64(int(self._delta.total_seconds() * 1_000_000), "us")
+            close = ts + delta
+            idx = np.searchsorted(samples.ts, close, "right") - 1
+            found = idx >= 0
+            safe = np.where(found, idx, 0)
+            ok = found & (close - samples.ts[safe] <= np.maximum(delta, samples.period))
+            oi[ok] = samples.open_interest[safe[ok]]
+            value[ok] = samples.open_interest_value[safe[ok]]
+        return _OpenInterest(ts.copy(), oi, value)

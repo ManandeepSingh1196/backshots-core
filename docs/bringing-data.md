@@ -30,6 +30,14 @@ The timeframes are `1d`, `4h`, `1h`, `30m`, `15m`, `5m` and `1m`. The default st
 
 Most of the history comes from Binance's public archives. The last few days come from ccxt, since the archives lag a bit. No API key is needed. Perp funding rates are fetched too, unless you pass `--no-funding`.
 
+### Open interest
+
+```sh
+uv run bt data fetch --symbols BTCUSDT --markets perp --timeframes 1h --open-interest
+```
+
+`--open-interest` also downloads Binance's daily `metrics` archives for each perp symbol (needs `--markets perp`). Binance publishes no monthly file for these, so it is one small zip per day, downloaded with the same `--concurrency` as the candles. They are stored at `<source>/perp/metrics/<SYMBOL>.parquet` with columns `ts` (the sample time, UTC, normally every 5 minutes), `open_interest` and `open_interest_value`. Validation checks the schema, strictly increasing times and finite values that are not negative. Gaps are reported and never filled; a file with errors is not stored. A strategy reads it with `ctx.open_interest(sym, n)`; a run that never calls that needs no metrics file.
+
 You can only fetch what's listed today. Coins that were delisted earlier can't be downloaded, so a universe built this way has survivorship bias. The report points this out.
 
 ## Importing your own files

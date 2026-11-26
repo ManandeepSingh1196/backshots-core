@@ -16,6 +16,7 @@ from bt.data.fetch_binance import (
     daily_kline_archive_files,
     funding_archive_files,
     kline_archive_files,
+    metrics_archive_files,
 )
 from bt.data.ingest import (
     IngestResult,
@@ -24,6 +25,7 @@ from bt.data.ingest import (
     ingest_funding,
     ingest_instruments,
     ingest_klines,
+    ingest_metrics,
 )
 from bt.data.validate import Gap
 from tests.support.binance_archive import (
@@ -31,6 +33,7 @@ from tests.support.binance_archive import (
     Response,
     build_checksum,
     build_csv_zip,
+    build_metrics_csv,
 )
 from tests.support.fake_exchange import (
     FakeExchange,
@@ -616,3 +619,46 @@ def test_check_catalog_validates_intraday_dataset_on_its_grid(catalog: Catalog) 
     catalog.write_klines("spot", "5m", "ETHUSDT", df, [], {}, NOW)
     (report,) = check_catalog(catalog)
     assert report.ok, report.errors
+
+
+# --------------------------------------------------------------------------- metrics
+
+
+def metrics_day_csv(d: date, oi: float = 100.0) -> bytes:
+    rows = [(f"{d:%Y-%m-%d} {m // 60:02d}:{m % 60:02d}:00", oi, oi * 10) for m in range(0, 1440, 5)]
+    return build_metrics_csv("BTCUSDT", rows)
+
+
+def metrics_responses(first: date, last: date, bad_day: date | None = None) -> dict[str, Response]:
+    files = metrics_archive_files("BTCUSDT", first, last, NOW.date())
+    responses: dict[str, Response] = {}
+    for f in files:
+        d = date.fromisoformat(f.period)
+        publish(responses, f, metrics_day_csv(d, -1.0 if d == bad_day else 100.0))
+    return responses
+
+
+def test_ingest_metrics_stores_daily_archives(catalog: Catalog) -> None:
+    server = ArchiveServer(metrics_responses(date(2024, 3, 1), date(2024, 3, 3)))
+    with server.client() as client:
+        result = ingest_metrics(catalog, client, "BTCUSDT", date(2024, 3, 1), date(2024, 3, 3), NOW)
+    assert result.dataset == "perp/metrics/BTCUSDT"
+    assert result.report.ok
+    assert result.entry is not None
+    assert result.entry.rows == 3 * 288
+    df = catalog.read_metrics("BTCUSDT")
+    assert df.height == 3 * 288
+    assert catalog.metrics_path("BTCUSDT").as_posix().endswith("/perp/metrics/BTCUSDT.parquet")
+    assert not check_catalog(catalog)[0].errors
+
+
+def test_ingest_metrics_negative_value_stores_nothing(catalog: Catalog) -> None:
+    responses = metrics_responses(date(2024, 3, 1), date(2024, 3, 2), bad_day=date(2024, 3, 2))
+    server = ArchiveServer(responses)
+    with server.client() as client:
+        result = ingest_metrics(catalog, client, "BTCUSDT", date(2024, 3, 1), date(2024, 3, 2), NOW)
+    assert not result.report.ok
+    assert any("negative open_interest" in e for e in result.report.errors)
+    assert result.entry is None
+    assert not catalog.metrics_path("BTCUSDT").exists()
+    assert catalog.manifest() == {}

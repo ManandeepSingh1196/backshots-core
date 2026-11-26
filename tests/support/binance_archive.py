@@ -99,3 +99,16 @@ class ArchiveServer:
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self.handler))
+
+
+METRICS_HEADER = (
+    "create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,"
+    "sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio"
+)
+
+
+def build_metrics_csv(symbol: str, rows: list[tuple[str, float, float]]) -> bytes:
+    """A futures metrics CSV with the real Binance header; rows are (create_time, oi, oi_value)."""
+    lines = [METRICS_HEADER]
+    lines += [f"{ts},{symbol},{oi},{ov},1.5,1.2,2.0,0.9" for ts, oi, ov in rows]
+    return ("\n".join(lines) + "\n").encode()

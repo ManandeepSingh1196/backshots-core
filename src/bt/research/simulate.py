@@ -25,7 +25,9 @@ from bt.engine.backtest import (
     _engine_pass,  # pyright: ignore[reportPrivateUsage]
     _fresh_tax_parts,  # pyright: ignore[reportPrivateUsage]
     _fy_metrics,  # pyright: ignore[reportPrivateUsage]
+    _open_interest_notes,  # pyright: ignore[reportPrivateUsage]
     _ramp_fractions,  # pyright: ignore[reportPrivateUsage]
+    _select_signals,  # pyright: ignore[reportPrivateUsage]
     _TaxParts,  # pyright: ignore[reportPrivateUsage]
 )
 from bt.engine.delay import DelayedStrategy as DelayedStrategy
@@ -63,7 +65,8 @@ _MAX_AUTO_WORKERS: Final = 8
 class SimResult:
     """Outcome of one in-memory run.
 
-    Invariants: metrics is a plain dict; ts and both equity tuples have equal length; the
+    Invariants: `notes` are report lines (e.g. no open-interest data); metrics is a plain
+    dict; ts and both equity tuples have equal length; the
     object is picklable; the last equity_after_tax value is the liquidation value (after the
     tax due on closing every open position), equal to the plain after-tax equity when
     close_at_end is true.
@@ -77,6 +80,7 @@ class SimResult:
     equity_after_tax: tuple[float, ...]
     liquidated: bool
     killed: bool
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +213,7 @@ def simulate(
 
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
+    signals = _select_signals(catalog, cfg)
     perp = cfg.universe.kind == "perp"
     if perp:
         _check_perp_margin(insts, cfg.engine.perp_leverage)
@@ -236,8 +241,11 @@ def simulate(
         delisted_mark=cfg.engine.delisted_mark,
     )
 
+    feeds: list[ParquetFeed] = []
+
     def one_pass(p: _TaxParts | None) -> EngineResult:
-        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
+        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals)
+        feeds.append(feed)
         model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
         return _engine_pass(
             cfg,
@@ -294,6 +302,7 @@ def simulate(
         equity_after_tax=_judged_after_tax(equity["equity_after_tax"].to_list(), metrics),
         liquidated=result.liquidated,
         killed=result.killed_at is not None,
+        notes=_open_interest_notes(feeds[-1]),
     )
 
 

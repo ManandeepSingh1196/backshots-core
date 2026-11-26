@@ -27,6 +27,7 @@ from bt.research.simulate import (
     StressScenario,
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
+    _select_signals,  # pyright: ignore[reportPrivateUsage]
     check_slice_coverage,
     run_jobs,
 )
@@ -177,7 +178,8 @@ def run_stress(
     bench = _benchmark_instrument(catalog, base.run.timeframe)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
-    fp = data_fingerprint(catalog, insts, base.universe.kind, base.run.timeframe)
+    fp_insts = (*insts, *_select_signals(catalog, base))
+    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
 
     jobs = [SimJob(base, s, access) for s in (BASELINE, *scenarios)]
     results = tuple(run_jobs(jobs, data_dir=data_dir, workers=workers))

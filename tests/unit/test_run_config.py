@@ -917,3 +917,36 @@ def test_india_spec_business_config(tmp_path: Path) -> None:
             _load(tmp_path, MINIMAL, ["costs.tax.model=india_spec_business", f"costs.tax.{bad}"])
     # the default stays none
     assert _load(tmp_path, MINIMAL, []).costs.tax.model == "none"
+
+
+# --------------------------------------------------------------------------- signals
+
+
+def test_signals_default_empty_and_omitted_from_toml(tmp_path: Path) -> None:
+    cfg = _load(tmp_path, MINIMAL, BASE)
+    assert cfg.universe.signals == ()
+    assert "signals" not in config_to_toml(cfg)
+    assert "signals" not in cfg.model_dump(mode="json")["universe"]
+
+
+def test_signals_accepted_sorted_and_round_trip(tmp_path: Path) -> None:
+    cfg = _load(tmp_path, MINIMAL, ['universe.signals=["ETHUSDT-PERP","BTCUSDT-PERP"]'])
+    assert resolve_config(cfg).universe.signals == ("BTCUSDT-PERP", "ETHUSDT-PERP")
+    again = _load(tmp_path, config_to_toml(cfg))
+    assert again.universe.signals == cfg.universe.signals
+    assert 'signals = ["ETHUSDT-PERP", "BTCUSDT-PERP"]' in config_to_toml(cfg)
+
+
+@pytest.mark.parametrize(
+    "ov",
+    [
+        ['universe.kind="perp"', 'universe.signals=["BTCUSDT-PERP"]'],
+        ['universe.perp=["ETHUSDT"]', 'universe.signals=["BTCUSDT-PERP"]'],
+        ['universe.signals=["BTCUSDT"]'],
+        ['universe.signals=["btc-PERP"]'],
+        ['universe.signals=["BTCUSDT-PERP","BTCUSDT-PERP"]'],
+        ["universe.signals=[1]"],
+    ],
+)
+def test_signals_rejections(tmp_path: Path, ov: list[str]) -> None:
+    _bad(tmp_path, MINIMAL, ov)

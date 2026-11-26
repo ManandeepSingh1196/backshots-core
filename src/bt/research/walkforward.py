@@ -22,6 +22,7 @@ from bt.research.simulate import (
     SimResult,
     _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _select_instruments,  # pyright: ignore[reportPrivateUsage]
+    _select_signals,  # pyright: ignore[reportPrivateUsage]
     benchmark_curve,
     check_slice_coverage,
     run_jobs,
@@ -178,7 +179,8 @@ def run_walkforward(
     bench = _benchmark_instrument(catalog, base.run.timeframe)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
-    fp = data_fingerprint(catalog, insts, base.universe.kind, base.run.timeframe)
+    fp_insts = (*insts, *_select_signals(catalog, base))
+    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
 
     train_jobs = [
         SimJob(_in_window(c, f.train_start, f.train_end), access=access)

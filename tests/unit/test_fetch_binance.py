@@ -15,15 +15,18 @@ from bt.data.fetch_binance import (
     download_archive,
     funding_archive_files,
     kline_archive_files,
+    metrics_archive_files,
     parse_funding_csv,
     parse_klines_csv,
+    parse_metrics_csv,
     prefetch_archives,
 )
-from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
+from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA, METRICS_SCHEMA
 from tests.support.binance_archive import (
     ArchiveServer,
     build_checksum,
     build_csv_zip,
+    build_metrics_csv,
     build_zip,
     sha256_hex,
 )
@@ -575,3 +578,60 @@ def test_prefetch_swallows_checksum_mismatch_and_download_raises_it_later(tmp_pa
         prefetch_archives(c, files, tmp_path, concurrency=3)  # does not raise
         with pytest.raises(ChecksumMismatchError):
             download_archive(c, files[0], tmp_path)
+
+
+# --------------------------------------------------------------------------- metrics
+
+
+def test_metrics_archive_files_are_daily_up_to_yesterday() -> None:
+    files = metrics_archive_files("BTCUSDT", date(2024, 3, 1), date(2024, 3, 9), date(2024, 3, 4))
+    assert [f.period for f in files] == ["2024-03-01", "2024-03-02", "2024-03-03"]
+    assert files[0].url == (
+        "https://data.binance.vision/data/futures/um/daily/metrics/BTCUSDT/"
+        "BTCUSDT-metrics-2024-03-01.zip"
+    )
+    assert files[0].checksum_url == files[0].url + ".CHECKSUM"
+
+
+def test_parse_metrics_csv_real_header() -> None:
+    raw = build_metrics_csv(
+        "BTCUSDT",
+        [("2024-03-01 00:05:00", 80000.5, 3.2e9), ("2024-03-01 00:00:00", 80000.0, 3.1e9)],
+    )
+    df = parse_metrics_csv(raw)
+    assert dict(df.schema) == dict(METRICS_SCHEMA)
+    assert df["ts"].to_list() == [
+        datetime(2024, 3, 1, 0, 0, tzinfo=UTC),
+        datetime(2024, 3, 1, 0, 5, tzinfo=UTC),
+    ]
+    assert df["open_interest"].to_list() == pytest.approx([80000.0, 80000.5], abs=1e-9)
+    assert df["open_interest_value"].to_list() == pytest.approx([3.1e9, 3.2e9], rel=1e-12)
+
+
+def test_parse_metrics_csv_through_zip_download(tmp_path: Path) -> None:
+    f = metrics_archive_files("BTCUSDT", date(2024, 3, 1), date(2024, 3, 1), date(2024, 3, 5))[0]
+    zip_bytes = build_csv_zip(build_metrics_csv("BTCUSDT", [("2024-03-01 00:00:00", 1.0, 2.0)]))
+    server = ArchiveServer(
+        {
+            f.url: (200, zip_bytes),
+            f.checksum_url: (200, build_checksum(zip_bytes, "x.zip")),
+        }
+    )
+    with server.client() as client:
+        data = download_archive(client, f, tmp_path)
+    assert data is not None
+    assert parse_metrics_csv(data.csv).height == 1
+
+
+def test_parse_metrics_csv_keeps_negative_for_validation() -> None:
+    df = parse_metrics_csv(build_metrics_csv("BTCUSDT", [("2024-03-01 00:00:00", -1.0, 2.0)]))
+    assert df["open_interest"].to_list() == [-1.0]
+
+
+def test_parse_metrics_csv_rejects_bad_input() -> None:
+    with pytest.raises(ArchiveError):
+        parse_metrics_csv(b"open_time,a,b\n1,2,3\n")
+    with pytest.raises(ArchiveError):
+        parse_metrics_csv(b"create_time,symbol\n2024-03-01 00:00:00,BTCUSDT\n")
+    with pytest.raises(ArchiveError):
+        parse_metrics_csv(build_metrics_csv("BTCUSDT", [("yesterday", 1.0, 2.0)]))
