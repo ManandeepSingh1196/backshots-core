@@ -9,7 +9,7 @@ from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.portfolio.portfolio import Portfolio
 
 T = datetime(2024, 5, 1, tzinfo=UTC)
-Kind = Literal["disposal", "funding", "tds_withheld", "tds_released"]
+Kind = Literal["disposal", "funding", "tds_withheld", "tds_released", "business_accrual"]
 
 
 def _inst(kind: InstrumentKind = InstrumentKind.SPOT) -> Instrument:
@@ -121,3 +121,26 @@ def test_non_finite_tax_rejected_at_construction(bad: float) -> None:
         _ev("disposal", bad)
     with pytest.raises(InvariantError):
         TaxEvent(T, "AAAUSDT", "disposal", bad, 1.0)
+
+
+def _paid(p: Portfolio) -> float:
+    p.mark(T, {"AAAUSDT": 100.0})
+    return p.snapshot().tax_paid
+
+
+def test_business_accrual_either_sign_moves_cash_and_tax_paid() -> None:
+    p = _p()
+    p.apply_tax(_ev("business_accrual", 31.20))
+    p.apply_tax(_ev("business_accrual", -12.48))
+    assert p.cash == pytest.approx(1000.0 - 18.72, abs=1e-9)
+    assert _paid(p) == pytest.approx(18.72, abs=1e-9)
+    assert p.tds_held == pytest.approx(0.0, abs=1e-9)
+
+
+def test_business_accrual_over_cash_raises_and_changes_nothing() -> None:
+    p = _p()
+    with pytest.raises(PortfolioError, match="cash"):
+        p.apply_tax(_ev("business_accrual", 1000.01))
+    assert (p.cash, p.tds_held, _paid(p)) == (1000.0, 0.0, 0.0)
+    p.apply_tax(_ev("business_accrual", 1000.0))  # exactly the cash is fine
+    assert p.cash == pytest.approx(0.0, abs=1e-9)

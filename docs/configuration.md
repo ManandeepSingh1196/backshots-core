@@ -97,7 +97,20 @@ params = { rate = 0.2 }            # passed to the function as keyword arguments
 
 The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods (plus `on_liquidation` for perp runs). See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
 
-On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_tds_rate` defaults to 0 because an exchange that margins in rupees often withholds nothing; set it if yours does. `tds_rate` only ever applies to spot. `perp_taxed_as_vda = false` on a perp run is refused, because `india_vda` only models the strict reading; use a plugin for anything else.
+On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_tds_rate` defaults to 0 because an exchange that margins in rupees often withholds nothing; set it if yours does. `tds_rate` only ever applies to spot. `perp_taxed_as_vda = false` on a perp run is refused, because `india_vda` only models the strict reading; use `india_spec_business` or a plugin for anything else.
+
+`india_spec_business` is for sensitivity runs only. It reads perp profit as business income, which is a contested reading of the law, so it is never a default and the report labels it that way:
+
+```toml
+[costs.tax]
+model = "india_spec_business"
+rate = 0.30
+cess = 0.04
+tds_rate = 0.01                # spot only; there is no perp TDS
+carry_forward_years = 4
+```
+
+Spot is taxed exactly as in `india_vda`. On perps, the realised profit of every close and liquidation, plus funding received, minus funding paid and minus perp fees, is added up for each Indian financial year (1 April to 31 March). A positive total is taxed at `rate * (1 + cess)`. A negative total is carried forward for `carry_forward_years` years and used, oldest first, against later perp profit only. Perp losses never offset spot gains and spot losses never offset perp profit. The report's effective rate is tax divided by (positive spot gains + positive yearly perp nets). Tax is accrued as the year goes: after every perp fill, funding payment or liquidation the model charges the change in that year's liability, which can be negative when a later loss releases tax charged earlier.
 
 A plugin used on a perp run also needs an `on_liquidation(symbol, ts, qty, price)` method (see `PerpTaxModel` in `bt.core.tax`); a run without one fails before it starts.
 
@@ -137,6 +150,8 @@ source = "binance"             # which source in the data folder; can be left ou
 ## [research]
 
 These settings are used by `sweep`, `walkforward`, `stress` and `gate`.
+
+Worker processes are not a config setting but a command-line option, `--workers`. It defaults to `auto`, which means the smaller of your core count, the number of runs and 8. Pass an integer (1 up to your core count) to choose; `--workers 1` runs everything in the one process. The results are the same for any worker count.
 
 ```toml
 [research.splits]

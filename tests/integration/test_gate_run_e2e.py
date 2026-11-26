@@ -16,6 +16,7 @@ from bt.research.stress import GATE_SCENARIO, get_scenario
 from bt.runs.config import RunConfig, load_config
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+from tests.support.perp_research import build_perp_research_catalog
 
 BASE = [
     "run.strategy=ma_cross",
@@ -108,3 +109,39 @@ def test_workers_parity(tmp_path: Path) -> None:
     assert fa.keys() == fb.keys()
     assert {"gate.parquet", "report.txt", "summary.json"} <= fa.keys()
     assert fa == fb
+
+
+def test_perp_gate_with_tax_runs_end_to_end(tmp_path: Path) -> None:
+    data = build_perp_research_catalog(tmp_path / "data")
+    perp = load_config(
+        None,
+        [
+            *[b for b in BASE if not b.startswith(("universe.kind", "costs.tax"))],
+            "universe.kind=perp",
+            "engine.perp_leverage=2",
+            "costs.tax.model=india_vda",
+        ],
+    )
+    r = run_gate(
+        perp,
+        GRID,
+        prior_trials=1,
+        access="design",
+        plan=PLAN,
+        data_dir=data,
+        research_dir=tmp_path / "research",
+    )
+    assert r.evidence.n_perp_runs == r.evidence.n_runs == plan_runs(4, 3, 5)
+    assert r.result.verdict in {"pass", "fail"}
+    assert r.run_dir is not None
+    report = (r.run_dir / "report.txt").read_text()
+    assert "tax model: india_vda" in report
+    assert "tax not modelled" not in report
+    assert "perp runs: 38" in report
+    assert "scope: spot and perps" in report
+    assert "after-tax" in report
+    # the taxed curve is below the pre-tax one by the tax paid (never above it)
+    assert r.fixed.equity_after_tax[-1] <= r.fixed.equity_pre_tax[-1] + 1e-9
+    assert not math.isnan(r.evidence.oos_sharpe.after_tax)
+    # the benchmark stays BTCUSDT spot
+    assert not math.isnan(r.evidence.btc_sharpe)

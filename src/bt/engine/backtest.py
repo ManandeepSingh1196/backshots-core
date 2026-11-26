@@ -20,6 +20,7 @@ from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
 from bt.costs.tax import (
+    IndiaSpecBusiness,
     IndiaVDA,
     NoTax,
     _check_perp_plugin,  # pyright: ignore[reportPrivateUsage]
@@ -155,6 +156,10 @@ def _tax_model(cfg: RunConfig) -> TaxModel:
         if cfg.universe.kind == "perp":
             _check_perp_plugin(model)
         return model
+    if tax.model == "india_spec_business":
+        return IndiaSpecBusiness(
+            tax.rate, tax.cess, tax.tds_rate, carry_forward_years=tax.carry_forward_years
+        )
     return IndiaVDA(
         tax.rate,
         tax.cess,

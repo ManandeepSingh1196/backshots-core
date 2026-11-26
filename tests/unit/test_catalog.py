@@ -496,3 +496,60 @@ def test_resolve_source_none_with_several_asks_for_data_source(tmp_path: Path) -
         resolve_source(tmp_path, None)
     assert "binance" in str(exc.value)
     assert "mydata" in str(exc.value)
+
+
+def _old_rule(
+    df: pl.DataFrame, start: datetime | None, end: datetime | None, warmup: int
+) -> pl.DataFrame:
+    """The slice ParquetFeed kept before T099: warmup rows before start, rows below end."""
+    ts = df["ts"].to_list()
+    hi = sum(1 for t in ts if end is None or t < end)
+    lo = sum(1 for t in ts if start is not None and t < start)
+    first = max(0, lo - warmup)
+    return df.slice(first, hi - first)
+
+
+@pytest.mark.parametrize("warmup", [0, 3, 50])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (D(10), D(20)),  # inside
+        (D(10), D(10) + timedelta(days=1)),  # one bar
+        (D(10) + timedelta(hours=1), D(20)),  # start between bars
+        (D(0), D(20)),  # start at the first bar
+        (D(-5), D(20)),  # start before the data
+        (D(25), D(60)),  # end beyond the data
+        (D(40), D(50)),  # start beyond the data
+        (D(10), D(10)),  # empty window
+        (D(10), None),
+        (None, D(20)),
+    ],
+)
+def test_read_klines_window_equals_old_slice(
+    tmp_path: Path, warmup: int, start: datetime | None, end: datetime | None
+) -> None:
+    cat = Catalog(tmp_path)
+    full = klines_df(30).filter(pl.col("ts") != D(12))  # a missing bar in the middle
+    put(cat, full)
+    got = cat.read_klines("perp", "1d", "BTCUSDT", start=start, end=end, warmup_bars=warmup)
+    assert got.equals(_old_rule(cat.read_klines("perp", "1d", "BTCUSDT"), start, end, warmup))
+
+
+def test_read_klines_without_window_is_the_full_file(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path)
+    put(cat, klines_df(30))
+    assert cat.read_klines("perp", "1d", "BTCUSDT", warmup_bars=5).height == 30
+
+
+def test_read_klines_window_rejects_naive_and_bad_warmup(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path)
+    put(cat, klines_df(30))
+    with pytest.raises(TimezoneError):
+        cat.read_klines("perp", "1d", "BTCUSDT", start=datetime(2024, 1, 5), end=D(9))  # noqa: DTZ001
+    with pytest.raises(DataError, match="warmup_bars"):
+        cat.read_klines("perp", "1d", "BTCUSDT", start=D(5), end=D(9), warmup_bars=-1)
+
+
+def test_read_klines_window_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(DataError, match="not found"):
+        Catalog(tmp_path).read_klines("perp", "1d", "BTCUSDT", start=D(1), end=D(2))

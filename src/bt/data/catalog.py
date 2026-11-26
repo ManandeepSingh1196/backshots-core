@@ -9,10 +9,11 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Final, cast, get_args
 
+import numpy as np
 import polars as pl
 
 from bt.core.clock import ensure_utc
@@ -210,6 +211,41 @@ def _read_parquet(path: Path, expected: Mapping[str, pl.DataType]) -> pl.DataFra
     return df
 
 
+_EPOCH_US: Final = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _to_us(t: datetime, name: str) -> int:
+    return (ensure_utc(t, name) - _EPOCH_US) // timedelta(microseconds=1)
+
+
+def _read_parquet_window(
+    path: Path,
+    expected: Mapping[str, pl.DataType],
+    start: datetime | None,
+    end: datetime | None,
+    warmup: int,
+) -> pl.DataFrame:
+    """Rows [lo - warmup, hi) where lo and hi are the first rows at or after start and end."""
+    if not path.is_file():
+        raise DataError(f"dataset not found: {path}")
+    lo_us = None if start is None else _to_us(start, "start")
+    hi_us = None if end is None else _to_us(end, "end")
+    try:
+        ts = pl.read_parquet(path, columns=["ts"])["ts"]
+        if ts.dtype != KLINE_SCHEMA["ts"]:
+            raise DataError(f"schema of {path} does not match the expected schema")
+        us = ts.dt.epoch("us").to_numpy()  # sorted: write_klines validated the order
+        lo = 0 if lo_us is None else int(np.searchsorted(us, lo_us, "left"))
+        hi = len(us) if hi_us is None else int(np.searchsorted(us, hi_us, "left"))
+        first = max(0, lo - warmup)
+        df = pl.scan_parquet(path).slice(first, max(0, hi - first)).collect()
+    except (pl.exceptions.PolarsError, OSError) as e:
+        raise DataError(f"cannot read {path}: {e}") from e
+    if not _schema_matches(df, expected):
+        raise DataError(f"schema of {path} does not match the expected schema: {dict(df.schema)}")
+    return df
+
+
 class Catalog:
     """Owns one data root and the directory layout beneath it.
 
@@ -304,8 +340,30 @@ class Catalog:
         report = validate_klines(df, timeframe, dataset)
         return self._store(path, df, report, sources, checksums, ingested_at, notes)
 
-    def read_klines(self, market: Market, timeframe: Timeframe, symbol: str) -> pl.DataFrame:
-        return _read_parquet(self.klines_path(market, timeframe, symbol), KLINE_SCHEMA)
+    def read_klines(
+        self,
+        market: Market,
+        timeframe: Timeframe,
+        symbol: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        warmup_bars: int = 0,
+    ) -> pl.DataFrame:
+        """All rows, or with a window the `warmup_bars` rows before `start` plus [start, end).
+
+        Without start and end nothing changes. With a window only the ts column is read in
+        full; the rest of the file is read for the kept row range alone. start and end must be
+        timezone-aware; None leaves that side open (warmup_bars is then moot without a start).
+        """
+        path = self.klines_path(market, timeframe, symbol)
+        if start is None and end is None:
+            return _read_parquet(path, KLINE_SCHEMA)
+        if isinstance(warmup_bars, bool) or not isinstance(warmup_bars, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise DataError(f"warmup_bars must be an int, got {type(warmup_bars).__name__}")
+        if warmup_bars < 0:
+            raise DataError(f"warmup_bars must be >= 0, got {warmup_bars}")
+        return _read_parquet_window(path, KLINE_SCHEMA, start, end, warmup_bars)
 
     def write_funding(
         self,

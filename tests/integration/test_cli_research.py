@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from bt.cli.main import app
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+from tests.support.perp_research import build_perp_research_catalog
 
 runner = CliRunner()
 
@@ -124,6 +125,23 @@ def test_gate(tmp_path: Path, grid: Path) -> None:
     assert runner.invoke(app, [*no_trials, *common(tmp_path)]).exit_code == 2
 
 
+def test_gate_on_a_perp_config_with_tax(tmp_path: Path, grid: Path) -> None:
+    data = build_perp_research_catalog(tmp_path / "data")
+    sets = [s for s in SETS if not s.startswith(("universe.kind", "costs.tax"))]
+    sets += ["universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+    plan = ["--walk-start", "2023-01-01", "--walk-end", "2023-12-31"]
+    plan += ["--train-months", "6", "--test-months", "2", "--dataset", "design"]
+    args = ["gate", "--grid", str(grid), "--prior-trials", "1", *plan]
+    args += [a for x in sets for a in ("--set", x)]
+    args += ["--data-dir", str(data), "--runs-dir", str(tmp_path / "runs")]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+    assert "tax model: india_vda" in res.output
+    assert "perp runs: 38" in res.output
+    (d,) = [p for p in research_dirs(tmp_path) if (p / "gate.parquet").exists()]
+    assert "tax model: india_vda" in (d / "report.txt").read_text()
+
+
 def test_grid_errors(tmp_path: Path) -> None:
     missing = runner.invoke(
         app, ["sweep", "--grid", str(tmp_path / "no.toml"), *set_args(), *common(tmp_path)]
@@ -142,6 +160,36 @@ def test_workers_zero(tmp_path: Path, grid: Path) -> None:
     )
     assert res.exit_code == 2
     assert research_dirs(tmp_path) == []
+
+
+@pytest.mark.parametrize("workers", ["abc", "1.5", "-2", ""])
+def test_workers_not_a_positive_int_or_auto(tmp_path: Path, grid: Path, workers: str) -> None:
+    res = runner.invoke(
+        app, ["sweep", "--grid", str(grid), "--workers", workers, *set_args(), *common(tmp_path)]
+    )
+    assert res.exit_code == 2
+    assert research_dirs(tmp_path) == []
+
+
+def test_workers_auto_and_explicit_one_give_the_same_sweep(tmp_path: Path, grid: Path) -> None:
+    for name, workers in (("auto", "auto"), ("one", "1")):
+        res = runner.invoke(
+            app,
+            [
+                "sweep",
+                "--grid",
+                str(grid),
+                "--workers",
+                workers,
+                *set_args(),
+                *common(tmp_path / name),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+    (a,) = research_dirs(tmp_path / "auto")
+    (b,) = research_dirs(tmp_path / "one")
+    for f in ("results.parquet", "summary.json", "config.toml"):
+        assert (a / f).read_bytes() == (b / f).read_bytes()
 
 
 def test_show_latest_ignores_research(tmp_path: Path, grid: Path) -> None:

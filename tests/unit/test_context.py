@@ -14,7 +14,14 @@ from bt.core.errors import (
 )
 from bt.core.events import EventLog, LogRecord
 from bt.core.types import FundingEvent, Instrument, InstrumentKind, PortfolioView, PositionView
-from bt.strategy.context import BarHistory, Context, HistorySource, HistoryView, StepContext
+from bt.strategy.context import (
+    BarHistory,
+    Context,
+    HistorySource,
+    HistoryView,
+    StepContext,
+    ValidatedHistory,
+)
 
 D1 = datetime(2024, 1, 1, tzinfo=UTC)
 NOW = datetime(2024, 1, 3, tzinfo=UTC)
@@ -475,3 +482,108 @@ def test_book_cash_mixed_run_reads_each_book() -> None:
     assert ctx.book_cash("spot") == pytest.approx(900.0, abs=1e-9)
     assert ctx.book_cash("perp") == pytest.approx(500.0, abs=1e-9)
     assert ctx.cash == pytest.approx(1400.0, abs=1e-9)
+
+
+def test_history_newest_ts_after_now_raises_from_an_untrusted_source() -> None:
+    class Future(FakeSource):
+        def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+            return _hist(CLOSES[:4], start=0)  # last ts is D1 + 3 days, after NOW
+
+    with pytest.raises(LookAheadError):
+        _ctx(Future()).history("AAAUSDT", 4)
+
+
+def test_history_nat_ts_is_rejected_from_an_untrusted_source() -> None:
+    class Nat(FakeSource):
+        def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+            h = _hist(CLOSES[:2])
+            ts = h.ts.copy()
+            ts[-1] = np.datetime64("NaT", "us")
+            ts.flags.writeable = False
+            return _Raw(ts, h.open, h.high, h.low, h.close, h.volume)
+
+    with pytest.raises(InvariantError):
+        _ctx(Nat()).history("AAAUSDT", 2)
+
+
+def test_history_other_ts_unit_still_takes_the_checked_path() -> None:
+    class Ns(FakeSource):
+        def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+            h = _hist(CLOSES[:2])
+            ts = h.ts.astype("datetime64[ns]")
+            ts.flags.writeable = False
+            return _Raw(ts, h.open, h.high, h.low, h.close, h.volume)
+
+    got = _ctx(Ns()).history("AAAUSDT", 2)
+    assert got.ts.dtype == np.dtype("datetime64[us]")
+
+
+class _Raw:
+    def __init__(
+        self,
+        ts: np.ndarray,
+        open_: np.ndarray,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        volume: np.ndarray,
+    ) -> None:
+        self.ts, self.open, self.high, self.low, self.close, self.volume = (
+            ts, open_, high, low, close, volume,
+        )  # fmt: skip
+
+
+def _raw_with(ts_list: list[int]) -> _Raw:
+    """Arrays shaped like history but with ts at the given day offsets from D1 (NaT for -1)."""
+    h = _hist(CLOSES[: len(ts_list)])
+    ts = np.array(
+        [
+            np.datetime64("NaT", "us")
+            if d < 0
+            else np.datetime64((D1 + timedelta(days=d)).replace(tzinfo=None), "us")
+            for d in ts_list
+        ]
+    )
+    ts.flags.writeable = False
+    return _Raw(ts, h.open, h.high, h.low, h.close, h.volume)
+
+
+def _source_of(raw: HistoryView) -> HistorySource:
+    class Src(FakeSource):
+        def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+            return raw
+
+    return Src()
+
+
+def test_untrusted_source_with_future_bar_first_raises() -> None:
+    # not increasing, the leak is at index 0 and the last ts looks harmless: refused either way
+    with pytest.raises((LookAheadError, InvariantError)):
+        _ctx(_source_of(_raw_with([40, 0, 1]))).history("AAAUSDT", 3)
+
+
+def test_untrusted_source_with_nat_first_raises() -> None:
+    with pytest.raises(InvariantError):
+        _ctx(_source_of(_raw_with([-1, 0, 1]))).history("AAAUSDT", 3)
+
+
+def test_untrusted_source_not_increasing_raises() -> None:
+    with pytest.raises(InvariantError):
+        _ctx(_source_of(_raw_with([1, 0, 2]))).history("AAAUSDT", 3)
+
+
+def test_validated_history_only_checks_newest_ts() -> None:
+    class Trusted(ValidatedHistory):
+        __slots__ = ()
+
+        def __init__(self, h: BarHistory) -> None:
+            self.ts, self.open, self.high, self.low, self.close, self.volume = (
+                h.ts, h.open, h.high, h.low, h.close, h.volume,
+            )  # fmt: skip
+
+    ok = _ctx(_source_of(Trusted(_hist(CLOSES[:3])))).history("AAAUSDT", 3)
+    assert ok.close.tolist() == pytest.approx(CLOSES[:3], abs=1e-12)
+    assert ok.close.base is None
+    assert not ok.close.flags.writeable
+    with pytest.raises(LookAheadError):
+        _ctx(_source_of(Trusted(_hist(CLOSES[:4])))).history("AAAUSDT", 4)

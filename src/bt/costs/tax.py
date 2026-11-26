@@ -1,4 +1,4 @@
-"""Tax models: `NoTax` and the India VDA model (spot and perp)."""
+"""Tax models: `NoTax`, the India VDA model and the india_spec_business sensitivity model."""
 
 import importlib
 import math
@@ -9,6 +9,7 @@ from typing import Final, cast
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
+from bt.core.margin import split_close
 from bt.core.rounding import close_tolerance
 from bt.core.tax import (
     LotBook,
@@ -22,6 +23,7 @@ from bt.core.types import Fill, Instrument, InstrumentKind, Side
 
 __all__ = [
     "TAX_TARGET_PATTERN",
+    "IndiaSpecBusiness",
     "IndiaVDA",
     "LotBook",
     "NoTax",
@@ -238,6 +240,149 @@ class IndiaVDA:
         return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
 
 
+class IndiaSpecBusiness:
+    """Sensitivity model: spot as `IndiaVDA`, perp P&L as business income netted per FY.
+
+    Invariants: rate, cess, tds_rate finite in [0, 1), carry_forward_years an int >= 0. Spot
+    instruments are taxed exactly as IndiaVDA (rate, cess, tds_rate). For a perp, the net of a
+    fiscal year (India FY) is realised P&L of every close and liquidation, from the position's
+    average entry as the portfolio credits the wallet, + funding received - funding paid -
+    fees (always deducted). Every perp fill, funding record and liquidation emits one
+    `business_accrual` TaxEvent (symbol "PERP"), even when nothing changes, whose tax is the
+    change in liability(FY) = rate x (1 + cess) x max(net(FY) - carry(FY), 0); it may be
+    negative inside a year, and the cumulative tax of a FY is never negative. carry(FY) is the
+    sum of unused losses of the `carry_forward_years` years before FY; a FY's negative net is
+    a loss, its positive net consumes losses oldest first, older losses expire. Perp losses
+    never offset spot gains and spot losses never offset perp profit. No perp TDS. The carry
+    is derived from the per-FY nets whenever it is needed. Stateful: one instance per run.
+    """
+
+    def __init__(
+        self,
+        rate: float = 0.30,
+        cess: float = 0.04,
+        tds_rate: float = 0.01,
+        *,
+        carry_forward_years: int = 4,
+    ) -> None:
+        if (
+            isinstance(carry_forward_years, bool)
+            or not isinstance(carry_forward_years, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or carry_forward_years < 0
+        ):
+            raise ConfigError(
+                f"IndiaSpecBusiness carry_forward_years must be an int >= 0, "
+                f"got {carry_forward_years!r}"
+            )
+        self._vda = IndiaVDA(rate, cess, tds_rate)  # validates the three rates
+        self._carry_years = carry_forward_years
+        self._perp_pos: dict[str, list[float]] = {}  # symbol -> [signed qty, average entry]
+        self._perp_symbols: set[str] = set()
+        self._net: dict[int, float] = {}  # fiscal year -> perp net
+        self._liability: dict[int, float] = {}  # fiscal year -> liability accrued so far
+
+    @property
+    def effective_rate(self) -> float:
+        return self._vda.effective_rate
+
+    def tds_held(self) -> float:
+        return self._vda.tds_held()
+
+    def _carry_available(self, fy: int) -> float:
+        """Unused losses of the `carry_forward_years` years before `fy`, from the nets."""
+        losses: dict[int, float] = {}
+        for year in sorted(y for y in self._net if y < fy):
+            net = self._net[year]
+            if net < 0.0:
+                losses[year] = -net
+                continue
+            need = net
+            for loss_year in sorted(losses):
+                if need <= 0.0:
+                    break
+                if loss_year < year - self._carry_years:
+                    continue  # expired before this year
+                used = min(losses[loss_year], need)
+                losses[loss_year] -= used
+                need -= used
+        return math.fsum(v for y, v in losses.items() if fy - self._carry_years <= y)
+
+    def _accrue(self, ts: datetime, delta_net: float) -> list[TaxEvent]:
+        """Add `delta_net` to the net of ts's FY and emit the change in that FY's liability.
+
+        Events must arrive in FY order (the engine guarantees it): a later FY's liability
+        already accrued is not re-accrued when an earlier FY changes. A zero change still
+        emits an event."""
+        fy = fiscal_year(ts)
+        net = self._net.get(fy, 0.0) + delta_net
+        self._net[fy] = net
+        taxable = max(net - self._carry_available(fy), 0.0)
+        liability = self.effective_rate * taxable
+        delta_tax = liability - self._liability.get(fy, 0.0)
+        self._liability[fy] = liability
+        return [TaxEvent(ts, "PERP", "business_accrual", delta_net, delta_tax, fy)]
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        if inst.kind is not InstrumentKind.PERP:
+            return self._vda.on_fill(fill, lots, inst)
+        _check_price_fee(fill.price, fill.fee)
+        self._perp_symbols.add(fill.symbol)
+        pos = self._perp_pos.setdefault(fill.symbol, [0.0, 0.0])  # [signed qty, average entry]
+        held = pos[0]
+        closing, opening = split_close(held, fill.side, fill.qty)
+        tol = close_tolerance(held, inst.qty_step)
+        if closing > 0.0 and opening <= tol:
+            opening = 0.0  # an oversell within tolerance is not a dust flip
+        gain = 0.0
+        new_qty, new_avg = held, pos[1]
+        if closing > 0.0:
+            sgn = 1.0 if held > 0.0 else -1.0
+            gain = closing * sgn * (fill.price - pos[1])  # average entry, as the portfolio
+            if abs(held) - closing <= tol:
+                new_qty, new_avg = 0.0, 0.0
+            else:
+                new_qty = held - sgn * closing
+        if opening > 0.0:
+            old_abs = abs(new_qty)
+            new_avg = (old_abs * new_avg + opening * fill.price) / (old_abs + opening)
+            new_qty += opening if fill.side is Side.BUY else -opening
+        pos[0], pos[1] = new_qty, new_avg
+        return self._accrue(fill.ts, gain - fill.fee)
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+        if not math.isfinite(amount):
+            return []
+        return self._accrue(ts, amount)
+
+    def on_liquidation(self, symbol: str, ts: datetime, qty: float, price: float) -> list[TaxEvent]:
+        if not (math.isfinite(price) and price >= 0.0):
+            raise InvariantError(f"liquidation price must be finite and >= 0, got {price!r}")
+        pos = self._perp_pos.get(symbol)
+        if pos is None or pos[0] == 0.0:
+            return []
+        gain = pos[0] * (price - pos[1])  # the whole position at the bankruptcy price
+        pos[0], pos[1] = 0.0, 0.0
+        return self._accrue(ts, gain)
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+        # Perp carry is derived from the per-year nets, so only spot TDS needs a release here.
+        return self._vda.on_period_end(ts)
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        if symbol in self._perp_symbols:
+            _check_price_fee(price, fee)
+            return 0.0  # no perp TDS
+        return self._vda.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
+
+
 def _consume(book: list[list[float]], qty: float, price: float, tol: float) -> float:
     """Remove `qty` from the oldest lots of a signed book; return the gain at `price`.
 
@@ -283,8 +428,9 @@ class _CheckedPlugin:
     """Forwards to a plugin tax model and rejects any malformed output, naming the target.
 
     Invariants: sale_withholding is a finite float >= 0; every event is a TaxEvent with finite
-    fields, tax >= 0 for disposal, funding and tds_withheld, tax <= 0 for tds_released, and
-    fy an int (not a bool) or None; otherwise ConfigError naming the plugin target.
+    fields, tax >= 0 for disposal, funding and tds_withheld, tax <= 0 for tds_released, any
+    sign for business_accrual, and fy an int (not a bool) or None; otherwise ConfigError
+    naming the plugin target.
     """
 
     def __init__(self, target: str, inner: TaxModel) -> None:

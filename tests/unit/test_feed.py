@@ -206,14 +206,17 @@ def test_history_arguments(cat: Catalog) -> None:
         feed.funding_history("AAAUSDT", NAIVE, 1)
 
 
-def test_history_is_readonly_copy(cat: Catalog) -> None:
+def test_history_is_readonly_view(cat: Catalog) -> None:
     feed = make(cat)
     list(feed.steps())
     h = feed.history("AAAUSDT", D(5), 3)
     assert not h.close.flags.writeable
     again = feed.history("AAAUSDT", D(5), 3)
     assert list(again.close) == [102.0, 103.0, 104.0]
-    assert h.close.base is None
+    for arr in (h.ts, h.open, h.high, h.low, h.close, h.volume):
+        assert not arr.flags.writeable
+        with pytest.raises(ValueError, match="WRITEABLE"):
+            arr.flags.writeable = True  # a view of read-only storage cannot be re-enabled
 
 
 def test_steps_once_checked_at_call_time(cat: Catalog) -> None:
@@ -270,8 +273,19 @@ def test_missing_file(tmp_path: Path) -> None:
 
 def test_bad_row_becomes_data_error(cat: Catalog) -> None:
     class Bad(Catalog):
-        def read_klines(self, market: Market, timeframe: Timeframe, symbol: str) -> pl.DataFrame:
-            df = super().read_klines(market, timeframe, symbol)
+        def read_klines(
+            self,
+            market: Market,
+            timeframe: Timeframe,
+            symbol: str,
+            *,
+            start: datetime | None = None,
+            end: datetime | None = None,
+            warmup_bars: int = 0,
+        ) -> pl.DataFrame:
+            df = super().read_klines(
+                market, timeframe, symbol, start=start, end=end, warmup_bars=warmup_bars
+            )
             return df.with_columns(low=pl.col("open") + 1.0)
 
     bad = Bad(cat.root)
@@ -283,8 +297,19 @@ def test_bad_row_becomes_data_error(cat: Catalog) -> None:
 
 def test_bad_warmup_row_also_rejected(cat: Catalog) -> None:
     class Bad(Catalog):
-        def read_klines(self, market: Market, timeframe: Timeframe, symbol: str) -> pl.DataFrame:
-            df = super().read_klines(market, timeframe, symbol)
+        def read_klines(
+            self,
+            market: Market,
+            timeframe: Timeframe,
+            symbol: str,
+            *,
+            start: datetime | None = None,
+            end: datetime | None = None,
+            warmup_bars: int = 0,
+        ) -> pl.DataFrame:
+            df = super().read_klines(
+                market, timeframe, symbol, start=start, end=end, warmup_bars=warmup_bars
+            )
             return df.with_columns(
                 low=pl.when(pl.col("ts") == D(1))
                 .then(pl.col("open") + 1.0)
@@ -537,3 +562,48 @@ def test_guard_limited_funding_history_after_gap(tmp_path: Path) -> None:
     assert feed.funding_history(PERP, edge, 100)
     with pytest.raises(LookAheadError):
         feed.funding_history(PERP, D(3), 10)
+
+
+def test_feed_reads_only_the_window(cat: Catalog) -> None:
+    """The feed asks the catalog for [start, end) plus warmup, and never holds later bars."""
+    seen: list[pl.DataFrame] = []
+
+    class Spy(Catalog):
+        def read_klines(
+            self,
+            market: Market,
+            timeframe: Timeframe,
+            symbol: str,
+            *,
+            start: datetime | None = None,
+            end: datetime | None = None,
+            warmup_bars: int = 0,
+        ) -> pl.DataFrame:
+            assert (start, end, warmup_bars) == (D(3), D(6), 2)
+            df = super().read_klines(
+                market, timeframe, symbol, start=start, end=end, warmup_bars=warmup_bars
+            )
+            seen.append(df)
+            return df
+
+    feed = ParquetFeed(Spy(cat.root), [AAA], "1d", D(3), D(6), warmup_bars=2)
+    assert [df["ts"].to_list() for df in seen] == [[D(1), D(2), D(3), D(4), D(5)]]
+    assert [s.ts for s in feed.steps()] == [D(3), D(4), D(5)]
+
+
+def test_unsorted_catalog_ts_is_a_data_error(cat: Catalog) -> None:
+    class Shuffled(Catalog):
+        def read_klines(
+            self,
+            market: Market,
+            timeframe: Timeframe,
+            symbol: str,
+            *,
+            start: datetime | None = None,
+            end: datetime | None = None,
+            warmup_bars: int = 0,
+        ) -> pl.DataFrame:
+            return super().read_klines(market, timeframe, symbol).reverse()
+
+    with pytest.raises(DataError):
+        ParquetFeed(Shuffled(cat.root), [AAA], "1d", D(2), D(6))

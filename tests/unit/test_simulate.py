@@ -1,16 +1,18 @@
 """research.simulate: parity with run_backtest, stress scenarios, DelayedStrategy (ticket T057)."""
 
 import math
+import os
 import pickle
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 import bt.engine.backtest as bt_backtest
 from bt.analytics.metrics import BENCHMARK_KEYS
-from bt.core.errors import ConfigError, DataSplitError, LookAheadError, ResearchError
+from bt.core.errors import ConfigError, DataSplitError, LookAheadError
 from bt.core.events import EventLog
 from bt.core.types import Fill, Instrument, Order, Side
 from bt.data.catalog import Catalog
@@ -23,13 +25,23 @@ from bt.portfolio.portfolio import Portfolio
 from bt.research.simulate import (
     BASELINE,
     DelayedStrategy,
+    SimJob,
     SimResult,
     StressScenario,
     benchmark_curve,
+    default_workers,
+    run_jobs,
     simulate,
 )
-from bt.runs.config import EngineSection, RunConfig, load_config
+from bt.runs.config import (
+    EngineSection,
+    IndiaSpecBusinessConfig,
+    PluginTaxConfig,
+    RunConfig,
+    load_config,
+)
 from bt.runs.reader import read_run
+from bt.strategy import registry
 from bt.strategy.base import Strategy
 from tests.golden.test_golden_run import golden_config
 from tests.golden.test_lookahead_canary import CUTOFFS, INST, TABLE, execute, mem, perturbed
@@ -43,7 +55,12 @@ from tests.support.make_golden_fixture import (
     day,
     frame,
 )
+from tests.support.make_perp_tax_fixture import FIXTURE_DIR as PERP_TAX_DIR
+from tests.support.make_perp_tax_fixture import SCRIPT as _PERP_TAX_SCRIPT
+from tests.support.script_orders import ScriptOrders
 from tests.support.scripted import ScriptedStrategy
+
+PERP_TAX_SCRIPT = "[" + ", ".join(f'"{x}"' for x in _PERP_TAX_SCRIPT) + "]"
 
 REQUIRED_SPOT_KEYS = (
     "sharpe_pre_tax",
@@ -221,13 +238,112 @@ def test_refusals_happen_before_data(tmp_path: Path) -> None:
         benchmark_curve(with_window("2023-06-01", "2024-01-01"), data_dir=missing)
 
 
-def test_perp_and_tax_refused() -> None:
-    perp = load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=none"])
-    with pytest.raises(ResearchError, match="T048"):
-        simulate(perp, data_dir=CROSSCHECK_DIR)
-    taxed = load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=india_vda"])
-    with pytest.raises(ResearchError, match="T048"):  # config loads; simulate is still spot only
-        simulate(taxed, data_dir=CROSSCHECK_DIR)
+PERP_TAX_TOML = """
+[run]
+strategy = "test_script_orders"
+start = 2024-03-01
+end = 2024-04-03
+initial_equity = 1000
+
+[universe]
+symbols = ["AAAUSDT"]
+kind = "perp"
+
+[params]
+script = {script}
+
+[costs.slippage]
+model = "fixed_bps"
+bps = 0
+
+[costs.tax]
+model = "india_vda"
+rate = 0.30
+cess = 0.04
+
+[engine]
+gap_buffer = 0
+perp_leverage = 2
+max_drawdown_kill = "off"
+"""
+
+
+@pytest.fixture
+def perp_tax_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunConfig:
+    """The T095 golden perp config; test_script_orders is registered for this test only."""
+    reg = dict(registry._REGISTRY)  # pyright: ignore[reportPrivateUsage]
+    reg["test_script_orders"] = ScriptOrders
+    monkeypatch.setattr(registry, "_REGISTRY", reg)
+    path = tmp_path / "perp.toml"
+    path.write_text(PERP_TAX_TOML.format(script=PERP_TAX_SCRIPT))
+    return load_config(path)
+
+
+def test_simulate_runs_perps_like_run_backtest(perp_tax_config: RunConfig, tmp_path: Path) -> None:
+    sim = simulate(perp_tax_config, data_dir=PERP_TAX_DIR, access="validation")
+    run = run_backtest(perp_tax_config, data_dir=PERP_TAX_DIR, runs_dir=tmp_path / "runs")
+    data = read_run(run.run_dir)
+    # hand-computed in tests/golden/test_golden_perp_tax.py: 1015.01 - 23.40624
+    assert sim.equity_after_tax[-1] == pytest.approx(991.60376, abs=1e-6)
+    assert sim.equity_pre_tax[-1] == pytest.approx(1015.01, abs=1e-6)
+    assert list(sim.equity_after_tax) == data.equity["equity_after_tax"].to_list()
+    assert sim.liquidated
+    assert run.liquidated
+    assert sim.metrics["missing_funding"] == run.metrics["missing_funding"]
+    assert sim.metrics["maint_margin_rate"] == pytest.approx(0.05, abs=1e-12)
+    for key, want in run.metrics.items():
+        got = sim.metrics[key]
+        assert got == want or (math.isnan(got) and math.isnan(want)), key
+    assert sim.metrics["cost_tax_usdt"] == pytest.approx(23.40624, abs=1e-9)
+
+
+def test_simulate_perp_spec_business_matches_run_backtest(
+    perp_tax_config: RunConfig, tmp_path: Path
+) -> None:
+    cfg = perp_tax_config.model_copy(  # the golden config with the business model
+        update={
+            "costs": perp_tax_config.costs.model_copy(
+                update={"tax": IndiaSpecBusinessConfig(tds_rate=0.0)}
+            )
+        }
+    )
+    sim = simulate(cfg, data_dir=PERP_TAX_DIR, access="validation")
+    run = run_backtest(cfg, data_dir=PERP_TAX_DIR, runs_dir=tmp_path / "runs")
+    data = read_run(run.run_dir)
+    assert list(sim.equity_after_tax) == data.equity["equity_after_tax"].to_list()
+    # Net of FY2023, fees 0: realised 15 + funding 0.01 = 15.01 -> 0.312 * 15.01 = 4.68312,
+    # paid as the sum of the accruals.
+    assert sim.equity_pre_tax[-1] == pytest.approx(1015.01, abs=1e-6)
+    assert sim.equity_after_tax[-1] == pytest.approx(1015.01 - 4.68312, abs=1e-6)
+    accruals = data.trades.filter(pl.col("tag") == "business_accrual")
+    assert accruals["notional"].sum() == pytest.approx(15.01, abs=1e-9)
+    assert -accruals["cash_flow"].sum() == pytest.approx(4.68312, abs=1e-9)
+    assert sim.metrics["tax_period_2023_usdt"] == pytest.approx(4.68312, abs=1e-9)
+    assert "tax: india_spec_business (sensitivity: contested reading)" in data.report
+    assert "India FY" in data.report
+    assert "2023-24" in data.report
+
+
+def test_simulate_perp_checks_margin_and_plugin(perp_tax_config: RunConfig) -> None:
+    too_much = perp_tax_config.model_copy(
+        update={"engine": perp_tax_config.engine.model_copy(update={"perp_leverage": 50.0})}
+    )
+    with pytest.raises(ConfigError, match="max_leverage"):
+        simulate(too_much, data_dir=PERP_TAX_DIR, access="validation")
+    plugin = perp_tax_config.model_copy(
+        update={
+            "costs": perp_tax_config.costs.model_copy(
+                update={
+                    "tax": PluginTaxConfig(
+                        target="tests.support.tax_plugin:flat_tax_no_liquidation",
+                        params={"rate": 0.1},
+                    )
+                }
+            )
+        }
+    )
+    with pytest.raises(ConfigError, match="on_liquidation"):
+        simulate(plugin, data_dir=Path("does-not-exist"), access="validation")
 
 
 def run_golden(scenario: StressScenario, **params: object) -> SimResult:
@@ -519,3 +635,54 @@ def test_canary_with_signal_delay_2_through_config() -> None:
     base = run_golden(BASELINE)
     assert res.equity_after_tax != base.equity_after_tax
     assert res.metrics["n_fills"] == base.metrics["n_fills"]
+
+
+@pytest.mark.parametrize(
+    ("cpus", "n_jobs", "want"),
+    [(12, 100, 8), (4, 100, 4), (12, 3, 3), (12, 1, 1), (12, 0, 1), (1, 9, 1)],
+)
+def test_default_workers(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, n_jobs: int, want: int
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    assert default_workers(n_jobs) == want
+
+
+def test_default_workers_unknown_cpu_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert default_workers(5) == 1
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="needs 4 cores for workers=4")
+def test_run_jobs_none_one_and_four_workers_agree() -> None:
+    cfgs = [
+        load_config(
+            None,
+            [
+                "run.strategy=ma_cross",
+                'run.strategies=["bt.examples"]',
+                "run.start=2023-03-01",
+                "run.end=2023-12-31",
+                'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+                "universe.kind=spot",
+                "costs.slippage.model=fixed_bps",
+                "costs.slippage.bps=5",
+                f"params.fast={fast}",
+                f"params.slow={slow}",
+            ],
+        )
+        for fast, slow in ((5, 20), (8, 30), (10, 40))
+    ]
+    js = [SimJob(c) for c in cfgs]
+    from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+
+    got = [run_jobs(js, data_dir=CROSSCHECK_DIR, workers=w) for w in (None, 1, 4)]
+    assert len({tuple(r.equity_after_tax) for r in got[1]}) == 3
+    for other in got[0], got[2]:
+        assert [r.config for r in other] == [r.config for r in got[1]]
+        assert [r.equity_after_tax for r in other] == [r.equity_after_tax for r in got[1]]
+        assert [r.ts for r in other] == [r.ts for r in got[1]]
+        for a, b in zip(other, got[1], strict=True):
+            assert a.metrics.keys() == b.metrics.keys()
+            for k, v in b.metrics.items():
+                assert a.metrics[k] == v or (math.isnan(v) and math.isnan(a.metrics[k])), k

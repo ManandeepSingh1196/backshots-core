@@ -539,7 +539,7 @@ def test_perp_india_vda_accepted_unless_not_taxed_as_vda(tmp_path: Path) -> None
     )
     assert isinstance(c.costs.tax, IndiaVdaConfig)
     assert c.costs.tax.perp_tds_rate == pytest.approx(0.01, abs=1e-12)
-    with pytest.raises(ConfigError, match="perp_taxed_as_vda = false is not modelled"):
+    with pytest.raises(ConfigError, match="use india_spec_business or a tax plugin"):
         _load(
             tmp_path,
             MINIMAL,
@@ -895,3 +895,25 @@ def test_venue_symbols_validated(field: str) -> None:
         load_config(None, [*BASE, f'universe.{field}=["BTCUSDT-PERP"]'])
     with pytest.raises(ConfigError, match="unique"):
         load_config(None, [*BASE, f'universe.{field}=["BTCUSDT", "BTCUSDT"]'])
+
+
+def test_india_spec_business_config(tmp_path: Path) -> None:
+    for kind in ("spot", "perp"):
+        c = _load(
+            tmp_path, MINIMAL, [f"universe.kind={kind}", "costs.tax.model=india_spec_business"]
+        )
+        tax = c.costs.tax
+        assert tax.model == "india_spec_business"
+        assert (tax.rate, tax.cess, tax.tds_rate, tax.carry_forward_years) == (0.30, 0.04, 0.01, 4)
+    c = _load(
+        tmp_path,
+        MINIMAL,
+        ["costs.tax.model=india_spec_business", "costs.tax.carry_forward_years=0"],
+    )
+    assert c.costs.tax.model == "india_spec_business"
+    assert c.costs.tax.carry_forward_years == 0
+    for bad in ("carry_forward_years=-1", "rate=1.0", "cess=-0.1", "tds_rate=1.0", "x=1"):
+        with pytest.raises(ConfigError):
+            _load(tmp_path, MINIMAL, ["costs.tax.model=india_spec_business", f"costs.tax.{bad}"])
+    # the default stays none
+    assert _load(tmp_path, MINIMAL, []).costs.tax.model == "none"

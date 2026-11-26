@@ -145,10 +145,8 @@ def window_coverage(
     insts = _check_instruments(instruments)
     kept: dict[str, list[datetime]] = {}
     for inst in insts:
-        df = catalog.read_klines(market, timeframe, inst.venue_symbol)
-        kept[inst.symbol] = sorted(
-            t for t in (ensure_utc(x, "kline ts") for x in df["ts"].to_list()) if start <= t < end
-        )
+        df = catalog.read_klines(market, timeframe, inst.venue_symbol, start=start, end=end)
+        kept[inst.symbol] = sorted(ensure_utc(x, "kline ts") for x in df["ts"].to_list())
     steps = {t for ts in kept.values() for t in ts}
     return tuple(
         SymbolCoverage(

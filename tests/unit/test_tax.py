@@ -10,8 +10,9 @@ from bt.core.errors import ConfigError, InvariantError, PortfolioError
 from bt.core.tax import PerpTaxModel
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
-from bt.costs.tax import IndiaVDA, LotBook, NoTax, TaxEvent, load_tax_plugin
+from bt.costs.tax import IndiaSpecBusiness, IndiaVDA, LotBook, NoTax, TaxEvent, load_tax_plugin
 from bt.portfolio.lots import FifoLotBook
+from bt.portfolio.portfolio import Portfolio
 
 TOL = 1e-9
 
@@ -549,3 +550,225 @@ def test_plugin_without_on_liquidation_is_refused_for_perps_only() -> None:
     costs_tax._check_perp_plugin(ok)  # pyright: ignore[reportPrivateUsage]
     costs_tax._check_perp_plugin(IndiaVDA())  # pyright: ignore[reportPrivateUsage]
     costs_tax._check_perp_plugin(NoTax())  # pyright: ignore[reportPrivateUsage]
+
+
+# --- IndiaSpecBusiness: perp P&L netted per fiscal year, spot as india_vda -------------------
+
+_PERP = _inst("AAAUSDT-PERP", InstrumentKind.PERP)
+_SYM = "AAAUSDT-PERP"
+
+
+def _perp_trip(m: IndiaSpecBusiness, ts: datetime, gain: float, fee: float = 0.0) -> list[TaxEvent]:
+    """Open a long 1 at 1000 and close it at 1000 + gain on `ts` (the whole fee on the close)."""
+    lots = FifoLotBook()
+    out = m.on_fill(_fill(Side.BUY, 1.0, 1000.0, ts, _SYM), lots, _PERP)
+    return out + m.on_fill(_fill(Side.SELL, 1.0, 1000.0 + gain, ts, _SYM, fee), lots, _PERP)
+
+
+def _accrued(events: list[TaxEvent]) -> float:
+    assert all(e.kind == "business_accrual" and e.symbol == "PERP" for e in events)
+    return sum(e.tax for e in events)
+
+
+def _total(events: list[TaxEvent]) -> float:
+    return sum(e.tax for e in events)
+
+
+def test_spec_business_carry_forward_across_years() -> None:
+    m = IndiaSpecBusiness()
+    assert m.effective_rate == pytest.approx(0.312, abs=1e-12)
+    assert isinstance(m, PerpTaxModel)
+    # FY2023 (2023-24) net -100: no tax.
+    assert _accrued(_perp_trip(m, _d(2023, 6, 1), -100.0)) == pytest.approx(0.0, abs=TOL)
+    assert m.on_period_end(_d(2024, 4, 1)) == []
+    # FY2024 net +250 against the carried 100: 0.312 * 150.
+    ev = _perp_trip(m, _d(2024, 6, 1), 250.0)
+    assert {e.fy for e in ev} == {2024}
+    assert _accrued(ev) == pytest.approx(46.80, abs=TOL)
+    m.on_period_end(_d(2025, 4, 1))
+    # FY2025 net +80, the carry is used up.
+    assert _accrued(_perp_trip(m, _d(2025, 6, 1), 80.0)) == pytest.approx(24.96, abs=TOL)
+
+
+def test_spec_business_loss_inside_a_year_releases_accrued_tax() -> None:
+    m = IndiaSpecBusiness()
+    first = _perp_trip(m, _d(2024, 6, 1), 100.0)
+    second = _perp_trip(m, _d(2024, 6, 2), -40.0)
+    assert _accrued(first) == pytest.approx(31.20, abs=TOL)
+    assert _accrued(second) == pytest.approx(-12.48, abs=TOL)
+    assert second[-1].tax == pytest.approx(-12.48, abs=TOL)
+    assert second[-1].taxable_amount == pytest.approx(-40.0, abs=TOL)
+    assert _total(first + second) == pytest.approx(18.72, abs=TOL)
+
+
+def test_spec_business_losses_expire_after_four_years() -> None:
+    m = IndiaSpecBusiness()
+    _perp_trip(m, _d(2019, 6, 1), -100.0)  # FY2019, usable through FY2023
+    ev = _perp_trip(m, _d(2024, 6, 1), 100.0)
+    assert _accrued(ev) == pytest.approx(31.20, abs=TOL)
+    # The same loss is still usable in FY2023.
+    m2 = IndiaSpecBusiness()
+    _perp_trip(m2, _d(2019, 6, 1), -100.0)
+    assert _accrued(_perp_trip(m2, _d(2023, 6, 1), 100.0)) == pytest.approx(0.0, abs=TOL)
+    # carry_forward_years = 0 carries nothing; a late event of a closed year is still netted.
+    m0 = IndiaSpecBusiness(carry_forward_years=0)
+    _perp_trip(m0, _d(2023, 6, 1), -100.0)
+    assert _accrued(_perp_trip(m0, _d(2024, 6, 1), 100.0)) == pytest.approx(31.20, abs=TOL)
+
+
+def test_spec_business_losses_used_oldest_first() -> None:
+    m = IndiaSpecBusiness()
+    _perp_trip(m, _d(2019, 6, 1), -30.0)  # FY2019, expires after FY2023
+    _perp_trip(m, _d(2021, 6, 1), -30.0)  # FY2021
+    # FY2022 +40 uses all of 2019's 30 and 10 of 2021's.
+    assert _accrued(_perp_trip(m, _d(2022, 6, 1), 40.0)) == pytest.approx(0.0, abs=TOL)
+    # FY2024: 2019 expired, 2021 has 20 left.
+    assert _accrued(_perp_trip(m, _d(2024, 6, 1), 50.0)) == pytest.approx(0.312 * 30, abs=TOL)
+
+
+def test_spec_business_spot_taxed_as_vda_and_perp_loss_does_not_offset() -> None:
+    m, lots = IndiaSpecBusiness(), FifoLotBook()
+    spot = _inst()
+    t = _d(2024, 6, 1)
+    assert m.on_fill(_fill(Side.BUY, 1.0, 100.0, t), lots, spot) == []
+    ev = m.on_fill(_fill(Side.SELL, 1.0, 150.0, t), lots, spot)
+    assert [e.kind for e in ev] == ["disposal", "tds_withheld"]
+    assert ev[0].taxable_amount == pytest.approx(50.0, abs=TOL)
+    assert ev[0].tax == pytest.approx(15.60, abs=TOL)
+    assert ev[1].tax == pytest.approx(1.50, abs=TOL)  # tds_rate 0.01 on the 150 sale
+    perp = _perp_trip(m, t, -50.0)
+    assert _accrued(perp) == pytest.approx(0.0, abs=TOL)
+    # The perp loss is carried; the next year's perp profit uses it, not the spot gain.
+    assert _accrued(_perp_trip(m, _d(2025, 6, 1), 50.0)) == pytest.approx(0.0, abs=TOL)
+    # And a spot loss never offsets perp profit.
+    m2, lots2 = IndiaSpecBusiness(), FifoLotBook()
+    m2.on_fill(_fill(Side.BUY, 1.0, 100.0, t), lots2, spot)
+    loss = m2.on_fill(_fill(Side.SELL, 1.0, 50.0, t), lots2, spot)
+    assert loss[0].tax == pytest.approx(0.0, abs=TOL)
+    assert _accrued(_perp_trip(m2, t, 50.0)) == pytest.approx(15.60, abs=TOL)
+
+
+def test_spec_business_funding_and_fees_enter_the_net() -> None:
+    m = IndiaSpecBusiness()
+    t = _d(2024, 6, 1)
+    lots = FifoLotBook()
+    ev = m.on_fill(_fill(Side.BUY, 1.0, 100.0, t, _SYM, 0.5), lots, _PERP)  # fee 0.5
+    ev += m.on_funding(_SYM, t, 10.0)  # received
+    ev += m.on_funding(_SYM, t, -4.0)  # paid
+    ev += m.on_fill(_fill(Side.SELL, 1.0, 120.0, t, _SYM, 0.5), lots, _PERP)  # gain 20, fee 0.5
+    assert [e.kind for e in ev] == ["business_accrual"] * 4
+    assert sum(e.taxable_amount for e in ev) == pytest.approx(25.0, abs=TOL)  # 20+10-4-1
+    assert _total(ev) == pytest.approx(7.80, abs=TOL)
+    # Every event is attributed to the FY of its ts.
+    assert {e.fy for e in ev} == {2024}
+
+
+def test_spec_business_liquidation_and_flip_and_no_perp_tds() -> None:
+    m = IndiaSpecBusiness()
+    t = _d(2024, 6, 1)
+    lots = FifoLotBook()
+    # A short 2 @110 is flipped by a buy of 3 @100: gain 20, opens a long 1.
+    m.on_fill(_fill(Side.SELL, 2.0, 110.0, t, _SYM), lots, _PERP)
+    ev = m.on_fill(_fill(Side.BUY, 3.0, 100.0, t, _SYM), lots, _PERP)
+    assert ev[0].taxable_amount == pytest.approx(20.0, abs=TOL)
+    # A liquidation of the long 1 at 40 loses 60: net 20 - 60 = -40, tax back to 0.
+    liq = m.on_liquidation(_SYM, t, 1.0, 40.0)
+    assert liq[0].taxable_amount == pytest.approx(-60.0, abs=TOL)
+    assert liq[0].tax == pytest.approx(-0.312 * 20.0, abs=TOL)
+    assert m.on_liquidation(_SYM, t, 1.0, 40.0) == []  # flat now
+    with pytest.raises(InvariantError):
+        m.on_liquidation(_SYM, t, 1.0, -1.0)
+    # No perp TDS, and the spot TDS machinery is untouched.
+    assert m.sale_withholding(_SYM, 1.0, 100.0, 0.0, lots) == 0.0
+    assert m.tds_held() == 0.0
+
+
+def test_spec_business_validation() -> None:
+    with pytest.raises(ConfigError):
+        IndiaSpecBusiness(rate=1.0)
+    with pytest.raises(ConfigError):
+        IndiaSpecBusiness(cess=-0.1)
+    with pytest.raises(ConfigError):
+        IndiaSpecBusiness(tds_rate=1.0)
+    for years in (-1, True, 1.5):
+        with pytest.raises(ConfigError):
+            IndiaSpecBusiness(carry_forward_years=years)  # type: ignore[arg-type]
+
+
+def test_business_accrual_in_checked_plugin_and_portfolio() -> None:
+    class Accruer:
+        def __init__(self, tax: float) -> None:
+            self.tax = tax
+
+        def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+            return [TaxEvent(fill.ts, "PERP", "business_accrual", 1.0, self.tax, 2024)]
+
+        def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+            return []
+
+        def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+            return []
+
+        def sale_withholding(
+            self,
+            symbol: str,
+            qty: float,
+            price: float,
+            fee: float,
+            lots: LotBook,
+            skip_qty: float = 0.0,
+        ) -> float:
+            return 0.0
+
+    for tax in (5.0, -5.0):
+        checked = costs_tax._CheckedPlugin("x:y", Accruer(tax))  # pyright: ignore[reportPrivateUsage]
+        (e,) = checked.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 6, 1)), FifoLotBook(), _inst())
+        assert e.tax == tax
+
+
+def test_spec_business_uses_average_entry_like_the_portfolio() -> None:
+    # Repro: buy 10 @100 then 10 @1000 (average 550), sell 10 @550 -> P&L 0, no crash.
+    inst = _PERP
+    t = _d(2024, 6, 1)
+    m, pf, lots = (
+        IndiaSpecBusiness(),
+        Portfolio(1100.0, [inst], margin_leverage=10.0),
+        FifoLotBook(),
+    )
+    events: list[TaxEvent] = []
+    for side, qty, price in ((Side.BUY, 10.0, 100.0), (Side.BUY, 10.0, 1000.0)):
+        f = _fill(side, qty, price, t, _SYM)
+        pf.apply_fill(f)
+        events += m.on_fill(f, lots, inst)
+    f = _fill(Side.SELL, 10.0, 550.0, t, _SYM)
+    pf.apply_fill(f)
+    events += m.on_fill(f, lots, inst)
+    assert sum(e.tax for e in events) == pytest.approx(0.0, abs=TOL)
+    assert sum(e.taxable_amount for e in events) == pytest.approx(0.0, abs=TOL)
+
+
+def test_spec_business_partial_close_accrues_tax_on_wallet_pnl() -> None:
+    inst = _PERP
+    t = _d(2024, 6, 1)
+    m, pf, lots = (
+        IndiaSpecBusiness(),
+        Portfolio(10_000.0, [inst], margin_leverage=5.0),
+        FifoLotBook(),
+    )
+    events: list[TaxEvent] = []
+    cash0 = pf.cash
+    for side, qty, price in (
+        (Side.BUY, 2.0, 100.0),
+        (Side.BUY, 2.0, 200.0),  # average 150
+        (Side.SELL, 1.0, 180.0),  # partial: (180 - 150) * 1 = 30
+    ):
+        f = _fill(side, qty, price, t, _SYM)
+        pf.apply_fill(f)
+        events += m.on_fill(f, lots, inst)
+    assert pf.cash - cash0 == pytest.approx(30.0, abs=TOL)
+    assert sum(e.tax for e in events) == pytest.approx(0.312 * 30.0, abs=TOL)
+    # a further partial close of the remaining 3 @150 average: 2 sold @100 loses 100
+    f = _fill(Side.SELL, 2.0, 100.0, t, _SYM)
+    pf.apply_fill(f)
+    events += m.on_fill(f, lots, inst)
+    assert sum(e.taxable_amount for e in events) == pytest.approx(30.0 - 100.0, abs=TOL)

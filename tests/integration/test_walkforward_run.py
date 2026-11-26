@@ -19,6 +19,7 @@ from bt.research.walkforward import SELECTION_METRIC, run_walkforward, select_be
 from bt.runs.config import RunConfig, load_config
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+from tests.support.perp_research import build_perp_research_catalog
 
 BASE = [
     "run.strategy=ma_cross",
@@ -111,3 +112,22 @@ def test_workers_parity(tmp_path: Path) -> None:
     assert a.run_dir is not None
     assert b.run_dir is not None
     assert files(a.run_dir) == files(b.run_dir)
+
+
+def test_walkforward_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
+    data = build_perp_research_catalog(tmp_path / "data")
+    perp = load_config(
+        None, [*BASE, "universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+    )
+    r = run_walkforward(
+        perp,
+        ParamGrid(axes=(("fast", (5, 8)), ("slow", (20, 30)))),
+        data_dir=data,
+        research_dir=tmp_path / "research",
+        train_months=6,
+        test_months=2,
+    )
+    assert len(r.folds) == 3
+    assert r.run_dir is not None
+    assert r.stats_after_tax.total_return <= r.stats_pre_tax.total_return + 1e-12
+    assert "  tax: " in (r.run_dir / "report.txt").read_text()

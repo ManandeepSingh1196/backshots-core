@@ -232,6 +232,21 @@ class IndiaVdaConfig(BaseModel):
     fees_deductible: _Bool = False
 
 
+class IndiaSpecBusinessConfig(BaseModel):
+    """India speculative-business tax, a sensitivity model (a contested reading, never a
+    default). Invariants: frozen; rate, cess, tds_rate in [0, 1); carry_forward_years >= 0.
+
+    Spot is taxed as india_vda (tds_rate is spot only); perp P&L is netted per fiscal year."""
+
+    model_config = _MODEL
+
+    model: Literal["india_spec_business"] = "india_spec_business"
+    rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.30
+    cess: Annotated[_Num, Field(ge=0, lt=1)] = 0.04
+    tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.01
+    carry_forward_years: Annotated[int, Field(ge=0, strict=True)] = 4
+
+
 class PluginTaxConfig(BaseModel):
     """A user tax model built by a factory. Invariants: frozen; target is
     `package.module:factory` (TAX_TARGET_PATTERN); params are plain JSON values."""
@@ -290,9 +305,10 @@ class CostsSection(BaseModel):
 
     fees: Literal["venue"] = "venue"
     slippage: FixedBpsSlippage = FixedBpsSlippage()
-    tax: Annotated[NoTaxConfig | IndiaVdaConfig | PluginTaxConfig, Field(discriminator="model")] = (
-        NoTaxConfig()
-    )
+    tax: Annotated[
+        NoTaxConfig | IndiaVdaConfig | IndiaSpecBusinessConfig | PluginTaxConfig,
+        Field(discriminator="model"),
+    ] = NoTaxConfig()
     ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = NoRampConfig()
 
 
@@ -515,7 +531,8 @@ class RunConfig(BaseModel):
         has_perp = any(m == "perp" for m, _ in universe_symbols(self))
         if has_perp and tax.model == "india_vda" and not tax.perp_taxed_as_vda:
             raise ConfigError(
-                "perp_taxed_as_vda = false is not modelled by india_vda; use a tax plugin"
+                "perp_taxed_as_vda = false is not modelled by india_vda; "
+                "use india_spec_business or a tax plugin"
             )
         return self
 

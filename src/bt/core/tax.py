@@ -30,13 +30,14 @@ class TaxEvent:
     """One tax cash movement.
 
     Invariants: ts is UTC; taxable_amount and tax are finite. `tax` is cash out of `cash`
-    now: disposal and tds_withheld >= 0, tds_released < 0 (enforced by Portfolio.apply_tax,
-    not here). fy is the India fiscal year the event belongs to, or None. Hashable.
+    now: disposal, funding and tds_withheld >= 0, tds_released < 0, business_accrual of
+    either sign (enforced by Portfolio.apply_tax, not here). fy is the India fiscal year the
+    event belongs to, or None. Hashable.
     """
 
     ts: datetime
     symbol: str
-    kind: Literal["disposal", "funding", "tds_withheld", "tds_released"]
+    kind: Literal["disposal", "funding", "tds_withheld", "tds_released", "business_accrual"]
     taxable_amount: float
     tax: float
     fy: int | None = None

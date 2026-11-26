@@ -30,6 +30,7 @@ from bt.core.errors import (
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
 from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
+from bt.research.simulate import default_workers
 from bt.research.splits import ResearchAccess
 from bt.research.stress import SCENARIOS, resolve_scenario, run_stress
 from bt.research.sweep import run_sweep
@@ -56,7 +57,12 @@ _GridOpt = Annotated[Path, typer.Option("--grid", help="Parameter grid TOML.")]
 _DatasetOpt = Annotated[
     str, typer.Option("--dataset", help="Data set: design or validation (holdout is refused).")
 ]
-_WorkersOpt = Annotated[int, typer.Option("--workers", help="Worker processes (>= 1).")]
+_WorkersOpt = Annotated[
+    str,
+    typer.Option(
+        "--workers", help="Worker processes: an integer >= 1, or auto (min(cores, jobs, 8))."
+    ),
+]
 _MaxRunsOpt = Annotated[int, typer.Option("--max-runs", help="Run budget.")]
 _DataDirOpt = Annotated[Path, typer.Option("--data-dir", help="Data root directory.")]
 _RunsDirOpt = Annotated[Path, typer.Option("--runs-dir", help="Runs root directory.")]
@@ -76,9 +82,21 @@ def _access(console_fail: Callable[[BaseException], typer.Exit], dataset: str) -
     raise console_fail(ConfigError(f"--dataset must be design or validation, got {dataset!r}"))
 
 
-def _check_workers(workers: int) -> None:
-    if workers < 1:
-        raise ConfigError(f"--workers must be >= 1, got {workers}")
+def _check_workers(workers: str) -> int | None:
+    """The validated `--workers` value: None for auto, else an integer >= 1."""
+    if workers.strip().lower() == "auto":
+        return None
+    try:
+        n = int(workers)
+    except ValueError as e:
+        raise ConfigError(f"--workers must be an integer >= 1 or auto, got {workers!r}") from e
+    if n < 1:
+        raise ConfigError(f"--workers must be >= 1, got {n}")
+    return n
+
+
+def _resolve_workers(workers: int | None, n_jobs: int) -> int:
+    return default_workers(n_jobs) if workers is None else workers
 
 
 def _execute(
@@ -136,7 +154,7 @@ def sweep_cmd(
     set_values: _SetOpt = None,
     strategies: StrategiesOpt = None,
     dataset: _DatasetOpt = "design",
-    workers: _WorkersOpt = 1,
+    workers: _WorkersOpt = "auto",
     max_runs: _MaxRunsOpt = MAX_RUNS,
     data_dir: _DataDirOpt = Path("data"),
     runs_dir: _RunsDirOpt = Path("runs"),
@@ -145,7 +163,7 @@ def sweep_cmd(
     access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
 
     def command() -> tuple[str, Path | None]:
-        _check_workers(workers)
+        n_workers = _check_workers(workers)
         cfg = _load(config, set_values, strategies)
         g = _load_grid(grid, max_runs)
         result = run_sweep(
@@ -154,7 +172,7 @@ def sweep_cmd(
             data_dir=data_dir,
             research_dir=runs_dir / "research",
             access=access,
-            workers=workers,
+            workers=_resolve_workers(n_workers, g.size),
             max_runs=max_runs,
         )
         return render_sweep(result), result.run_dir
@@ -170,7 +188,7 @@ def walkforward_cmd(
     dataset: _DatasetOpt = "design",
     train_months: Annotated[int, typer.Option("--train-months")] = 24,
     test_months: Annotated[int, typer.Option("--test-months")] = 6,
-    workers: _WorkersOpt = 1,
+    workers: _WorkersOpt = "auto",
     max_runs: _MaxRunsOpt = MAX_RUNS,
     data_dir: _DataDirOpt = Path("data"),
     runs_dir: _RunsDirOpt = Path("runs"),
@@ -179,7 +197,7 @@ def walkforward_cmd(
     access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
 
     def command() -> tuple[str, Path | None]:
-        _check_workers(workers)
+        n_workers = _check_workers(workers)
         cfg = _load(config, set_values, strategies)
         g = _load_grid(grid, max_runs)
         result = run_walkforward(
@@ -190,7 +208,7 @@ def walkforward_cmd(
             access=access,
             train_months=train_months,
             test_months=test_months,
-            workers=workers,
+            workers=_resolve_workers(n_workers, g.size),
             max_runs=max_runs,
         )
         return render_walkforward(result), result.run_dir
@@ -206,7 +224,7 @@ def stress_cmd(
     set_values: _SetOpt = None,
     dataset: _DatasetOpt = "design",
     strategies: StrategiesOpt = None,
-    workers: _WorkersOpt = 1,
+    workers: _WorkersOpt = "auto",
     data_dir: _DataDirOpt = Path("data"),
     runs_dir: _RunsDirOpt = Path("runs"),
 ) -> None:
@@ -214,7 +232,7 @@ def stress_cmd(
     access = _access(lambda e: _fail(_console(), e, _EXIT_USAGE), dataset)
 
     def command() -> tuple[str, Path | None]:
-        _check_workers(workers)
+        n_workers = _check_workers(workers)
         stored = read_run(resolve_run_ref(runs_dir, run)).config
         cfg = with_strategies(_override(stored, set_values), strategies)
         tf = cfg.run.timeframe
@@ -226,7 +244,7 @@ def stress_cmd(
                 data_dir=data_dir,
                 research_dir=runs_dir / "research",
                 access=access,
-                workers=workers,
+                workers=_resolve_workers(n_workers, len(chosen)),
             )
         except ConfigError as e:
             if "set data.source" in str(e):
@@ -267,7 +285,7 @@ def gate_cmd(
     test_months: Annotated[
         int | None, typer.Option("--test-months", help="Overrides research.walk.test_months.")
     ] = None,
-    workers: _WorkersOpt = 1,
+    workers: _WorkersOpt = "auto",
     max_runs: _MaxRunsOpt = MAX_RUNS,
     data_dir: _DataDirOpt = Path("data"),
     runs_dir: _RunsDirOpt = Path("runs"),
@@ -284,7 +302,7 @@ def gate_cmd(
     access = _access(usage, dataset)
 
     def command() -> tuple[str, Path | None]:
-        _check_workers(workers)
+        n_workers = _check_workers(workers)
         cfg = _load(config, set_values, strategies)
         base = gate_plan(cfg)
         plan = GatePlan(
@@ -303,7 +321,7 @@ def gate_cmd(
             thresholds=gate_thresholds(cfg),
             data_dir=data_dir,
             research_dir=runs_dir / "research",
-            workers=workers,
+            workers=_resolve_workers(n_workers, g.size),
             max_runs=max_runs,
         )
         return render_gate(result), result.run_dir

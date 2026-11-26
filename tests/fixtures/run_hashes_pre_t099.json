@@ -1,0 +1,34 @@
+{
+  "1d": {
+    "config.toml": "e9b5761e3061c3a3bcf3c3cc520e15c25cd0ee15f354126d77be8dd845ddb578",
+    "equity.parquet": "ddedcdda004e8f21e2c015e902afcda188b8e61cea2f3e2476c0b923a975afa0",
+    "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
+    "metrics.json": "88a052df9e8c63b8e14718e5338b31edf1e98209a68496d9b4e63326916eff8d",
+    "orders.parquet": "bfb9b333cf0ebc93d5d294d99499b17c92a1f07ad839f4f0159f589397a0cd65",
+    "trades.parquet": "f49a757c8dc03889e0ca99d762beae05ed0082b4760fae44a5606742dd53297b"
+  },
+  "4h": {
+    "config.toml": "3830d7a4a104061e77a396b9ccfaab8b27016c5eef8d80b31a3fd9450199dbaf",
+    "equity.parquet": "2e5b6fabe88f813c1a9db9950716d26b571586947de6c17ba4ab6f6570c5ab32",
+    "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
+    "metrics.json": "9536bb79c602c3bd01c50bb07c2baa009ae817e13f6ad4cf1d26d2ef395569e9",
+    "orders.parquet": "28f09ec73d861d9024ea477f6ea84b3e49270df62536be118c5bd4cdc1c79d70",
+    "trades.parquet": "84a965528c836f145a4e1fd84883378765be954a50902af91982b51ceb11d96e"
+  },
+  "5m": {
+    "config.toml": "25168b64ec2637c86acab70ae04bdf09dc6e4f8f3193e42269cbae601442c838",
+    "equity.parquet": "b3449a18dd10a2127f1973a717508766dd330d6141f3c87bc23877458949e08f",
+    "messages.parquet": "392457c7c50656e2a6ac84bac575019b63d5e58fc09192c9c18e9d0be0eb640c",
+    "metrics.json": "00a103e8fd6c3dbe70b90a4777600b011f69f02667b72b7540290db2b31c1c1e",
+    "orders.parquet": "dc8094c84163b2a7a73efa2cee245d3b8a910791ad0fe1d8059654aefe03b2cc",
+    "trades.parquet": "125a851262dec7828a65139fd398cf32d8e3ac762ecf74e6cba13aa4ed47e559"
+  },
+  "perp_1h": {
+    "config.toml": "b9ecd8e553c20073800c82a3b4e230355e1a4e4215b9a55dc4dcc38ffbea9a28",
+    "equity.parquet": "b3e7a770f637be7ce51e4028256da2166d90abce055dd75f45b0d14f5751a9ba",
+    "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
+    "metrics.json": "594982338e9c05b4cec695b6d6c388b1e2b3e0e03ff8072224e4641fd6e2c812",
+    "orders.parquet": "0dd7b95eb3a20fddf42ed96285dc08782ec63ab93df3d53e67828f42fc10ab37",
+    "trades.parquet": "9992afc0b4a781afef4910c85527915591d108fdd774631552a043ddbd2fc855"
+  }
+}

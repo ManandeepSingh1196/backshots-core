@@ -596,3 +596,22 @@ def test_report_values_are_quote_values_times_fx() -> None:
     )
     assert inr["cost_total_report"] == pytest.approx(85.0 * inr["cost_total_usdt"], abs=1e-9)
     assert inr["initial_equity_report"] == pytest.approx(85_000.0, abs=1e-9)
+
+
+def test_zoneinfo_utc_stamps_match_plain_utc() -> None:
+    from zoneinfo import ZoneInfo
+
+    base = datetime(2024, 1, 1, tzinfo=UTC)
+    plain = [base + timedelta(days=i) for i in range(5)]
+    zoned = [t.astimezone(ZoneInfo("UTC")) for t in plain]
+    eq = [100.0, 101.0, 99.0, 102.0, 103.0]
+    assert curve_stats(zoned, eq, "1d") == curve_stats(plain, eq, "1d")
+    assert daily_points(zoned, "1d") == daily_points(plain, "1d")
+
+
+def test_non_utc_stamps_are_still_rejected() -> None:
+    from zoneinfo import ZoneInfo
+
+    ts = [datetime(2024, 1, 1 + i, tzinfo=ZoneInfo("Asia/Kolkata")) for i in range(3)]
+    with pytest.raises(InvariantError):
+        curve_stats(ts, [100.0, 101.0, 102.0], "1d")

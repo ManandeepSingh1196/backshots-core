@@ -20,6 +20,7 @@ from bt.runs.fingerprint import canonical_json
 from bt.strategy import registry
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
+from tests.support.perp_research import build_perp_research_catalog
 
 BASE = [
     "run.strategy=ma_cross",
@@ -170,3 +171,22 @@ def test_sweep_workers_run_user_strategy(tmp_path: Path, monkeypatch: pytest.Mon
     r = run_sweep(cfg, grid, data_dir=CROSSCHECK_DIR, research_dir=tmp_path / "r", workers=2)
     assert len(r.results) == 2
     assert [x.config.params["fast"] for x in r.results] == [5, 8]
+
+
+def test_sweep_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
+    data = build_perp_research_catalog(tmp_path / "data")
+    perp = load_config(
+        None, [*BASE, "universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+    )
+    r = run_sweep(perp, GRID, data_dir=data, research_dir=tmp_path / "research")
+    assert [x.config.universe.kind for x in r.results] == ["perp"] * 4
+    for x in r.results:
+        assert x.metrics["maint_margin_rate"] == pytest.approx(0.025, abs=1e-12)
+        assert x.metrics["missing_funding"] == 0.0
+        assert x.metrics["cost_funding_usdt"] != 0.0
+    # tax on: after-tax equity never above pre-tax, and it differs where tax was paid
+    assert any(x.metrics["cost_tax_usdt"] > 0 for x in r.results)
+    for x in r.results:
+        assert x.equity_after_tax[-1] <= x.equity_pre_tax[-1] + 1e-9
+    assert r.run_dir is not None
+    assert "  tax: " in (r.run_dir / "report.txt").read_text()

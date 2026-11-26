@@ -1,4 +1,4 @@
-"""In-memory spot simulation with stress scenarios."""
+"""In-memory simulation (spot or perp) with stress scenarios."""
 
 import math
 import multiprocessing
@@ -21,6 +21,7 @@ from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import ParquetFeed
 from bt.data.validate import Timeframe
 from bt.engine.backtest import (
+    _check_perp_margin,  # pyright: ignore[reportPrivateUsage]
     _engine_pass,  # pyright: ignore[reportPrivateUsage]
     _fresh_tax_parts,  # pyright: ignore[reportPrivateUsage]
     _fy_metrics,  # pyright: ignore[reportPrivateUsage]
@@ -32,7 +33,7 @@ from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
 from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.runs.config import RunConfig, resolve_config
-from bt.runs.fingerprint import window_coverage
+from bt.runs.fingerprint import funding_gaps, window_coverage
 from bt.runs.frames import equity_frame
 from bt.strategy.base import Strategy
 from bt.strategy.registry import build_params, get_strategy
@@ -55,6 +56,7 @@ class StressScenario:
 
 
 BASELINE: Final = StressScenario("baseline")
+_MAX_AUTO_WORKERS: Final = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,8 +131,7 @@ def _bench_bars(catalog: Catalog, cfg: RunConfig, bench: Instrument | None) -> p
     if bench is None:
         return None
     start, end = _window(cfg)
-    bars = catalog.read_klines("spot", cfg.run.timeframe, BENCHMARK_SYMBOL)
-    bars = bars.filter((pl.col("ts") >= start) & (pl.col("ts") < end))
+    bars = catalog.read_klines("spot", cfg.run.timeframe, BENCHMARK_SYMBOL, start=start, end=end)
     return bars if bars.height > 0 else None
 
 
@@ -195,17 +196,20 @@ def simulate(
     access: ResearchAccess = "design",
     scenario: StressScenario = BASELINE,
 ) -> SimResult:
-    """Run one spot backtest in memory under `scenario`; writes nothing, reads no clock."""
+    """Run one backtest (spot or perp) in memory under `scenario`; no files, no clock."""
     check_research_access(
         config.run.start, config.run.end, access, splits=Splits.from_config(config)
     )
     cfg = resolve_config(config)
-    if cfg.universe.kind == "perp":
-        raise ResearchError("simulate runs spot only; perps need the parked tickets T048-T050")
+    # A plugin without on_liquidation on a perp run is refused before any data is read.
+    parts = _fresh_tax_parts(cfg)
     _check_scenario(scenario)
 
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
+    perp = cfg.universe.kind == "perp"
+    if perp:
+        _check_perp_margin(insts, cfg.engine.perp_leverage)
     market, tf = cfg.universe.kind, cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
@@ -245,7 +249,6 @@ def simulate(
             scenario.extra_delay_bars,
         )
 
-    parts = _fresh_tax_parts(cfg)
     # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
     pre_tax = None if parts is None else one_pass(None)
     result = one_pass(parts)
@@ -273,6 +276,11 @@ def simulate(
             raise DataError(f"benchmark {BENCHMARK_SYMBOL}: {exc}") from exc
     cov = window_coverage(catalog, insts, market, tf, start, end)
     metrics["missing_bars"] = float(sum(c.missing for c in cov))
+    if perp:
+        metrics["missing_funding"] = float(
+            sum(n for _, n in funding_gaps(catalog, insts, start, end))
+        )
+        metrics["maint_margin_rate"] = max(i.maint_margin_rate for i in insts)
 
     return SimResult(
         config=cfg,
@@ -290,18 +298,30 @@ def _run_job(data_dir: Path, job: SimJob) -> SimResult:
     return simulate(job.config, data_dir=data_dir, access=job.access, scenario=job.scenario)
 
 
+def default_workers(n_jobs: int) -> int:
+    """Worker count for `n_jobs` jobs: min(cpu count, n_jobs, 8), at least 1."""
+    return max(1, min(os.cpu_count() or 1, n_jobs, _MAX_AUTO_WORKERS))
+
+
 def run_jobs(
-    jobs: Sequence[SimJob], *, data_dir: Path = Path("data"), workers: int = 1
+    jobs: Sequence[SimJob], *, data_dir: Path = Path("data"), workers: int | None = None
 ) -> list[SimResult]:
-    """Run jobs and return results in job order; workers > 1 uses a spawn process pool."""
+    """Run jobs and return results in job order; the results do not depend on `workers`.
+
+    workers=None means default_workers(len(jobs)). More than one effective worker (never more
+    than there are jobs) uses a spawn process pool; otherwise the jobs run in this process.
+    """
     cpus = os.cpu_count() or 1
-    if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= cpus:  # pyright: ignore[reportUnnecessaryIsInstance]
+    if workers is None:
+        workers = default_workers(len(jobs))
+    elif isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= cpus:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigError(f"workers must be an int in [1, {cpus}], got {workers!r}")
     worker = partial(_run_job, data_dir)
-    if workers == 1:
+    pool_size = min(workers, len(jobs))
+    if pool_size <= 1:
         return [worker(j) for j in jobs]
     ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as executor:
+    with ProcessPoolExecutor(max_workers=pool_size, mp_context=ctx) as executor:
         return list(executor.map(worker, jobs))
 
 

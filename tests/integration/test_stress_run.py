@@ -19,6 +19,7 @@ from tests.golden.test_golden_run import golden_config
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
+from tests.support.perp_research import build_perp_research_catalog
 
 TOL = 1e-9
 ACCESS: Final = "validation"  # the golden fixture is synthetic data dated 2024
@@ -157,3 +158,36 @@ def test_stress_folds_counts_killed_and_liquidated(monkeypatch: pytest.MonkeyPat
     assert out.n_killed == 1
     assert out.n_liquidated == 1
     assert out.n_runs == 2
+
+
+def test_stress_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
+    data = build_perp_research_catalog(tmp_path / "data")
+    perp = load_config(
+        None,
+        [
+            "run.strategy=ma_cross",
+            f'run.strategies=["{EXAMPLES_SOURCE}"]',
+            "run.start=2023-01-01",
+            "run.end=2023-12-31",
+            'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+            "universe.kind=perp",
+            "engine.perp_leverage=2",
+            "costs.slippage.model=fixed_bps",
+            "costs.slippage.bps=5",
+            "costs.tax.model=india_vda",
+            "params.fast=5",
+            "params.slow=20",
+        ],
+    )
+    r = run_stress(perp, data_dir=data, research_dir=tmp_path / "research")
+    by = {x.scenario: x for x in r.results}
+    assert list(by) == ["baseline", *(s.name for s in SCENARIOS)]
+    base = by["baseline"].metrics
+    assert base["cost_tax_usdt"] > 0
+    # doubled fees shrink the bought size a little, so the fee bill is not exactly 2x
+    assert by["fees_2x"].metrics["cost_fees_usdt"] > 1.9 * base["cost_fees_usdt"]
+    for x in r.results:
+        assert x.equity_after_tax[-1] <= x.equity_pre_tax[-1] + 1e-9
+        assert x.metrics["maint_margin_rate"] == pytest.approx(0.025, abs=1e-12)
+    assert r.run_dir is not None
+    assert (r.run_dir / "report.txt").is_file()

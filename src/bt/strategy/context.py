@@ -73,6 +73,11 @@ class Context(Protocol):
     def log(self, msg: str, **fields: object) -> None: ...
 
 
+def _freeze(a: np.ndarray) -> np.ndarray:
+    a.flags.writeable = False
+    return a
+
+
 def _frozen_copy(x: object, dtype: str | type[np.float64]) -> np.ndarray:
     arr = np.array(x, dtype=dtype, copy=True)
     arr.flags.writeable = False
@@ -84,6 +89,47 @@ def _plain(value: object) -> object:
     if isinstance(value, np.generic):
         return cast("object", value.item())
     return value
+
+
+_TS_DTYPE = np.dtype("datetime64[us]")
+_F64 = np.dtype(np.float64)
+
+
+class ValidatedHistory:
+    """Marker base for a HistoryView whose producer guarantees the BarHistory invariants.
+
+    Only a source that has itself checked that ts is strictly increasing and free of NaT (the
+    backtest feed does, once, at construction) may subclass this. StepContext then skips the
+    order and NaT scans and checks only the newest ts against `now`; every other source gets
+    the full BarHistory checks and a scan of all ts. Subclasses hold 1-D, equal-length,
+    read-only arrays: ts datetime64[us], the rest float64.
+    """
+
+    __slots__ = ("close", "high", "low", "open", "ts", "volume")
+
+    ts: np.ndarray
+    open: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    volume: np.ndarray
+
+
+def _copy_trusted(arrays: tuple[np.ndarray, ...]) -> "BarHistory | None":
+    """A BarHistory over fresh read-only copies of a ValidatedHistory's `arrays`, or None when
+    their shapes or dtypes do not fit (the full path then checks and converts them).
+
+    Copies like BarHistory.__post_init__ does but skips the order and NaT scans."""
+    ts = arrays[0]
+    n = ts.shape[0] if ts.ndim == 1 else -1
+    if n < 0 or ts.dtype != _TS_DTYPE:
+        return None
+    for a in arrays[1:]:
+        if a.ndim != 1 or a.shape[0] != n or a.dtype != _F64:
+            return None
+    bh = BarHistory.__new__(BarHistory)
+    bh.ts, bh.open, bh.high, bh.low, bh.close, bh.volume = [_freeze(a.copy()) for a in arrays]
+    return bh
 
 
 @dataclass(slots=True, eq=False)
@@ -129,7 +175,12 @@ class BarHistory:
 
 
 class HistorySource(Protocol):
-    """What StepContext reads history from; DataFeed satisfies it."""
+    """What StepContext reads history from; DataFeed satisfies it.
+
+    history() returns arrays that are read-only with ts strictly increasing and free of NaT,
+    none after `end`. StepContext re-checks all of that unless the result is a ValidatedHistory,
+    which promises the order and NaT rules itself.
+    """
 
     def history(self, symbol: str, end: datetime, n: int) -> HistoryView: ...
 
@@ -147,7 +198,8 @@ class StepContext:
     """The engine's Context implementation; one instance per step.
 
     Invariants: `now` is UTC and fixed at construction; every history read is bounded by
-    `now` and re-checked here (LookAheadError on any later ts); history arrays handed out are
+    `now` and re-checked here (LookAheadError on any later ts: the newest one for a
+    ValidatedHistory, every one for any other source); history arrays handed out are
     fresh, owned, read-only copies; no method takes a timestamp or reads the clock.
     """
 
@@ -227,20 +279,32 @@ class StepContext:
         raw = self._source.history(symbol, self._now, n)
         # Read each field exactly once: every later check runs on these locals.
         fields = (raw.ts, raw.open, raw.high, raw.low, raw.close, raw.volume)
-        arrays = tuple(np.asarray(f) for f in fields)
-        if any(bool(a.flags.writeable) for a in arrays):
-            raise EngineError(f"history({symbol!r}) returned a writeable array")
+        arrays = tuple([f if type(f) is np.ndarray else np.asarray(f) for f in fields])
+        for a in arrays:
+            if a.flags.writeable:
+                raise EngineError(f"history({symbol!r}) returned a writeable array")
         raw_ts = arrays[0]
-        if not np.issubdtype(raw_ts.dtype, np.datetime64):
-            raise EngineError(f"history({symbol!r}) ts dtype {raw_ts.dtype} is not datetime64")
-        if not np.array_equal(raw_ts.astype("datetime64[us]").astype(raw_ts.dtype), raw_ts):
-            raise EngineError(f"history({symbol!r}) ts loses precision at microsecond resolution")
-        bh = BarHistory(*arrays)
+        if raw_ts.dtype != _TS_DTYPE:
+            if not np.issubdtype(raw_ts.dtype, np.datetime64):
+                raise EngineError(f"history({symbol!r}) ts dtype {raw_ts.dtype} is not datetime64")
+            if not np.array_equal(raw_ts.astype("datetime64[us]").astype(raw_ts.dtype), raw_ts):
+                raise EngineError(
+                    f"history({symbol!r}) ts loses precision at microsecond resolution"
+                )
         now64 = np.datetime64(self._now.replace(tzinfo=None), "us")
-        if len(bh) and bool((bh.ts > now64).any()):
-            raise LookAheadError(
-                f"history({symbol!r}) returned ts after now={self._now.isoformat()}"
-            )
+        bh = _copy_trusted(arrays) if isinstance(raw, ValidatedHistory) else None
+        if bh is None:
+            bh = BarHistory(*arrays)
+            if len(bh) and bool((bh.ts > now64).any()):
+                raise LookAheadError(
+                    f"history({symbol!r}) returned ts after now={self._now.isoformat()}"
+                )
+        else:
+            # A ValidatedHistory is strictly increasing with no NaT, so the last ts bounds all.
+            if len(bh) and bh.ts[-1] > now64:
+                raise LookAheadError(
+                    f"history({symbol!r}) returned ts after now={self._now.isoformat()}"
+                )
         if len(bh) > n:
             raise EngineError(f"history({symbol!r}) returned {len(bh)} rows for n={n}")
         return bh

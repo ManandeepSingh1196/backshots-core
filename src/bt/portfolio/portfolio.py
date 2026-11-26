@@ -267,7 +267,7 @@ class Portfolio:
                 raise PortfolioError(
                     f"apply_tax: release {-tax!r} exceeds tds_held {self._tds_held!r}"
                 )
-        elif tax < 0:
+        elif tax < 0 and event.kind != "business_accrual":  # an accrual may release tax
             raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
         new_cash = self._cash - tax
         if new_cash < -_CASH_ABS_TOL:

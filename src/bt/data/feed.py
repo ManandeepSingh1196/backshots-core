@@ -14,7 +14,7 @@ from bt.core.errors import DataError, InvariantError, LookAheadError, TimezoneEr
 from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
 from bt.data.catalog import Catalog
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
-from bt.strategy.context import BarHistory, HistoryView
+from bt.strategy.context import HistoryView, ValidatedHistory
 
 
 class DataFeed(Protocol):
@@ -26,13 +26,38 @@ class DataFeed(Protocol):
         """Backtest: whole window; live: latest closed step."""
         ...
 
-    def history(self, symbol: str, end: datetime, n: int) -> HistoryView: ...
+    def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
+        """Read-only arrays, ts strictly increasing, no NaT, none after `end`."""
+        ...
 
     def funding_history(self, symbol: str, end: datetime, n: int) -> Sequence[FundingEvent]: ...
 
     def trailing_funding(self) -> Sequence[FundingEvent]:
         """Events inside the last bar, (L, L + delta]; LookAheadError until steps() is consumed."""
         ...
+
+
+class _History(ValidatedHistory):
+    """A history() result: read-only views of one slice of a series.
+
+    The series arrays are read-only and validated once at construction (no NaT, strictly
+    increasing ts, equal lengths), so the slices are too. Callers must treat them as
+    read-only: flipping the flag on the base array would let feed storage change. Strategies
+    never see these views; StepContext copies them first.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, s: "_Series", lo: int, hi: int) -> None:
+        self.ts = s.ts[lo:hi]
+        self.open = s.open[lo:hi]
+        self.high = s.high[lo:hi]
+        self.low = s.low[lo:hi]
+        self.close = s.close[lo:hi]
+        self.volume = s.volume[lo:hi]
+
+    def __len__(self) -> int:
+        return int(self.ts.shape[0])
 
 
 class _Series:
@@ -47,6 +72,15 @@ class _Series:
         self.low = df["low"].to_numpy().astype(np.float64)
         self.close = df["close"].to_numpy().astype(np.float64)
         self.volume = df["volume"].to_numpy().astype(np.float64)
+        n = len(self.ts)
+        if np.isnat(self.ts).any() or (
+            n > 1 and not bool((np.diff(self.ts) > np.timedelta64(0, "us")).all())
+        ):
+            raise DataError("kline ts must be strictly increasing and free of NaT")
+        if not all(len(a) == n for a in (self.open, self.high, self.low, self.close, self.volume)):
+            raise DataError("kline columns have unequal lengths")
+        for a in (self.ts, self.open, self.high, self.low, self.close, self.volume):
+            a.flags.writeable = False
 
 
 class ParquetFeed:
@@ -56,9 +90,9 @@ class ParquetFeed:
     funding events are kept only up to end (those past the last step go to trailing_funding());
     steps() can be iterated once; history() and funding_history() raise LookAheadError unless
     `end` is strictly before both the next undelivered step and the last delivered step plus one
-    bar (no limit once exhausted), and return fresh copies, never views of feed storage; funding
-    ts are floored to the minute; trailing_funding() raises LookAheadError until steps() has been
-    fully consumed; the step sequence is deterministic.
+    bar (no limit once exhausted), and return read-only views of read-only feed storage (ts
+    strictly increasing, no NaT); funding ts are floored to the minute; trailing_funding() raises
+    LookAheadError until steps() has been fully consumed; the step sequence is deterministic.
     """
 
     def __init__(
@@ -93,7 +127,14 @@ class ParquetFeed:
         raw_funding: dict[str, tuple[FundingEvent, ...]] = {}
         window_bars: dict[str, dict[datetime, Bar]] = {}
         for inst in self._instruments:
-            df = catalog.read_klines(inst.kind.value, timeframe, inst.venue_symbol)
+            df = catalog.read_klines(
+                inst.kind.value,
+                timeframe,
+                inst.venue_symbol,
+                start=start,
+                end=end,
+                warmup_bars=warmup_bars,
+            )
             kept, window = self._load_bars(inst, df, start, end, warmup_bars)
             self._series[inst.symbol] = _Series(kept)
             window_bars[inst.symbol] = window
@@ -130,6 +171,12 @@ class ParquetFeed:
         self._last_delivered: datetime | None = None
         self._consumed = False
         self._started = False
+        # One-entry memo: history() is called several times per step with the same `end`
+        # object; the validated UTC value and its datetime64 form are reused, the look-ahead
+        # limit is still checked on every call.
+        self._memo_in: datetime | None = None
+        self._memo_end: datetime | None = None
+        self._memo_end64 = np.datetime64(0, "us")
 
     @staticmethod
     def _load_bars(
@@ -141,25 +188,24 @@ class ParquetFeed:
         first = max(0, lo - warmup)
         kept = df.slice(first, hi - first)
         window: dict[datetime, Bar] = {}
-        for i in range(first, hi):
-            row = df.row(i, named=True)
+        rows = zip(
+            ts_list[first:hi],
+            df["open"][first:hi].to_list(),
+            df["high"][first:hi].to_list(),
+            df["low"][first:hi].to_list(),
+            df["close"][first:hi].to_list(),
+            df["volume"][first:hi].to_list(),
+            df["quote_volume"][first:hi].to_list(),
+            strict=True,
+        )
+        symbol = inst.symbol
+        for ts, o, h, lo_, c, v, qv in rows:
             try:
-                bar = Bar(
-                    inst.symbol,
-                    ts_list[i],
-                    row["open"],
-                    row["high"],
-                    row["low"],
-                    row["close"],
-                    row["volume"],
-                    row["quote_volume"],
-                )
+                bar = Bar(symbol, ts, o, h, lo_, c, v, qv)
             except (InvariantError, TimezoneError) as exc:
-                raise DataError(
-                    f"bad bar for {inst.symbol} at {ts_list[i].isoformat()}: {exc}"
-                ) from exc
-            if i >= lo:
-                window[ts_list[i]] = bar
+                raise DataError(f"bad bar for {symbol} at {ts.isoformat()}: {exc}") from exc
+            if ts >= start:
+                window[ts] = bar
         return kept, window
 
     @staticmethod
@@ -195,6 +241,7 @@ class ParquetFeed:
             (ev for evs in self._funding.values() for ev in evs), key=lambda e: (e.ts, e.symbol)
         )
         steps: list[Step] = []
+        symbols = sorted(window_bars)
         cursor = 0
         prev: datetime | None = None
         for ts in step_ts:
@@ -204,7 +251,7 @@ class ParquetFeed:
                 cursor += 1
                 if (ev.ts > prev) if prev is not None else (ev.ts >= start):
                     chunk.append(ev)
-            bars = {s: window_bars[s][ts] for s in sorted(window_bars) if ts in window_bars[s]}
+            bars = {s: window_bars[s][ts] for s in symbols if ts in window_bars[s]}
             steps.append(Step(ts, bars, chunk))
             prev = ts
         return tuple(steps)
@@ -230,14 +277,23 @@ class ParquetFeed:
             raise LookAheadError("trailing_funding: steps() is not fully consumed")
         return self._trailing
 
-    def _check(self, kind: str, symbol: str, end: datetime, n: int) -> datetime:
+    def _check(
+        self, kind: str, symbol: str, end: datetime, n: int
+    ) -> tuple[datetime, np.datetime64]:
         if not isinstance(symbol, str) or symbol not in self._series:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise DataError(f"{kind}: unknown symbol {symbol!r}")
         if isinstance(n, bool) or not isinstance(n, int):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise DataError(f"{kind}: n must be an int, got {type(n).__name__}")
         if n < 0:
             raise DataError(f"{kind}: n must be >= 0, got {n}")
-        end = ensure_utc(end, "end")
+        if end is self._memo_in and self._memo_end is not None:
+            end64 = self._memo_end64
+            end = self._memo_end
+        else:
+            raw_end = end
+            end = ensure_utc(end, "end")
+            end64 = np.datetime64(end.replace(tzinfo=None), "us")
+            self._memo_in, self._memo_end, self._memo_end64 = raw_end, end, end64
         limit = self._next_ts
         if limit is not None and self._last_delivered is not None:
             limit = min(limit, self._last_delivered + self._delta)
@@ -246,20 +302,18 @@ class ParquetFeed:
                 f"{kind}({symbol!r}): end {end.isoformat()} is not before the "
                 f"limit {limit.isoformat()}"
             )
-        return end
+        return end, end64
 
     def history(self, symbol: str, end: datetime, n: int) -> HistoryView:
-        end = self._check("history", symbol, end, n)
+        _, end64 = self._check("history", symbol, end, n)
         s = self._series[symbol]
-        hi = int(np.searchsorted(s.ts, np.datetime64(end.replace(tzinfo=None), "us"), "right"))
+        hi = int(np.searchsorted(s.ts, end64, "right"))
         lo = max(0, hi - n)
-        return BarHistory(
-            s.ts[lo:hi], s.open[lo:hi], s.high[lo:hi], s.low[lo:hi], s.close[lo:hi], s.volume[lo:hi]
-        )
+        return _History(s, lo, hi)
 
     def funding_history(self, symbol: str, end: datetime, n: int) -> Sequence[FundingEvent]:
-        end = self._check("funding_history", symbol, end, n)
+        _, end64 = self._check("funding_history", symbol, end, n)
         ts = self._funding_ts[symbol]
-        hi = int(np.searchsorted(ts, np.datetime64(end.replace(tzinfo=None), "us"), "right"))
+        hi = int(np.searchsorted(ts, end64, "right"))
         lo = max(0, hi - n)
         return self._funding[symbol][lo:hi]

@@ -165,9 +165,13 @@ def _header(
     if config.engine.max_drawdown_kill == "off":
         out.append("Drawdown kill switch: off (set engine.max_drawdown_kill to enable)")
     tax = cost.tax
-    out += _wrap(
-        f"tax: {tax.model} {tax.target}" if tax.model == "plugin" else f"tax: {tax.model}", width
-    )
+    if tax.model == "plugin":
+        tax_line = f"tax: {tax.model} {tax.target}"
+    elif tax.model == "india_spec_business":
+        tax_line = f"tax: {tax.model} (sensitivity: contested reading)"
+    else:
+        tax_line = f"tax: {tax.model}"
+    out += _wrap(tax_line, width)
     if config.universe.kind == "perp":
         maint = _pct(metrics.get("maint_margin_rate", math.nan), 1)
         out += _wrap(
@@ -276,7 +280,7 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         return [*out, TAX_NOT_MODELLED]
     fx = config.run.report_fx
     cur = config.run.report_currency
-    india = config.costs.tax.model == "india_vda"
+    india = config.costs.tax.model in ("india_vda", "india_spec_business")
     by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
         hit = _FY_KEY.match(key)
@@ -291,7 +295,8 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         total = row.get("tax", math.nan)
         funding_tax = row.get("funding_tax", 0.0)
         tax_cells = f"tax {_money(total * fx, cur)}"
-        if config.universe.kind == "perp":  # disposal and funding tax on separate cells
+        split = config.universe.kind == "perp" and config.costs.tax.model != "india_spec_business"
+        if split:  # disposal and funding tax on separate cells
             tax_cells = (
                 f"disposal tax {_money((total - funding_tax) * fx, cur)}"
                 f"  funding tax {_money(funding_tax * fx, cur)}"

@@ -6,9 +6,10 @@ Everything here is pure: no clock, no I/O, no global state.
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
@@ -76,6 +77,20 @@ def drawdown_series(equity: Sequence[float]) -> list[float]:
     return out
 
 
+_ZONEINFO_UTC: Final = ZoneInfo("UTC")
+
+
+def _utc_stamps(ts: Sequence[datetime], name: str) -> list[datetime]:
+    """ensure_utc over a sequence, without the per-item call when every item is plainly UTC.
+
+    Fast path: every item is a datetime whose tzinfo is datetime.UTC or zoneinfo UTC (what
+    polars returns); the items are returned as they are, which compare, hash and subtract
+    exactly like their ensure_utc forms. Anything else goes through ensure_utc one by one."""
+    if all(type(t) is datetime and (t.tzinfo is UTC or t.tzinfo is _ZONEINFO_UTC) for t in ts):
+        return list(ts)
+    return [ensure_utc(t, name) for t in ts]
+
+
 def _validate(
     ts: Sequence[datetime], equity: Sequence[float]
 ) -> tuple[list[datetime], list[float]]:
@@ -84,7 +99,7 @@ def _validate(
     if len(equity) == 0:
         raise InvariantError("equity curve must have at least one row")
     try:
-        stamps = [ensure_utc(t, "metrics ts") for t in ts]
+        stamps = _utc_stamps(ts, "metrics ts")
     except TimezoneError as exc:
         raise InvariantError(str(exc)) from exc
     if any(b <= a for a, b in pairwise(stamps)):
@@ -104,8 +119,8 @@ def daily_points(ts: Sequence[datetime], timeframe: Timeframe) -> list[int]:
     index is kept."""
     delta = TIMEFRAME_DELTA[timeframe]
     last: dict[date, int] = {}
-    for i, t in enumerate(ts):
-        last[(ensure_utc(t, "daily_points ts") + delta - _MICROSECOND).date()] = i
+    for i, t in enumerate(_utc_stamps(ts, "daily_points ts")):
+        last[(t + delta - _MICROSECOND).date()] = i
     return sorted({0, *last.values()}) if len(ts) else []
 
 
@@ -306,12 +321,14 @@ def tax_by_fiscal_year(
 ) -> list[tuple[int | None, float, float, float]]:
     """(period, disposal tax, TDS withheld, TDS released for that period) in USDT, by period.
 
+    The first figure is disposal + funding tax + business accruals (a net of both signs).
+
     The period is the model's own label (event.fy). A release is filed under the period it
     releases from (event.fy), not the one of its ts. Events with fy None form one row, last."""
     rows: dict[int | None, list[float]] = {}
     for e in taxes:
         row = rows.setdefault(e.fy, [0.0, 0.0, 0.0])
-        if e.kind in ("disposal", "funding"):
+        if e.kind in ("disposal", "funding", "business_accrual"):
             row[0] += e.tax
         elif e.kind == "tds_withheld":
             row[1] += e.tax
@@ -340,6 +357,11 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
     fx = m["report_fx"]
     disposals = [e for e in result.taxes if e.kind == "disposal"]
     gains = math.fsum(e.taxable_amount for e in disposals if e.taxable_amount > 0)
+    business: dict[int | None, float] = {}
+    for e in result.taxes:
+        if e.kind == "business_accrual":
+            business[e.fy] = business.get(e.fy, 0.0) + e.taxable_amount
+    gains += math.fsum(v for v in business.values() if v > 0)  # a year's perp net, when positive
     m["tds_held_end_usdt"] = float(last.tds_held)
     m["tds_held_end_report"] = float(last.tds_held * fx)
     m["tax_effective_rate"] = float(m["cost_tax_usdt"] / gains) if gains > 0 else _NAN

@@ -6,8 +6,11 @@ from datetime import datetime
 from itertools import pairwise
 from typing import Final
 
-from bt.analytics.metrics import curve_stats, daily_points
-from bt.core.clock import ensure_utc
+from bt.analytics.metrics import (
+    _utc_stamps,  # pyright: ignore[reportPrivateUsage]
+    curve_stats,
+    daily_points,
+)
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.rounding import floor_to_step
 from bt.core.types import Instrument
@@ -98,8 +101,8 @@ def benchmark_metrics(
         )
     stats = curve_stats(bench_ts, bench_equity, timeframe)
     try:
-        run_stamps = [ensure_utc(t, "benchmark run ts") for t in run_ts]
-        bench_stamps = [ensure_utc(t, "benchmark ts") for t in bench_ts]
+        run_stamps = _utc_stamps(run_ts, "benchmark run ts")
+        bench_stamps = _utc_stamps(bench_ts, "benchmark ts")
     except TimezoneError as exc:
         raise InvariantError(str(exc)) from exc
     run_by_ts = {t: float(e) for t, e in zip(run_stamps, run_equity, strict=True)}

@@ -161,6 +161,19 @@ uv run bt gate        --grid grid.toml --config run.toml --dataset validation --
 - `stress` reruns a finished run with doubled fees, doubled slippage, a bar of delay, and so on.
 - `gate` combines all of these into a single pass or fail. It also adds a regime breakdown, a parameter stability check, and a deflated Sharpe that adjusts for how many variants you've tried. You can set the thresholds in `[research.gate]`.
 
+All four commands work on perp configs too, with tax on, and report the after-tax numbers. The benchmark stays BTCUSDT spot. The gate also counts liquidations.
+
+### Runtimes
+
+Research commands run their jobs in parallel by default (`--workers auto`: the smaller of your cores, the number of runs and 8). `scripts/bench_intraday.py` builds a synthetic random-walk catalog (BTCUSDT, ETHUSDT and SOLUSDT at 5m, 2019 to 2025, 736,416 bars each) and times two things. I measured these on a 12-core i5-12450H laptop (the gate used 8 workers):
+
+| What | Time |
+| --- | --- |
+| One `ma_cross` backtest, BTCUSDT 5m, 2024 | 9 s (13.9 s before the speed-up) |
+| `bt gate`, 9-point grid, 3 symbols, 5m, 2019 to 2025 | 599 s on 8 workers |
+
+The numbers are for this laptop; the benchmark prints your CPU and core count, so run it to see yours. A 1d or 1h gate is a small fraction of the 5m time.
+
 Data is split into three periods by date: a design set to experiment on, a validation set to check against now and then, and a holdout you don't touch until the end. The defaults are up to 2023, 2024–2025, and 2026 onwards, and you can change them in the config. The research commands won't run on the holdout. `bt run` only does with `--holdout`.
 
 ## Configuration
