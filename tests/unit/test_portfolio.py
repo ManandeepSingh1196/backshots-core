@@ -250,3 +250,54 @@ def test_oversell_by_a_whole_step_rejected_at_huge_qty() -> None:
     with pytest.raises(PortfolioError):
         p.apply_fill(fill("CCCUSDT", Side.SELL, 1e9 + 1.0, 1.0, 0.0))
     assert p.position("CCCUSDT").qty == 1e9
+
+
+def test_opened_at_spot_lifecycle() -> None:
+    p = mk()
+    assert p.position("AAAUSDT").opened_at is None
+    p.apply_fill(fill("AAAUSDT", Side.BUY, 4.0, 10.0, 0.0, T1))
+    assert p.position("AAAUSDT").opened_at == T1
+    p.apply_fill(fill("AAAUSDT", Side.BUY, 2.0, 11.0, 0.0, T2))  # add keeps it
+    assert p.position("AAAUSDT").opened_at == T1
+    p.apply_fill(fill("AAAUSDT", Side.SELL, 3.0, 12.0, 0.0, T3))  # partial close keeps it
+    assert p.position("AAAUSDT").opened_at == T1
+    p.apply_fill(fill("AAAUSDT", Side.SELL, 3.0, 12.0, 0.0, T4))  # flat clears it
+    assert p.position("AAAUSDT").opened_at is None
+    t5 = datetime(2024, 1, 6, tzinfo=UTC)
+    p.apply_fill(fill("AAAUSDT", Side.BUY, 1.0, 10.0, 0.0, t5))
+    assert p.position("AAAUSDT").opened_at == t5
+    assert p.positions()["AAAUSDT"].opened_at == t5
+    assert p.view().position("AAAUSDT").opened_at == t5
+    assert p.position("BBBUSDT").opened_at is None
+
+
+def test_write_off_spot_hand_computed() -> None:
+    p = mk()
+    p.apply_fill(fill("AAAUSDT", Side.BUY, 5.0, 100.0, 0.0, T1))  # cash 500, avg 100
+    p.mark(T1, {"AAAUSDT": 120.0})
+    assert p.equity == pytest.approx(1100.0, abs=1e-9)
+    lost = p.write_off("AAAUSDT", T2)
+    assert lost == pytest.approx(600.0, abs=1e-9)  # qty * last mark
+    assert p.cash == pytest.approx(500.0, abs=1e-9)  # cash untouched
+    assert p.equity == pytest.approx(500.0, abs=1e-9)  # drop = 600 = held value
+    assert p.position("AAAUSDT").qty == 0.0
+    assert p.position("AAAUSDT").opened_at is None
+    assert len(p.positions()) == 0
+    p.mark(T2, {"AAAUSDT": 120.0})
+    snap = p.snapshot()
+    assert snap.realized_pnl == pytest.approx(-500.0, abs=1e-9)  # cost basis 5 * 100
+    assert snap.equity - 1000.0 == pytest.approx(snap.realized_pnl - snap.fees_paid, abs=1e-9)
+
+
+def test_write_off_spot_errors_and_clock() -> None:
+    p = mk()
+    with pytest.raises(PortfolioError):
+        p.write_off("AAAUSDT", T1)  # flat
+    with pytest.raises(PortfolioError):
+        p.write_off("ZZZUSDT", T1)  # unknown
+    p.apply_fill(fill("AAAUSDT", Side.BUY, 1.0, 100.0, 0.0, T2))
+    with pytest.raises(PortfolioError):
+        p.write_off("AAAUSDT", T1)  # before the last event
+    assert p.position("AAAUSDT").qty == pytest.approx(1.0, abs=1e-9)  # atomic
+    with pytest.raises(TimezoneError):
+        p.write_off("AAAUSDT", datetime(2024, 1, 5))  # noqa: DTZ001

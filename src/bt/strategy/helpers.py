@@ -55,7 +55,9 @@ def spendable_cash(ctx: Context, reserved: float = 0.0, reserve: float = 0.0) ->
     `affordable_qty` then reserves the fee. `reserved` is what this bar's earlier buys already
     take (sum their `order_cost`). `reserve` is an optional safety margin against the next open
     being above the close (pass `ctx.buy_buffer` for slippage plus gap). Sale proceeds of orders
-    sent this bar are not counted: they only arrive after the fill.
+    sent this bar are not counted here (`ctx.cash` is cash now); to size a buy from a sale, add
+    `ctx.sale_credit(symbol, qty)`, which is what the engine credits the sell when it checks the
+    buy (spot; used only with `engine.same_step_proceeds`).
     """
     r = _finite("reserved", reserved)
     m = _finite("reserve", reserve)

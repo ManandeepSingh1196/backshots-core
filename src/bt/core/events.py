@@ -39,9 +39,14 @@ RejectReason = Literal[
     "insufficient_margin",
     "insufficient_margin_at_fill",
     "unsupported_order_type",
+    "symbol_delisted",
 ]
-CancelReason = Literal["ttl_expired", "end_of_data", "kill_switch", "user", "liquidation"]
-SkipReason = Literal["below_band", "zero_qty", "below_min_qty", "below_min_notional"]
+CancelReason = Literal[
+    "ttl_expired", "end_of_data", "kill_switch", "user", "liquidation", "symbol_delisted"
+]
+SkipReason = Literal[
+    "below_band", "zero_qty", "below_min_qty", "below_min_notional", "no_price_history"
+]
 
 LogValue = str | int | float | bool | None
 
@@ -85,7 +90,8 @@ class OrderRecord:
 class SkippedOrder:
     """An order the rebalancer chose not to create; it never reaches the broker.
 
-    Invariants: ts is UTC; qty finite and >= 0; ref_price finite and > 0; reason is a SkipReason.
+    Invariants: ts is UTC; qty finite and >= 0; ref_price finite and > 0 (0 only for
+    no_price_history, where there is no price yet); reason is a SkipReason.
     """
 
     ts: datetime
@@ -101,7 +107,10 @@ class SkippedOrder:
         object.__setattr__(self, "side", _coerce(Side, self.side, owner, "side", "side"))
         _finite("SkippedOrder", qty=self.qty, ref_price=self.ref_price)
         _require(self.qty >= 0, f"{owner}: qty must be >= 0")
-        _require(self.ref_price > 0, f"{owner}: ref_price must be > 0")
+        if self.reason == "no_price_history":
+            _require(self.ref_price == 0, f"{owner}: ref_price must be 0 without price history")
+        else:
+            _require(self.ref_price > 0, f"{owner}: ref_price must be > 0")
         _require(self.reason in get_args(SkipReason), f"{owner}: bad reason {self.reason!r}")
 
 
@@ -256,6 +265,36 @@ class LiquidationRecord:
         _require(self.phase in get_args(LiquidationPass), f"{owner}: bad phase {self.phase!r}")
 
 
+DelistMark = Literal["zero", "last"]
+
+
+@dataclass(frozen=True, slots=True)
+class DelistRecord:
+    """One held position that was still open when its symbol stopped trading.
+
+    Invariants: ts is UTC; all floats finite; qty != 0 (signed position at delisting);
+    last_price > 0; mark is a DelistMark; value_lost >= 0.
+    """
+
+    ts: datetime
+    symbol: str
+    qty: float
+    last_price: float
+    mark: DelistMark
+    value_lost: float
+
+    def __post_init__(self) -> None:
+        owner = f"DelistRecord {self.symbol}"
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "DelistRecord.ts"))
+        _finite(
+            "DelistRecord", qty=self.qty, last_price=self.last_price, value_lost=self.value_lost
+        )
+        _require(self.qty != 0, f"{owner}: qty must be != 0")
+        _require(self.last_price > 0, f"{owner}: last_price must be > 0")
+        _require(self.mark in get_args(DelistMark), f"{owner}: bad mark {self.mark!r}")
+        _require(self.value_lost >= 0, f"{owner}: value_lost must be >= 0")
+
+
 TransferStatus = Literal["done", "rejected"]
 _TRANSFER_REASONS: Final = ("bad_amount", "insufficient_funds")
 
@@ -308,6 +347,7 @@ class EventLog:
         self._liquidations: list[LiquidationRecord] = []
         self._taxes: list[TaxEvent] = []
         self._transfers: list[TransferRecord] = []
+        self._delistings: list[DelistRecord] = []
 
     def record_order(self, record: OrderRecord) -> None:
         self._orders.append(record)
@@ -336,6 +376,9 @@ class EventLog:
     def record_transfer(self, rec: TransferRecord) -> None:
         self._transfers.append(rec)
 
+    def record_delisting(self, rec: DelistRecord) -> None:
+        self._delistings.append(rec)
+
     def orders(self) -> tuple[OrderRecord, ...]:
         return tuple(self._orders)
 
@@ -362,3 +405,6 @@ class EventLog:
 
     def transfers(self) -> tuple[TransferRecord, ...]:
         return tuple(self._transfers)
+
+    def delistings(self) -> tuple[DelistRecord, ...]:
+        return tuple(self._delistings)

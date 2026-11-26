@@ -88,6 +88,11 @@ class FifoLotBook:
     def peek_cost(self, symbol: str, qty: float, skip_qty: float = 0.0) -> float:
         return self._walk(symbol, qty, skip_qty)[0]
 
+    def write_off(self, symbol: str) -> float:
+        """Drop every lot of `symbol` without a sale; returns the cost basis removed."""
+        lots = self._lots.pop(symbol, [])
+        return math.fsum(q * unit for q, unit, _ in lots)
+
     def remove(self, symbol: str, qty: float, price: float, ts: datetime) -> float:
         p = _check_finite("price", price)
         if p <= 0.0:

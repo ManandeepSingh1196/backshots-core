@@ -231,6 +231,7 @@ def simulate(
         cfg.engine.rebalance_band,
         cfg.engine.global_max_leverage,
         buy_buffer=bps / 10_000 + cfg.engine.gap_buffer,
+        delisted_mark=cfg.engine.delisted_mark,
     )
 
     def one_pass(p: _TaxParts | None) -> EngineResult:

@@ -226,17 +226,44 @@ def test_steps_once_checked_at_call_time(cat: Catalog) -> None:
         feed.steps()
 
 
-def test_coverage_first_step(cat: Catalog) -> None:
-    with pytest.raises(DataError, match="BBBUSDT"):
-        make(cat, start=3)
+def test_late_listing_symbol_is_allowed(cat: Catalog) -> None:
+    # Replaces test_coverage_first_step: BBB has no bar at the first step (day 3) any more.
+    feed = make(cat, start=3, warmup=0)
+    steps = list(feed.steps())
+    assert [s.ts for s in steps] == [D(3), D(4), D(5)]
+    assert sorted(steps[0].bars) == ["AAAUSDT"]
+    assert sorted(steps[1].bars) == ["AAAUSDT", "BBBUSDT"]
+    assert feed.last_bar_ts("BBBUSDT") == D(5)
 
 
-def test_coverage_last_step(tmp_path: Path) -> None:
+def test_early_delisting_symbol_is_allowed(tmp_path: Path) -> None:
+    # Replaces test_coverage_last_step ("does not cover the window"): ending early is allowed.
     c = Catalog(tmp_path)
     put(c, "spot", "AAAUSDT", klines(100.0, range(1, 7), skip=(5,)))
     put(c, "spot", "BBBUSDT", klines(20.0, range(1, 7)))
-    with pytest.raises(DataError, match="AAAUSDT does not cover the window"):
-        make(c)
+    feed = make(c)
+    steps = list(feed.steps())
+    assert steps[-1].ts == D(5)
+    assert sorted(steps[-1].bars) == ["BBBUSDT"]
+    assert feed.last_bar_ts("AAAUSDT") == D(4)
+    assert feed.last_bar_ts("BBBUSDT") == D(5)
+    with pytest.raises(DataError):
+        feed.last_bar_ts("ZZZUSDT")
+
+
+def test_history_before_first_bar_is_empty(tmp_path: Path) -> None:
+    c = Catalog(tmp_path)
+    put(c, "spot", "AAAUSDT", klines(100.0, range(1, 7)))
+    put(c, "spot", "BBBUSDT", klines(20.0, range(4, 7)))
+    feed = make(c, start=2, warmup=2)
+    it = feed.steps()
+    next(it)  # day 2
+    assert len(feed.history("BBBUSDT", D(2), 5).ts) == 0
+    next(it)  # day 3
+    assert len(feed.history("BBBUSDT", D(3), 5).ts) == 0
+    assert len(feed.history("AAAUSDT", D(3), 5).ts) == 3
+    next(it)  # day 4
+    assert len(feed.history("BBBUSDT", D(4), 5).ts) == 1
 
 
 def test_symbol_without_window_rows(tmp_path: Path) -> None:

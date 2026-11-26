@@ -29,6 +29,18 @@ _QTY_REL_TOL = QTY_REL_TOL
 _CASH_ABS_TOL = 1e-6
 
 
+def _opened_at(
+    old_qty: float, new_qty: float, opened: datetime | None, ts: datetime
+) -> datetime | None:
+    """opened_at after a fill: set when flat becomes non-flat or the sign flips, cleared when
+    flat, otherwise kept."""
+    if new_qty == 0.0:
+        return None
+    if old_qty == 0.0 or (old_qty > 0) != (new_qty > 0):
+        return ts
+    return opened
+
+
 class Portfolio:
     """Portfolio of one instrument kind: spot, or isolated-margin perps (long or short).
 
@@ -39,9 +51,11 @@ class Portfolio:
     equity == cash + sum(qty * (mark - avg_entry)). Sums run in ascending symbol order.
     On both kinds equity - initial_cash == realized + unrealized - fees_paid - funding_paid
     (funding_paid is 0 on spot; liquidation losses are inside realized; fees are never part
-    of avg_entry or posted_margin). apply_fill, mark, apply_funding and liquidate are atomic
-    (a PortfolioError leaves state unchanged); fill/mark/liquidation timestamps never go
-    backwards; funding has its own clock; no state is shared between instances.
+    of avg_entry or posted_margin). A position's opened_at is the ts of the fill that took it
+    from flat (or flipped it); it is None when flat. apply_fill, mark, apply_funding, liquidate
+    and write_off are atomic (a PortfolioError leaves state unchanged); fill, mark, liquidation
+    and write-off timestamps never go backwards; funding has its own clock; no state is shared
+    between instances.
     """
 
     def __init__(
@@ -148,6 +162,7 @@ class Portfolio:
             pos.qty * mark,
             pos.qty * (mark - pos.avg_entry),
             pos.posted_margin,
+            pos.opened_at,
         )
 
     def positions(self) -> Mapping[str, PositionView]:
@@ -196,6 +211,7 @@ class Portfolio:
                 new_avg = 0.0
         # All checks passed: mutate.
         self._cash = new_cash
+        pos.opened_at = _opened_at(pos.qty, new_qty, pos.opened_at, fill.ts)
         pos.qty = new_qty
         pos.avg_entry = new_avg
         self._realized = new_realized
@@ -242,6 +258,7 @@ class Portfolio:
                 )
         # All checks passed: mutate.
         self._cash = new_cash
+        pos.opened_at = _opened_at(held, new_qty, pos.opened_at, fill.ts)
         pos.qty = new_qty
         pos.avg_entry = new_avg
         pos.posted_margin = posted
@@ -362,8 +379,42 @@ class Portfolio:
         pos.qty = 0.0
         pos.avg_entry = 0.0
         pos.posted_margin = 0.0
+        pos.opened_at = None
         self._last_event_ts = ts
         return record
+
+    def write_off(self, symbol: str, ts: datetime) -> float:
+        """Write a held position off at a zero price (its symbol stopped trading).
+
+        Spot: qty goes to 0, realized P&L falls by the cost basis (qty * avg_entry), cash is
+        untouched, equity falls by qty * last mark; returns that value lost. Perp: the position
+        closes losing exactly its posted margin (like a liquidation); returns the margin lost.
+        PortfolioError when the position is flat.
+        """
+        ts = ensure_utc(ts, "write_off ts")
+        pos = self._pos.get(symbol)
+        if pos is None:
+            raise PortfolioError(f"write_off: unknown symbol {symbol!r}")
+        if pos.qty == 0.0:
+            raise PortfolioError(f"write_off: {symbol} has no open position")
+        if self._last_event_ts is not None and ts < self._last_event_ts:
+            raise PortfolioError(
+                f"write_off ts {ts.isoformat()} before last event {self._last_event_ts.isoformat()}"
+            )
+        if self._perp:
+            lost = pnl = pos.posted_margin
+            self._cash -= lost
+        else:
+            lost = pos.qty * self._marks[symbol]
+            pnl = pos.qty * pos.avg_entry
+        self._realized -= pnl
+        pos.realized_pnl -= pnl
+        pos.qty = 0.0
+        pos.avg_entry = 0.0
+        pos.posted_margin = 0.0
+        pos.opened_at = None
+        self._last_event_ts = ts
+        return lost
 
     def mark(self, ts: datetime, prices: Mapping[str, float]) -> None:
         """Mark to market; symbols missing from prices keep their previous mark."""

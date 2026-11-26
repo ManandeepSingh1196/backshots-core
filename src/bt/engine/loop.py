@@ -5,10 +5,11 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final, cast
+from typing import Final, Literal, Protocol, cast, runtime_checkable
 
 from bt.core.errors import BtError, EngineError, StrategyError
 from bt.core.events import (
+    DelistRecord,
     EquitySnapshot,
     EventLog,
     FundingRecord,
@@ -18,7 +19,7 @@ from bt.core.events import (
     OrderRecord,
     SkippedOrder,
 )
-from bt.core.margin import close_credit, split_close
+from bt.core.margin import bankruptcy_price, close_credit, split_close
 from bt.core.tax import LotBook, PerpTaxModel, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
@@ -53,7 +54,9 @@ class EngineConfig:
     """Engine switches.
 
     Invariants: max_drawdown_kill is None or in (0, 1]; rebalance_band >= 0;
-    global_max_leverage >= 1; buy_buffer is in [0, 1); every number is finite.
+    global_max_leverage >= 1; buy_buffer is in [0, 1); every number is finite; delisted_mark is
+    "zero" (a held position of a delisted symbol is written off) or "last" (it is sold at its
+    last close, no fee, no slippage).
     """
 
     close_at_end: bool = True
@@ -61,8 +64,12 @@ class EngineConfig:
     rebalance_band: float = 0.02
     global_max_leverage: float = 2.0
     buy_buffer: float = 0.0055
+    delisted_mark: Literal["zero", "last"] = "zero"
+    same_step_proceeds: bool = False
 
     def __post_init__(self) -> None:
+        if self.delisted_mark not in ("zero", "last"):
+            raise EngineError(f"delisted_mark must be 'zero' or 'last', got {self.delisted_mark!r}")
         k = self.max_drawdown_kill
         if k is not None and (isinstance(k, bool) or not (math.isfinite(k) and 0 < k <= 1)):
             raise EngineError(f"max_drawdown_kill must be None or in (0, 1], got {k!r}")
@@ -91,7 +98,7 @@ class EngineResult:
     close-out); all sequences are in event order; final_positions are non-flat and sorted by
     symbol; liquidated is True exactly when `liquidations` is non-empty; `funding` and
     `liquidations` are in event order and empty on spot; perp is True when the instruments
-    are perps.
+    are perps; `delistings` holds one record per symbol that stopped trading while held.
     """
 
     equity: tuple[EquitySnapshot, ...]
@@ -106,6 +113,14 @@ class EngineResult:
     liquidations: tuple[LiquidationRecord, ...] = ()
     perp: bool = False
     taxes: tuple[TaxEvent, ...] = ()
+    delistings: tuple[DelistRecord, ...] = ()
+
+
+@runtime_checkable
+class _HasLastBar(Protocol):
+    """A feed that knows where each symbol's data ends (ParquetFeed); others never delist."""
+
+    def last_bar_ts(self, symbol: str) -> datetime: ...
 
 
 @dataclass(slots=True)
@@ -133,11 +148,29 @@ def _advance(run: _PerpRun, side: Side, qty: float, price: float, lev: float) ->
         run.qty += sign * opening
 
 
+def _spot_credit(
+    inst: Instrument,
+    qty: float,
+    ref: float,
+    buffer: float,
+    withholding: _Withholding | None,
+    skip_qty: float,
+) -> float:
+    """Haircut net proceeds of a market sell: qty * ref * (1 - max fee) * (1 - buffer) minus the
+    sale's withholding (FIFO-consistent after `skip_qty` already credited)."""
+    rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+    net = qty * ref * (1 - rate) * (1 - buffer)
+    if withholding is not None:
+        net -= withholding(inst.symbol, qty, ref, skip_qty)
+    return net
+
+
 class _ReservingView:
     """PortfolioView that holds back cash and holdings already promised to pending orders.
 
     Invariants: available_cash == base.available_cash - reserved cash + credited sale proceeds
-    (credits happen only on the target-weights path; with a tax model a credit is net of the
+    (credits are of the engine's rebalance sells on the target-weights path, and of MARKET sells
+    on the Orders path when same_step_proceeds is on; with a tax model a credit is net of the
     sale's withholding, FIFO-consistent across the credited sells of a symbol; on perps the
     withholding covers the closing quantity only);
     position(sym).qty == base qty - reserved sells (never below zero); everything else
@@ -234,14 +267,14 @@ class _ReservingView:
                 self._credited[order.symbol] = skip + closing
             self._cash -= net
             return
-        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        skip = self._credited.get(order.symbol, 0.0)
         ref = self._last_close[order.symbol]
-        net = order.qty * ref * (1 - rate) * (1 - buffer)
-        if self._withholding is not None:
-            skip = self._credited.get(order.symbol, 0.0)
-            net -= self._withholding(order.symbol, order.qty, ref, skip)
-            self._credited[order.symbol] = skip + order.qty
-        self._cash -= net
+        self._cash -= _spot_credit(inst, order.qty, ref, buffer, self._withholding, skip)
+        self._credited[order.symbol] = skip + order.qty
+
+    def credited(self, symbol: str) -> float:
+        """Quantity of `symbol` already credited (the FIFO skip for the next credited sell)."""
+        return self._credited.get(symbol, 0.0)
 
     @property
     def ts(self) -> datetime | None:
@@ -277,6 +310,7 @@ class _ReservingView:
                 run.qty * mark,
                 run.qty * (mark - pv.avg_entry) if pv.qty != 0.0 else 0.0,
                 pv.posted_margin,
+                pv.opened_at,
             )
         reserved = self._sells.get(symbol, 0.0)
         if reserved == 0.0 or pv.qty == 0.0:
@@ -290,6 +324,7 @@ class _ReservingView:
             qty * mark,
             qty * (mark - pv.avg_entry),
             pv.posted_margin,
+            pv.opened_at,
         )
 
     def positions(self) -> Mapping[str, PositionView]:
@@ -516,6 +551,67 @@ def _liquidation_pass(
         )
 
 
+def _delist(
+    sym: str,
+    ts: datetime,
+    last_close: Mapping[str, float],
+    mark: Literal["zero", "last"],
+    portfolio: Portfolio,
+    broker: BacktestBroker,
+    log: EventLog,
+    seen: set[str],
+    taxing: _Taxing | None,
+    perp: bool,
+) -> None:
+    """Handle the first step after `sym`'s last bar: cancel its orders, settle a held position.
+
+    "zero": spot is written off (lots dropped, no tax event); a perp closes at its bankruptcy
+    price like a liquidation (the tax model's on_liquidation is told). "last": the position is
+    sold at its last close through an engine fill with no fee and no slippage.
+    """
+    broker.cancel_symbol(sym, ts, "symbol_delisted")
+    pv = portfolio.position(sym)
+    if pv.qty == 0.0:
+        return
+    price = last_close[sym]
+    lost = 0.0
+    if mark == "zero":
+        bk = bankruptcy_price(pv.qty, pv.avg_entry, pv.posted_margin) if perp else 0.0
+        lost = portfolio.write_off(sym, ts)
+        if taxing is not None:
+            if perp:
+                events = taxing.perp_model().on_liquidation(sym, ts, pv.qty, bk)
+                _apply_tax(events, portfolio, log, taxing)
+            else:
+                taxing.lots.write_off(sym)
+    else:
+        oid = f"bt-delist-{sym}-{ts:%Y%m%d%H%M}"
+        side = Side.BUY if pv.qty < 0 else Side.SELL
+        order = Order(
+            oid, sym, side, abs(pv.qty), OrderType.MARKET, tag="delisted", reduce_only=perp
+        )
+        seen.add(oid)
+        log.record_order(OrderRecord(ts, order, OrderStatus.NEW))
+        log.record_order(OrderRecord(ts, order, OrderStatus.FILLED))
+        fill = Fill(oid, sym, ts, side, abs(pv.qty), price, 0.0, 0.0, False)
+        _apply([fill], portfolio, log, taxing)
+    rec = DelistRecord(ts, sym, pv.qty, price, mark, lost)
+    log.record_delisting(rec)
+    log.record_message(
+        LogRecord(
+            ts,
+            "delisted",
+            (
+                ("last_price", price),
+                ("mark", mark),
+                ("qty", pv.qty),
+                ("symbol", sym),
+                ("value_lost", lost),
+            ),
+        )
+    )
+
+
 def run_engine(
     strategy: Strategy,
     feed: DataFeed,
@@ -550,6 +646,10 @@ def run_engine(
     last_close: dict[str, float] = {}
     ready = False
     started = False
+    last_bar = (
+        {s: feed.last_bar_ts(s) for s in inst_by_sym} if isinstance(feed, _HasLastBar) else {}
+    )
+    delisted: set[str] = set()
     pending: EquitySnapshot | None = None
     last_ts: datetime | None = None
 
@@ -561,6 +661,20 @@ def run_engine(
         if taxing is not None:
             _apply_tax(taxing.model.on_period_end(ts), portfolio, log, taxing)
         _apply_funding(step.funding, ts, portfolio, log, taxing)
+        for sym in sorted(s for s, lb in last_bar.items() if lb < ts and s not in delisted):
+            delisted.add(sym)
+            _delist(
+                sym,
+                ts,
+                last_close,
+                config.delisted_mark,
+                portfolio,
+                broker,
+                log,
+                seen,
+                taxing,
+                perp,
+            )
         if perp:
             _liquidation_pass(step.bars, ts, "open", portfolio, broker, log, taxing)
         fills = broker.process(step)
@@ -570,7 +684,17 @@ def run_engine(
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})
-        ctx = StepContext(ts, feed, portfolio.view(), instruments, log, config.buy_buffer)
+        ctx = StepContext(
+            ts,
+            feed,
+            portfolio.view(),
+            instruments,
+            log,
+            config.buy_buffer,
+            _sale_credit_fn(
+                portfolio, broker, inst_by_sym, last_close, config.buy_buffer, withholding
+            ),
+        )
         if killed_at is None:
             for fill in fills:
                 _guard("on_fill", ts, strategy.on_fill, fill, ctx)
@@ -614,12 +738,16 @@ def run_engine(
                 started = True
                 _guard("on_start", ts, strategy.on_start, ctx)
             if not ready:
-                ready = all(len(ctx.history(s, warmup).ts) >= warmup for s in ctx.symbols())
+                ready = all(
+                    len(ctx.history(s, warmup).ts) >= warmup
+                    for s in ctx.symbols()
+                    if s in last_close and s not in delisted
+                )
             if ready:
                 raw: object = _guard("on_bar", ts, strategy.on_bar, ctx)
                 _submit_intent(
                     raw, ctx, config, broker, log, inst_by_sym, last_close, seen, portfolio,
-                    withholding,
+                    withholding, delisted,
                 )  # fmt: skip
         pending = portfolio.snapshot()
 
@@ -645,6 +773,7 @@ def run_engine(
         liquidations=log.liquidations(),
         perp=perp,
         taxes=log.taxes(),
+        delistings=log.delistings(),
     )
 
 
@@ -662,6 +791,41 @@ def _apply_funding(
             _tax_funding(rec, taxing, portfolio, log)
 
 
+def _sale_credit_fn(
+    portfolio: Portfolio,
+    broker: BacktestBroker,
+    inst_by_sym: Mapping[str, Instrument],
+    last_close: Mapping[str, float],
+    buffer: float,
+    withholding: _Withholding | None,
+) -> Callable[[str, float], float]:
+    """Context.sale_credit: what a MARKET SELL of qty would credit right now (spot only).
+
+    Built from the same reserving view the submission check uses: the free holding is the
+    position less open sells, and open market sells are credited first (FIFO skip).
+    """
+
+    def credit(symbol: str, qty: float) -> float:
+        inst = inst_by_sym.get(symbol)
+        ref = last_close.get(symbol)
+        if inst is None or ref is None or inst.kind != InstrumentKind.SPOT:
+            return 0.0
+        if not math.isfinite(qty) or qty <= 0:
+            return 0.0
+        view = _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
+        open_orders = broker.open_orders()
+        for o in open_orders:
+            view.reserve(o)
+        for o in open_orders:
+            if o.type == OrderType.MARKET and o.side == Side.SELL:
+                view.credit_sale(o, buffer)
+        if qty > view.position(symbol).qty:
+            return 0.0
+        return _spot_credit(inst, qty, ref, buffer, withholding, view.credited(symbol))
+
+    return credit
+
+
 def _submit_intent(
     raw: object,
     ctx: Context,
@@ -673,6 +837,7 @@ def _submit_intent(
     seen: set[str],
     portfolio: Portfolio,
     withholding: _Withholding | None = None,
+    delisted: set[str] | None = None,
 ) -> None:
     if isinstance(raw, NoAction):
         return
@@ -693,10 +858,23 @@ def _submit_intent(
             if o.type == OrderType.MARKET and (view.perp or o.side == Side.SELL):
                 view.credit_sale(o, config.buy_buffer)
         credit: float | None = config.buy_buffer
+        engine_ids = True
     else:
         orders = raw.orders
         credit = None
-    _admit(orders, ctx.now, broker, log, inst_by_sym, last_close, seen, view, credit)
+        engine_ids = False
+        if config.same_step_proceeds and not view.perp:
+            for o in open_orders:
+                if o.type == OrderType.MARKET and o.side == Side.SELL:
+                    view.credit_sale(o, config.buy_buffer)
+            orders = [o for o in orders if o.side == Side.SELL] + [
+                o for o in orders if o.side != Side.SELL
+            ]
+            credit = config.buy_buffer
+    _admit(
+        orders, ctx.now, broker, log, inst_by_sym, last_close, seen, view, credit, delisted,
+        engine_ids,
+    )  # fmt: skip
 
 
 def _target_orders(
@@ -740,20 +918,26 @@ def _admit(
     seen: set[str],
     view: _ReservingView,
     credit_buffer: float | None,
+    delisted: set[str] | None = None,
+    engine_ids: bool = False,
 ) -> None:
     """Validate `orders` in sequence against `view` and submit the accepted ones.
 
-    credit_buffer is None on the Orders path; on the TargetWeights path it is the buy buffer,
-    sells are credited at that haircut and engine-made `bt-rb-` ids skip the prefix check.
+    credit_buffer is None when nothing is credited; otherwise it is the buy buffer and accepted
+    sells are credited at that haircut (every sell and every perp order on the TargetWeights
+    path, MARKET sells only on the Orders path). `engine_ids` (TargetWeights path) lets engine-made
+    `bt-rb-` ids skip the prefix check.
     """
     accepted: list[Order] = []
     for order in orders:
         reason = ""
-        engine_made = credit_buffer is not None and order.id.startswith(_REBALANCE_PREFIX)
+        engine_made = engine_ids and order.id.startswith(_REBALANCE_PREFIX)
         if order.id in seen or (order.id.startswith(_RESERVED_PREFIX) and not engine_made):
             reason = "duplicate_id"
         elif order.symbol not in inst_by_sym:
             reason = "unknown_symbol"
+        elif delisted is not None and order.symbol in delisted:
+            reason = "symbol_delisted"
         elif order.symbol not in last_close:
             reason = "no_reference_price"
         seen.add(order.id)
@@ -764,7 +948,10 @@ def _admit(
             log.record_order(_rejected(ts, order, reason))
         else:
             view.reserve(order)
-            if credit_buffer is not None and (view.perp or order.side == Side.SELL):
+            if credit_buffer is not None and (
+                (engine_ids and view.perp)
+                or (order.side == Side.SELL and (engine_ids or order.type == OrderType.MARKET))
+            ):
                 view.credit_sale(order, credit_buffer)
             accepted.append(order)
     broker.submit(accepted)

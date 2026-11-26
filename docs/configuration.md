@@ -136,9 +136,15 @@ max_drawdown_kill = "off"      # or a fraction like 0.5: close everything and st
 gap_buffer = 0.005             # extra cash held back on buys in case the next open gaps up
 perp_leverage = 2.0            # isolated margin leverage, capped by each instrument's max_leverage
 signal_delay_bars = 0          # send each decision this many bars late
+delisted_mark = "zero"         # "zero" or "last": what a held position of a delisted coin is worth
+same_step_proceeds = false     # spot Orders: let market sells sent with a buy count towards paying for it
 ```
 
 Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
+
+`delisted_mark` decides what happens to a position you still hold when its coin stops trading before the window ends. With `"zero"` (the default, and the harsh choice) a spot position is written off: its whole cost is a realised loss, no tax is charged for it and nothing is withheld. A perp is closed at its bankruptcy price like a liquidation, so you lose its posted margin. With `"last"` the position is sold at the coin's last close with no fee and no slippage, like any other sale, so tax and TDS apply. Either way the report lists the event.
+
+`same_step_proceeds` only matters when a strategy returns `Orders` (target weights always work this way). It is off by default so that configs saved before it existed reproduce exactly, with the same run id. Turn it on for rotations that sell one coin and buy another in the same bar. With it on, the intent's sells are checked before its buys, and every market sell, including one still open from an earlier bar, is credited to the buys at a haircut: last close less fee, less `buy_buffer`, less tax and TDS. Limit and stop sells are never credited. Perp runs are unaffected. When it is off, a buy that depends on a sale in the same step is rejected `insufficient_cash`. The key is only written to the saved config when it is on, so switching it on gives the run a different hash.
 
 ## [data]
 

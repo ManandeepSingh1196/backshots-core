@@ -1,0 +1,53 @@
+{
+  "files": {
+    "binance/spot/klines/1d/AAAUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-01T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-03-06T00:00:00+00:00",
+      "path": "binance/spot/klines/1d/AAAUSDT.parquet",
+      "rows": 6,
+      "sha256": "4be4be243bda4fc285453d049cd2ff07a7890fad61004c7de69d02817844c0cb",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/spot/klines/1d/BBBUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-03T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-03-06T00:00:00+00:00",
+      "path": "binance/spot/klines/1d/BBBUSDT.parquet",
+      "rows": 4,
+      "sha256": "aaccc3e68d4360a19b63ce7149d1c1550e3142592e6a01e97c86360f9a5ac83a",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/spot/klines/1d/BTCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-01T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-03-06T00:00:00+00:00",
+      "path": "binance/spot/klines/1d/BTCUSDT.parquet",
+      "rows": 6,
+      "sha256": "16d141d3835e92c323773b8b7c0cb062529b40789276238f7555c3313a5b2de9",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/spot/klines/1d/CCCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-01T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-03-04T00:00:00+00:00",
+      "path": "binance/spot/klines/1d/CCCUSDT.parquet",
+      "rows": 4,
+      "sha256": "33af484506080bedbbb4aba2b3afa8e6b567f529b46d3c007be46517069e5051",
+      "sources": [
+        "golden"
+      ]
+    }
+  },
+  "version": 1
+}

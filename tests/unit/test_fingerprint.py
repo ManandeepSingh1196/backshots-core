@@ -133,9 +133,12 @@ def test_coverage_sub_windows() -> None:
     cat = Catalog(FIXTURE)
     a, b = insts(cat)
     cov = window_coverage(cat, [a, b], "spot", "1d", D(2), D(4))
-    assert [(c.bars, c.missing) for c in cov] == [(2, 0), (1, 1)]
+    assert [(c.bars, c.missing) for c in cov] == [
+        (2, 0),
+        (1, 0),
+    ]  # BBB's only bar is d2: no gap before or after it
     cov = window_coverage(cat, [a, b], "spot", "1d", D(3), D(4))
-    assert (cov[1].bars, cov[1].missing, cov[1].first_ts, cov[1].last_ts) == (0, 1, None, None)
+    assert (cov[1].bars, cov[1].missing, cov[1].first_ts, cov[1].last_ts) == (0, 0, None, None)
 
 
 def test_coverage_bad_window() -> None:

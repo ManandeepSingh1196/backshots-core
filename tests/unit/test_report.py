@@ -12,13 +12,16 @@ from bt.analytics.metrics import BENCHMARK_KEYS
 from bt.analytics.report import (
     NO_RAMP_LINE,
     PRE_TAX_NOTE,
+    STALE_DATA_WARNING,
     SURVIVORSHIP_NOTE,
     TAX_NOT_MODELLED,
     TAX_NOTE,
     WARNING_PREFIX,
     _ascii_equity,  # pyright: ignore[reportPrivateUsage]
+    delist_note,
     render_report,
 )
+from bt.core.events import DelistRecord
 from bt.runs.config import RunConfig
 from bt.runs.fingerprint import SymbolCoverage
 from bt.runs.meta import RunMeta
@@ -236,7 +239,7 @@ def test_yearly_one_row() -> None:
 def test_default_warning_is_missing_bar_only() -> None:
     w = warning_lines(render())
     assert len(w) == 1
-    assert w[0].startswith("WARNING: BBBUSDT has 1 missing bar(s) in the window; ")
+    assert w[0].startswith("WARNING: BBBUSDT has 1 missing bar(s) between its first and last bar; ")
 
 
 def test_all_warning_kinds_in_order() -> None:
@@ -538,3 +541,43 @@ def test_default_report_currency_is_usdt() -> None:
     assert "capital 1,000.00 USDT" in text
     assert "USDT/USDT" not in text
     assert "(=" not in text.split("capital", 1)[1].splitlines()[0]
+
+
+def test_delist_note_text() -> None:
+    zero = DelistRecord(D1, "CCCUSDT", 10.0, 50.0, "zero", 500.0)
+    assert delist_note(zero) == "CCCUSDT delisted while held: 10 @ 50, value lost 500"
+    last = DelistRecord(D1, "CCCUSDT", 0.125, 0.5, "last", 0.0)
+    assert delist_note(last) == (
+        "CCCUSDT delisted while held: 0.125 @ 0.5, sold at last close, value lost 0"
+    )
+
+
+def test_delistings_section_and_stale_data_warning() -> None:
+    note = delist_note(DelistRecord(D1, "CCCUSDT", 10.0, 50.0, "zero", 500.0))
+    text = render(meta=make_meta(coverage=(), data_notes=("quote volume derived", note)))
+    assert STALE_DATA_WARNING not in " ".join(text.split())  # that needs a symbol ending early
+    lines = text.splitlines()
+    i = lines.index("Delistings")
+    assert lines[i + 1] == note
+    assert lines[i - 1] == ""
+    assert not any(ln.startswith("Data: ") and "delisted" in ln for ln in lines)
+    assert "Data: quote volume derived" in lines
+
+
+def test_coverage_that_ends_early_or_starts_late_is_reported() -> None:
+    cov = (
+        SymbolCoverage("AAAUSDT", 5, 0, D1, D1 + timedelta(days=4)),
+        SymbolCoverage("BBBUSDT", 3, 0, D1 + timedelta(days=2), D1 + timedelta(days=4)),
+        SymbolCoverage("CCCUSDT", 2, 0, D1, D1 + timedelta(days=1)),
+    )
+    flat_text = " ".join(render(meta=make_meta(coverage=cov)).split())
+    assert "WARNING: BBBUSDT lists at 2024-01-03." in flat_text
+    assert "WARNING: CCCUSDT has its last bar at 2024-01-02; it is treated as delisted" in flat_text
+    assert WARNING_PREFIX + STALE_DATA_WARNING in flat_text  # even though nothing was held
+    assert "missing bar" not in flat_text
+
+
+def test_no_delistings_section_without_delistings() -> None:
+    text = render(meta=make_meta(coverage=()))
+    assert "Delistings" not in text.splitlines()
+    assert STALE_DATA_WARNING not in " ".join(text.split())

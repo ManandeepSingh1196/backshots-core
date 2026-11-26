@@ -197,7 +197,7 @@ You can override any setting from the command line with `--set section.key=value
 
 - No paper or live trading yet.
 - Only 1d and 4h bars. There's no order book data, so slippage is estimated rather than simulated.
-- The universe is whatever symbols you give it. Coins that got delisted during your test window won't be in there, which makes results look better than they were. The report notes this.
+- The universe is whatever symbols you give it. A coin that lists late or stops trading early is handled (a held position in a delisted coin is written off by default, and the report lists it), but I can't fetch coins that were delisted before today. If your list only has coins that still trade, results look better than they were. The report notes this.
 
 ## Project layout
 

@@ -315,7 +315,9 @@ class CostsSection(BaseModel):
 class EngineSection(BaseModel):
     """Engine knobs. Invariants: frozen; max_drawdown_kill is in (0, 1] or the string "off";
     perp_leverage is >= 1; signal_delay_bars is an int >= 0; perp_wallet >= 0 (RunConfig checks
-    it against the universe: in (0, initial_equity) for a mixed run, 0 otherwise)."""
+    it against the universe: in (0, initial_equity) for a mixed run, 0 otherwise); delisted_mark
+    is "zero" or "last" (omitted from the serialised form when "zero"); same_step_proceeds is a
+    bool, default False (omitted from the serialised form when False)."""
 
     model_config = _MODEL
 
@@ -327,12 +329,18 @@ class EngineSection(BaseModel):
     perp_leverage: Annotated[_Num, Field(ge=1)] = 2.0
     signal_delay_bars: Annotated[_Int, Field(ge=0)] = 0
     perp_wallet: Annotated[_Num, Field(ge=0)] = 0.0
+    delisted_mark: Literal["zero", "last"] = "zero"
+    same_step_proceeds: bool = False
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         out = cast("dict[str, object]", handler(self))
         if self.perp_wallet == 0.0:
             out.pop("perp_wallet", None)  # keeps hashes of runs without a wallet unchanged
+        if self.delisted_mark == "zero":
+            out.pop("delisted_mark", None)  # same for runs that keep the default
+        if not self.same_step_proceeds:
+            out.pop("same_step_proceeds", None)  # same
         return out
 
     @field_validator("max_drawdown_kill", mode="before")

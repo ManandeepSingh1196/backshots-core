@@ -186,12 +186,20 @@ def _spot_orders(
     refs: dict[str, float] = {}
     sells: list[_Cand] = []
     buys: list[_Cand] = []
+    no_history: list[SkippedOrder] = []
     for sym in symbols:
         w = w_in.get(sym, 0.0)
         held = float(ctx.position(sym).qty)
         pend_buy = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.BUY)
         pend_sell = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.SELL)
         if w == 0 and held == 0 and pend_buy == 0 and pend_sell == 0:
+            continue
+        if w != 0 and len(ctx.history(sym, 1).close) == 0:  # not listed yet: nothing to size on
+            no_history.append(
+                SkippedOrder(
+                    ctx.now, sym, Side.SELL if w < 0 else Side.BUY, 0.0, 0.0, "no_price_history"
+                )
+            )
             continue
         ref = _ref_price(ctx, sym)
         refs[sym] = ref
@@ -213,7 +221,7 @@ def _spot_orders(
             buys.append(_Cand(sym, inst, Side.BUY, 0.0, ref, delta, rate))
 
     orders: list[Order] = []
-    skipped: list[SkippedOrder] = []
+    skipped: list[SkippedOrder] = list(no_history)
     proceeds: list[float] = []
     # qty of each symbol already counted as sold: open market sells first, then new sells
     counted: dict[str, float] = {}
@@ -358,12 +366,20 @@ def _perp_orders(
     exits: list[tuple[_Cand, bool, bool]] = []  # (candidate, is_exit, reduce_only)
     grows: list[tuple[_Cand, float]] = []  # (candidate, base)
     alone = 0.0
+    no_history: list[SkippedOrder] = []
     for sym in symbols:
         w = w_in.get(sym, 0.0)
         held = float(ctx.position(sym).qty)
         pend_buy = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.BUY)
         pend_sell = math.fsum(o.qty for o in open_orders if o.symbol == sym and o.side == Side.SELL)
         if w == 0 and held == 0 and pend_buy == 0 and pend_sell == 0:
+            continue
+        if w != 0 and len(ctx.history(sym, 1).close) == 0:  # not listed yet: nothing to size on
+            no_history.append(
+                SkippedOrder(
+                    ctx.now, sym, Side.SELL if w < 0 else Side.BUY, 0.0, 0.0, "no_price_history"
+                )
+            )
             continue
         ref = _ref_price(ctx, sym)
         refs[sym] = ref
@@ -396,7 +412,7 @@ def _perp_orders(
             grows.append((_Cand(sym, inst, side, 0.0, ref, delta, rate), abs(x0) * ref))
 
     orders: list[Order] = []
-    skipped: list[SkippedOrder] = []
+    skipped: list[SkippedOrder] = list(no_history)
     kept = 0.0
     kept_orders: list[tuple[_Cand, bool]] = []
     for c, is_exit, reduce_only in exits:

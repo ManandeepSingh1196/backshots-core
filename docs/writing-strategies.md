@@ -115,7 +115,11 @@ for sym in to_buy:
 - `order_cost` is what the engine checks a buy against when it's submitted. Add it to `reserved`, so the next buy in the same bar doesn't count the same cash twice.
 - `spendable_cash(ctx, reserved, reserve)` is the lower-level version, if you'd rather do the maths yourself.
 
-Money from a sale only arrives after the fill. On spot, a sell and a buy sent on the same bar can't fund each other. `TargetWeights` handles this for you.
+Money from a sale only arrives after the fill, but on spot the engine can let a sale pay for a buy sent on the same bar. This is off by default; set `engine.same_step_proceeds = true` to turn it on for rotations (the default keeps older configs reproducible). When it is on and you return `Orders`, it checks your sells first (whatever order you list them in), then your buys. Each market sell, including a market sell still open from an earlier bar, adds its proceeds to the cash the buys are checked against. The credit is deliberately low: quantity times the last close, less the fee, less `ctx.buy_buffer`, less any tax and TDS the sale would trigger. Limit and stop sells are never credited. `TargetWeights` does the same for you.
+
+`ctx.sale_credit(symbol, qty)` tells you what a market sell of `qty` would be credited right now. It is 0.0 if you don't hold that much, if `qty` isn't positive, if the coin has no price yet, or on a perp run. It counts only the free holding (what you hold less open sells), and it does not depend on the setting. To rotate, size the buy with `spendable_cash(ctx, reserved, ctx.buy_buffer)` plus the credit, for example `affordable_qty(spendable_cash(ctx, reserved) + ctx.sale_credit(sym, held), price, inst)`.
+
+The credit is only used to accept the order. At the fill the sale really happens at the next open, and if that open gaps below the haircut the buy is rejected as `insufficient_cash_at_fill` while the sale still goes through. With the setting off, a buy sized from a sale is rejected `insufficient_cash`. On perp runs `Orders` keep the old rule either way.
 
 ## Keeping state
 
@@ -126,9 +130,17 @@ Bots can keep state on `self`, like a counter, a last signal or an entry price. 
 
 The bundled `ma_cross` and `buy_hold` don't keep any state at all. They decide everything from history and current positions, which makes them easy to follow and stops them getting out of sync.
 
-## Symbols with gaps
+## Symbols with gaps, listing and delisting
 
 With several coins, not every symbol has a bar on every step. A coin might list later than the rest, or the exchange might have had an outage. In that case `ctx.history` ends at that symbol's last bar, which is older than `ctx.now`. Check with `has_bar_now(ctx, sym)` before you act on it.
+
+A coin can also list after the window starts or stop trading before it ends. Before its first bar, `ctx.history(sym, n)` is empty and `has_bar_now` is false, and a coin with no bar yet doesn't hold up your warmup. Target weights that ask for a coin with no history yet aren't an error: that coin is skipped and logged with the reason `no_price_history`, and the rest are traded as usual.
+
+After its last bar a coin is treated as delisted, from the first step that has any other symbol's bar. At that step its open orders are canceled with reason `symbol_delisted`, and any later order on it is rejected with that reason. Your strategy never sees the date in advance; it finds out from `has_bar_now` going false and from those rejections. What happens to a position you still hold is up to `engine.delisted_mark` (see the configuration page): by default it's written off to zero. With `delisted_mark = "last"` the exit is an engine fill that isn't sent to `on_fill`, the same as a liquidation. The report lists every delisting while held. A coin whose data just stops early because your catalog is stale looks the same as a delisting, so the report warns about that too.
+
+## When a position was opened
+
+`PositionView.opened_at` (from `ctx.position(sym)` or `ctx.positions()`) is the time of the fill that took the position from flat. Adding to it or closing part of it keeps that time; going flat clears it to `None`, and a perp flip sets it to the flip's fill time. That makes "sell after N days" a one-liner: `ctx.now - pos.opened_at >= timedelta(days=N)`.
 
 ## Perps
 

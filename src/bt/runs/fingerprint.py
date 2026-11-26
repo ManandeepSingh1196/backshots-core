@@ -50,7 +50,8 @@ class DataFingerprint:
 
 @dataclass(frozen=True, slots=True)
 class SymbolCoverage:
-    """Bars of one symbol inside a window. Invariant: missing = window steps - bars."""
+    """Bars of one symbol inside a window. Invariant: missing = window steps between its first and
+    last bar that it has no bar at (before it lists and after it ends are not gaps)."""
 
     symbol: str
     bars: int
@@ -137,7 +138,7 @@ def window_coverage(
     start: datetime,
     end: datetime,
 ) -> tuple[SymbolCoverage, ...]:
-    """Per-symbol bar counts inside [start, end) against the union of all symbols' ts."""
+    """Per-symbol bar counts inside [start, end); gaps count between its first and last bar."""
     start = ensure_utc(start, "start")
     end = ensure_utc(end, "end")
     if start >= end:
@@ -152,7 +153,7 @@ def window_coverage(
         SymbolCoverage(
             symbol=sym,
             bars=len(ts),
-            missing=len(steps) - len(ts),
+            missing=sum(1 for t in steps if ts and ts[0] <= t <= ts[-1]) - len(ts),
             first_ts=ts[0] if ts else None,
             last_ts=ts[-1] if ts else None,
         )

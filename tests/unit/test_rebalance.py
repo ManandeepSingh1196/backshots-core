@@ -64,6 +64,9 @@ class FakeCtx:
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
 
+    def sale_credit(self, symbol: str, qty: float) -> float:
+        return 0.0
+
     def position(self, symbol: str) -> PositionView:
         return PositionView(
             symbol,
@@ -319,8 +322,12 @@ def test_mixed_kinds_rejected() -> None:
 
 def test_no_history() -> None:
     ctx = FakeCtx(refs={"A": None, "B": 50.0})
-    with pytest.raises(StrategyError):
-        run({"A": 0.5}, ctx)
+    # a symbol that has no bar yet is skipped (a late listing), not an error
+    orders, skipped = run({"A": 0.5}, ctx)
+    assert orders == []
+    assert [(s.symbol, s.reason, s.ref_price, s.qty) for s in skipped] == [
+        ("A", "no_price_history", 0.0, 0.0)
+    ]
     assert run({"B": 0.0}, ctx) == ([], [])
     assert run({}, ctx) == ([], [])
 

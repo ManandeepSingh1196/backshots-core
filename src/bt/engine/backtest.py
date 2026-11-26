@@ -14,7 +14,7 @@ from bt.analytics.benchmark import (
     buy_hold_curve,
 )
 from bt.analytics.metrics import RampFractions, compute_metrics, tax_by_fiscal_year
-from bt.analytics.report import render_report
+from bt.analytics.report import delist_note, render_report
 from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
@@ -326,6 +326,8 @@ def run_backtest(
         cfg.engine.rebalance_band,
         cfg.engine.global_max_leverage,
         buy_buffer=cfg.costs.slippage.bps / 10_000 + cfg.engine.gap_buffer,
+        delisted_mark=cfg.engine.delisted_mark,
+        same_step_proceeds=cfg.engine.same_step_proceeds,
     )
 
     started_at = _utcnow()
@@ -395,7 +397,10 @@ def run_backtest(
         killed_at=result.killed_at,
         liquidated=result.liquidated,
         strategy_files=strategy_file_entries(_meta_files(cfg)),
-        data_notes=_derived_volume_note(catalog, fp),
+        data_notes=(
+            *_derived_volume_note(catalog, fp),
+            *(delist_note(d) for d in result.delistings),
+        ),
         splits=Splits.from_config(cfg),
     )
     report = render_report(cfg, metrics, equity, meta)

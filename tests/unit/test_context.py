@@ -587,3 +587,18 @@ def test_validated_history_only_checks_newest_ts() -> None:
     assert not ok.close.flags.writeable
     with pytest.raises(LookAheadError):
         _ctx(_source_of(Trusted(_hist(CLOSES[:4])))).history("AAAUSDT", 4)
+
+
+def test_sale_credit_delegates_and_checks_symbol() -> None:
+    seen: list[tuple[str, float]] = []
+
+    def credit(symbol: str, qty: float) -> float:
+        seen.append((symbol, qty))
+        return 7.5
+
+    ctx = StepContext(NOW, FakeSource(), FakePortfolio(), [_inst()], EventLog(), sale_credit=credit)
+    assert ctx.sale_credit("AAAUSDT", 2.0) == pytest.approx(7.5, abs=1e-12)
+    assert seen == [("AAAUSDT", 2.0)]
+    with pytest.raises(StrategyError):
+        ctx.sale_credit("ZZZUSDT", 1.0)
+    assert _ctx().sale_credit("AAAUSDT", 1.0) == pytest.approx(0.0, abs=1e-12)  # no credit fn

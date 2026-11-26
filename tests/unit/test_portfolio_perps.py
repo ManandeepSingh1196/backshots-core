@@ -364,3 +364,49 @@ def test_refused_flip_leaves_state_unchanged(qty: float, fee: float, match: str)
     with pytest.raises(PortfolioError, match=match):
         p.apply_fill(fill("PUSDT", Side.SELL, qty, 100, fee, T0))
     assert (p.cash, p.available_cash, p.position("PUSDT"), p.equity) == before
+
+
+def test_opened_at_perp_lifecycle_and_flip() -> None:
+    p = mk()
+    t = [T0 + timedelta(hours=i) for i in range(1, 8)]
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, t[0]))
+    assert p.position("PUSDT").opened_at == t[0]
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, t[1]))  # add
+    assert p.position("PUSDT").opened_at == t[0]
+    p.apply_fill(fill("PUSDT", Side.SELL, 1, 100, 0.0, t[2]))  # partial close
+    assert p.position("PUSDT").opened_at == t[0]
+    p.apply_fill(fill("PUSDT", Side.SELL, 1, 100, 0.0, t[3]))  # flat
+    assert p.position("PUSDT").opened_at is None
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, t[4]))  # re-open
+    assert p.position("PUSDT").opened_at == t[4]
+    p.apply_fill(fill("PUSDT", Side.SELL, 3, 100, 0.0, t[5]))  # flip long 1 -> short 2
+    pv = p.position("PUSDT")
+    assert pv.qty == pytest.approx(-2, abs=A)
+    assert pv.opened_at == t[5]
+
+
+def test_opened_at_cleared_by_liquidation() -> None:
+    p = mk()
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, T0))
+    p.mark(T0, {"PUSDT": 100.0})
+    liq = p.liquidation_price("PUSDT")
+    assert liq is not None
+    p.liquidate("PUSDT", T1, liq - 1, "open")
+    assert p.position("PUSDT").opened_at is None
+
+
+def test_write_off_perp_loses_exactly_the_posted_margin() -> None:
+    p = mk()
+    p.apply_fill(fill("PUSDT", Side.BUY, 1, 100, 0.0, T0))  # posts 50
+    p.mark(T0, {"PUSDT": 130.0})
+    lost = p.write_off("PUSDT", T1)
+    assert lost == pytest.approx(50.0, abs=A)
+    assert p.cash == pytest.approx(950.0, abs=A)
+    assert p.equity == pytest.approx(950.0, abs=A)
+    assert p.position("PUSDT").qty == 0.0
+    assert p.position("PUSDT").opened_at is None
+    assert p.available_cash == pytest.approx(950.0, abs=A)
+    p.mark(T1, {"PUSDT": 130.0})
+    assert p.snapshot().realized_pnl == pytest.approx(-50.0, abs=A)
+    with pytest.raises(PortfolioError):
+        p.write_off("PUSDT", T2)  # flat now

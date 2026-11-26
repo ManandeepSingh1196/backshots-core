@@ -85,6 +85,16 @@ def test_run_hash() -> None:
     assert h != run_hash(make_config(a=1.0), make_fp("e" * 64))
 
 
+def test_same_step_proceeds_serialised_only_when_true_and_changes_hash() -> None:
+    from bt.runs.config import EngineSection, config_to_toml
+
+    base = make_config(a=1.0)
+    on = base.model_copy(update={"engine": EngineSection(same_step_proceeds=True)})
+    assert "same_step_proceeds" not in config_to_toml(base)
+    assert "same_step_proceeds = true" in config_to_toml(on)
+    assert run_hash(on, make_fp()) != run_hash(base, make_fp())
+
+
 def test_next_run_id(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     assert next_run_id(runs, T0, "test_buy_once", "abcd1234") == RID  # missing runs_dir

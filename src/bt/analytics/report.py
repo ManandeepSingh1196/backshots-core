@@ -12,6 +12,7 @@ import plotext  # pyright: ignore[reportMissingTypeStubs]
 import polars as pl
 
 from bt.analytics.metrics import yearly_returns
+from bt.core.events import DelistRecord
 from bt.data.validate import TIMEFRAME_DELTA
 from bt.research.splits import Splits, splits_lines
 from bt.runs.config import RunConfig
@@ -32,6 +33,11 @@ TAX_NOTE: Final = (
 NO_RAMP_LINE: Final = "ramp: none (zero, assumed)"
 SKIP_WARN_FRAC: Final = 0.05
 WARNING_PREFIX: Final = "WARNING: "
+
+DELIST_MARK: Final = " delisted while held: "
+STALE_DATA_WARNING: Final = (
+    "a symbol whose data simply stops early (for example a stale catalog) is treated as delisted."
+)
 
 _MIN_WIDTH: Final = 80
 _CHART_HEIGHT: Final = 12
@@ -184,7 +190,33 @@ def _header(
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
     for note in meta.data_notes:
-        out += _wrap(f"Data: {note}", width)
+        if DELIST_MARK not in note:  # delistings have their own section
+            out += _wrap(f"Data: {note}", width)
+    return out
+
+
+def _num_text(x: float) -> str:
+    return format(round(x, 8), "f").rstrip("0").rstrip(".") if x != 0 else "0"
+
+
+def delist_note(rec: DelistRecord) -> str:
+    """The one report line of a delisting while held, kept in RunMeta.data_notes."""
+    how = "" if rec.mark == "zero" else ", sold at last close"
+    return (
+        f"{rec.symbol}{DELIST_MARK}{_num_text(rec.qty)} @ {_num_text(rec.last_price)}{how}, "
+        f"value lost {_num_text(rec.value_lost)}"
+    )
+
+
+def _has_delistings(meta: RunMeta) -> bool:
+    return any(DELIST_MARK in n for n in meta.data_notes)
+
+
+def _delistings(meta: RunMeta, width: int) -> list[str]:
+    notes = [n for n in meta.data_notes if DELIST_MARK in n]
+    out = ["Delistings"]
+    for note in notes:
+        out += _wrap(note, width)
     return out
 
 
@@ -424,12 +456,23 @@ def _warnings(
         msgs.append(
             f"{_count(r)} of {_count(d)} orders rejected or skipped ({_pct(r / max(d, 1))})."
         )
+    ends_early = False
     for cov in sorted(meta.coverage, key=lambda c: c.symbol):
         if cov.missing > 0:
             msgs.append(
-                f"{cov.symbol} has {cov.missing} missing bar(s) in the window; "
+                f"{cov.symbol} has {cov.missing} missing bar(s) between its first and last bar; "
                 "its orders wait and its mark carries forward."
             )
+        if ts and cov.first_ts is not None and cov.first_ts > ts[0]:
+            msgs.append(f"{cov.symbol} lists at {_short_stamp(cov.first_ts)}.")
+        if ts and cov.last_ts is not None and cov.last_ts < ts[-1]:
+            ends_early = True
+            msgs.append(
+                f"{cov.symbol} has its last bar at {_short_stamp(cov.last_ts)}; "
+                "it is treated as delisted after that."
+            )
+    if ends_early:
+        msgs.append(STALE_DATA_WARNING)
     gaps = m.get("missing_funding", 0.0)
     if gaps > 0:
         msgs.append(
@@ -476,6 +519,7 @@ def render_report(
         _tax_block(config, metrics, width),
         _ramp_block(config, metrics, width),
         _activity(metrics, width),
+        *([_delistings(meta, width)] if _has_delistings(meta) else []),
         _yearly(ts, pre, pre if untaxed else after),
         _chart(
             ts,

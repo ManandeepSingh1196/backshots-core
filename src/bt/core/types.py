@@ -265,13 +265,15 @@ class Position:
     avg_entry: float
     realized_pnl: float = 0.0
     posted_margin: float = 0.0
+    opened_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PositionView:
     """Read-only position snapshot handed to strategies.
 
-    Invariants: all floats finite; posted_margin >= 0 (always 0 on spot).
+    Invariants: all floats finite; posted_margin >= 0 (always 0 on spot); opened_at is None or
+    UTC (the fill ts that took the position from flat; None when flat).
     """
 
     symbol: str
@@ -280,8 +282,13 @@ class PositionView:
     market_value: float
     unrealized_pnl: float
     posted_margin: float = 0.0
+    opened_at: datetime | None = None
 
     def __post_init__(self) -> None:
+        if self.opened_at is not None:
+            object.__setattr__(
+                self, "opened_at", ensure_utc(self.opened_at, "PositionView.opened_at")
+            )
         _finite(
             "PositionView",
             qty=self.qty,

@@ -60,6 +60,9 @@ class Ctx:
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
 
+    def sale_credit(self, symbol: str, qty: float) -> float:
+        return 0.0
+
     def position(self, symbol: str) -> PositionView:
         return PositionView(symbol, self.held[symbol], 0.0, 0.0, 0.0)
 
@@ -216,6 +219,9 @@ class PCtx:
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
+
+    def sale_credit(self, symbol: str, qty: float) -> float:
+        return 0.0
 
     def position(self, symbol: str) -> PositionView:
         return PositionView(

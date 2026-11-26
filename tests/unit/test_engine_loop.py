@@ -11,7 +11,16 @@ import pytest
 import bt.engine.loop as bt_loop
 from bt.core.errors import EngineError, LookAheadError, StrategyError
 from bt.core.events import EventLog, OrderRecord, SkippedOrder
-from bt.core.types import Bar, Instrument, InstrumentKind, Order, OrderStatus, OrderType, Side
+from bt.core.types import (
+    Bar,
+    FundingEvent,
+    Instrument,
+    InstrumentKind,
+    Order,
+    OrderStatus,
+    OrderType,
+    Side,
+)
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
@@ -721,16 +730,21 @@ def test_unknown_symbol_error_names_it() -> None:
         run([flat(A, 1, 100)], {}, hook=weights_hook({d(1): {"ZZZUSDT": 0.1}}), check=False)
 
 
-def test_symbol_without_bar_yet_is_strategy_error() -> None:
+def test_symbol_without_bar_yet_is_skipped_not_raised() -> None:
+    # Replaces test_symbol_without_bar_yet_is_strategy_error (T100: late listings are normal).
     bars = [flat(A, 1, 100), flat(A, 2, 100), flat(B, 2, 50)]
-    with pytest.raises(StrategyError, match="BBBUSDT"):
-        run(
-            bars,
-            {},
-            insts=(AAA, BBB),
-            hook=weights_hook({d(1): {B: 0.5}}),
-            check=False,
-        )
+    r = run(bars, {}, insts=(AAA, BBB), hook=weights_hook({d(1): {A: 0.5, B: 0.5}}), check=False)
+    (sk,) = [s for s in r.result.skipped if s.symbol == B]
+    assert (sk.ts, sk.side, sk.qty, sk.ref_price, sk.reason) == (
+        d(1),
+        Side.BUY,
+        0.0,
+        0.0,
+        "no_price_history",
+    )
+    assert [f.symbol for f in r.result.fills if f.order_id.startswith("bt-rb-")] == [
+        A
+    ]  # AAA bought
 
 
 def test_kill_cancels_pending_rebalance_order() -> None:
@@ -769,3 +783,432 @@ def test_buy_buffer_validation(bad: object) -> None:
 
 def test_buy_buffer_default() -> None:
     assert EngineConfig().buy_buffer == pytest.approx(0.0055, abs=1e-12)
+
+
+# --- symbols that list late or delist early (T100) -----------------------------------------
+
+C = "CCCUSDT"
+CCC = inst("CCC")
+
+
+class EndFeed(MemoryFeed):
+    """MemoryFeed that also knows where each symbol's data ends (like ParquetFeed)."""
+
+    def __init__(
+        self,
+        insts: Sequence[Instrument],
+        bars: Sequence[Bar],
+        funding: Sequence[FundingEvent] = (),
+    ) -> None:
+        super().__init__(insts, bars, funding)
+        self._ends = {i.symbol: max(b.ts for b in bars if b.symbol == i.symbol) for i in insts}
+
+    def last_bar_ts(self, symbol: str) -> datetime:
+        return self._ends[symbol]
+
+
+def run_listing(
+    bars: Sequence[Bar],
+    script: Mapping[datetime, Sequence[Order]],
+    *,
+    insts: Sequence[Instrument] = (AAA, CCC),
+    mark: str = "zero",
+    hook: Callable[[Context], Intent | None] | None = None,
+    warmup: int = 0,
+    cash: float = 1000.0,
+) -> Run:
+    log = EventLog()
+    pf = Portfolio(cash, insts)
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log)
+    strat = Hooked(insts, script, warmup, hook)
+    cfg = EngineConfig(delisted_mark=mark)  # pyright: ignore[reportArgumentType]
+    res = run_engine(strat, EndFeed(insts, bars), broker, pf, log, cfg)
+    return Run(res, strat, len({b.ts for b in bars}))
+
+
+# AAA trades d1-d6 at 10; CCC trades d1-d4 at 50 (delisted at d5).
+LIST_BARS = [flat(A, i, 10) for i in range(1, 7)] + [flat(C, i, 50) for i in range(1, 5)]
+
+
+def test_zero_mark_write_off_hand_computed() -> None:
+    r = run_listing(LIST_BARS, {d(1): [buy("b1", C, 10)]})
+    res = r.result
+    assert [e.equity for e in res.equity] == pytest.approx([1000] * 4 + [500, 500], abs=1e-9)
+    (rec,) = res.delistings
+    assert (rec.ts, rec.symbol, rec.qty, rec.last_price, rec.mark) == (d(5), C, 10.0, 50.0, "zero")
+    assert rec.value_lost == pytest.approx(500.0, abs=1e-9)
+    assert res.equity[4].cash == pytest.approx(500.0, abs=1e-9)  # cash untouched
+    assert res.equity[4].realized_pnl == pytest.approx(-500.0, abs=1e-9)
+    assert not res.final_positions
+    assert len(res.fills) == 1  # no sale: only the buy
+    (msg,) = [m for m in res.messages if m.message == "delisted"]
+    assert msg.ts == d(5)
+    assert dict(msg.fields) == {
+        "last_price": 50.0,
+        "mark": "zero",
+        "qty": 10.0,
+        "symbol": C,
+        "value_lost": 500.0,
+    }
+
+
+def test_last_mark_sells_at_last_close_without_costs() -> None:
+    insts = (AAA, inst("CCC", fee=0.001))
+    r = run_listing(LIST_BARS, {d(1): [buy("b1", C, 10)]}, insts=insts, mark="last")
+    res = r.result
+    buy_fee = 10 * 50 * 0.001
+    delist_fills = [f for f in res.fills if f.order_id.startswith("bt-delist-")]
+    (f,) = delist_fills
+    assert f.order_id == "bt-delist-CCCUSDT-202401050000"
+    assert (f.ts, f.side, f.qty, f.price, f.fee, f.slippage_cost) == (
+        d(5),
+        Side.SELL,
+        10.0,
+        50.0,
+        0.0,
+        0.0,
+    )
+    assert [x.status for x in res.orders if x.order.id == f.order_id] == [
+        OrderStatus.NEW,
+        OrderStatus.FILLED,
+    ]
+    assert next(x.order.tag for x in res.orders if x.order.id == f.order_id) == "delisted"
+    assert res.equity[4].equity == pytest.approx(1000 - buy_fee, abs=1e-9)  # nothing lost
+    (rec,) = res.delistings
+    assert (rec.mark, rec.value_lost) == ("last", 0.0)
+    assert not res.final_positions
+
+
+def test_orders_on_a_delisted_symbol_are_rejected_and_open_ones_canceled() -> None:
+    limit = Order("lim", C, Side.BUY, 1.0, OrderType.LIMIT, limit_price=10.0)
+    script = {d(3): [limit], d(5): [buy("late", C)], d(6): [buy("later", C)]}
+    r = run_listing(LIST_BARS, script)
+    # lim never fills (CCC trades at 50); d4 is its last bar, so d5 cancels it (ttl 3 would
+    # only expire it at d6).
+    assert records(r, "lim") == [
+        (d(3), OrderStatus.NEW, ""),
+        (d(5), OrderStatus.CANCELED, "symbol_delisted"),
+    ]
+    assert records(r, "late") == [(d(5), OrderStatus.REJECTED, "symbol_delisted")]
+    assert records(r, "later") == [(d(6), OrderStatus.REJECTED, "symbol_delisted")]
+    assert not r.result.delistings  # nothing was held
+
+
+def test_order_decided_on_the_last_bar_is_canceled_at_the_delisting_step() -> None:
+    r = run_listing(LIST_BARS, {d(4): [buy("last", C)]})
+    assert records(r, "last") == [
+        (d(4), OrderStatus.NEW, ""),
+        (d(5), OrderStatus.CANCELED, "symbol_delisted"),
+    ]
+    assert not r.result.fills
+
+
+def test_no_delisting_when_every_symbol_ends_together() -> None:
+    bars = [flat(A, i, 10) for i in range(1, 4)] + [flat(C, i, 50) for i in range(1, 4)]
+    r = run_listing(bars, {d(1): [buy("b1", C, 10)]})
+    assert not r.result.delistings
+    assert [m for m in r.result.messages if m.message == "delisted"] == []
+    # held to the end: the normal close-out sells it
+    assert r.result.fills[-1].order_id == "bt-close-CCCUSDT-202401030000"
+
+
+def test_feed_without_last_bar_ts_never_delists() -> None:
+    r = run(LIST_BARS, {d(1): [buy("b1", C, 10)]}, insts=(AAA, CCC))
+    assert not r.result.delistings
+    assert r.result.equity[-1].equity == pytest.approx(1000.0, abs=1e-9)  # closed at d6
+
+
+def test_late_listing_symbol_is_ignored_by_warmup_and_has_no_bar_now() -> None:
+    from bt.strategy.helpers import has_bar_now
+
+    bars = [flat(A, i, 10) for i in range(1, 7)] + [flat(C, i, 50) for i in range(4, 7)]
+    seen: list[tuple[int, int, bool]] = []
+
+    def hook(ctx: Context) -> Intent | None:
+        seen.append((len(ctx.history(A, 5).ts), len(ctx.history(C, 5).ts), has_bar_now(ctx, C)))
+        return None
+
+    # warmup 2: CCC never has 2 bars before d5, but it has no bar yet, so it does not block.
+    r = run_listing(bars, {}, hook=hook, warmup=2)
+    assert r.strategy.starts[0] == d(1)
+    assert seen[0] == (2, 0, False)  # first on_bar call is d2: AAA has its 2 warmup bars
+    assert seen[1] == (3, 0, False)
+    assert seen[2] == (4, 1, True)  # d4: CCC lists
+
+
+def test_delist_record_is_validated() -> None:
+    from bt.core.errors import InvariantError
+    from bt.core.events import DelistRecord
+
+    DelistRecord(d(5), C, 1.0, 50.0, "zero", 0.0)
+    with pytest.raises(InvariantError):
+        DelistRecord(d(5), C, 0.0, 50.0, "zero", 0.0)
+    with pytest.raises(InvariantError):
+        DelistRecord(d(5), C, 1.0, 50.0, "zero", -1.0)
+    with pytest.raises(InvariantError):
+        DelistRecord(d(5), C, 1.0, 50.0, "half", 0.0)  # pyright: ignore[reportArgumentType]
+
+
+def test_engine_config_rejects_a_bad_delisted_mark() -> None:
+    with pytest.raises(EngineError, match="delisted_mark"):
+        EngineConfig(delisted_mark="half")  # pyright: ignore[reportArgumentType]
+
+
+def test_zero_mark_removes_lots_and_raises_no_tax_event() -> None:
+    from bt.costs.tax import IndiaVDA
+    from bt.portfolio.lots import FifoLotBook
+
+    insts = (AAA, CCC)
+    log = EventLog()
+    pf = Portfolio(1000.0, insts)
+    model, lots = IndiaVDA(0.30, 0.04, 0.01), FifoLotBook()
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
+    strat = Hooked(insts, {d(1): [buy("b1", C, 10)]})
+    res = run_engine(
+        strat, EndFeed(insts, LIST_BARS), broker, pf, log, EngineConfig(), tax=model, lots=lots
+    )
+    assert lots.lots(C) == ()
+    assert [t.kind for t in res.taxes] == []  # the buy is no tax event; the write-off is a loss
+    assert res.delistings[0].value_lost == pytest.approx(500.0, abs=1e-9)
+    assert res.equity[-1].tds_held == 0.0
+
+
+def _perp(name: str) -> Instrument:
+    return Instrument(
+        name + "USDT",
+        name + "USDT",
+        InstrumentKind.PERP,
+        name,
+        "USDT",
+        0.001,
+        0.001,
+        5.0,
+        0.01,
+        0.0,
+        0.0,
+        20.0,
+        0.025,
+    )
+
+
+def test_perp_zero_delisting_loses_the_posted_margin_and_calls_on_liquidation() -> None:
+    from bt.core.tax import TaxEvent
+    from bt.portfolio.lots import FifoLotBook
+    from tests.support.tax_plugin import FlatTax
+
+    class Recording(FlatTax):
+        def __init__(self) -> None:
+            super().__init__(0.0)
+            self.calls: list[tuple[str, datetime, float, float]] = []
+
+        def on_liquidation(
+            self, symbol: str, ts: datetime, qty: float, price: float
+        ) -> list[TaxEvent]:
+            self.calls.append((symbol, ts, qty, price))
+            return []
+
+    insts = (_perp("P"), _perp("Q"))
+    ps, qs = "PUSDT", "QUSDT"
+    bars = [flat(qs, i, 100) for i in range(1, 7)] + [flat(ps, i, 100) for i in range(1, 5)]
+    log = EventLog()
+    pf = Portfolio(1000.0, insts, margin_leverage=2.0)
+    model, lots = Recording(), FifoLotBook()
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
+    strat = Hooked(insts, {d(1): [buy("b1", ps, 1.0)]})
+    res = run_engine(
+        strat, EndFeed(insts, bars), broker, pf, log, EngineConfig(), tax=model, lots=lots
+    )
+    # long 1 @100 posts 50; delisted at d5: the margin is lost, nothing else
+    (rec,) = res.delistings
+    assert (rec.ts, rec.symbol, rec.qty, rec.mark) == (d(5), ps, 1.0, "zero")
+    assert rec.value_lost == pytest.approx(50.0, abs=1e-9)
+    assert [e.equity for e in res.equity] == pytest.approx([1000] * 4 + [950, 950], abs=1e-9)
+    assert model.calls == [(ps, d(5), 1.0, pytest.approx(50.0, abs=1e-9))]  # bankruptcy 100 - 50
+    assert not res.liquidated
+    assert not res.liquidations
+    assert not res.final_positions
+
+
+def _perp_delisting(
+    mark: str, p_close_d3: float = 100.0, funding: Sequence[FundingEvent] = ()
+) -> tuple[EngineResult, list[tuple[str, datetime, float, float]]]:
+    from bt.core.tax import TaxEvent
+    from bt.portfolio.lots import FifoLotBook
+    from tests.support.tax_plugin import FlatTax
+
+    calls: list[tuple[str, datetime, float, float]] = []
+
+    class Recording(FlatTax):
+        def on_liquidation(
+            self, symbol: str, ts: datetime, qty: float, price: float
+        ) -> list[TaxEvent]:
+            calls.append((symbol, ts, qty, price))
+            return []
+
+    insts = (_perp("P"), _perp("Q"))
+    ps, qs = "PUSDT", "QUSDT"
+    pbars = [flat(ps, 1, 100), flat(ps, 2, 100), flat(ps, 3, p_close_d3)]
+    bars = [flat(qs, i, 100) for i in range(1, 7)] + pbars
+    log = EventLog()
+    pf = Portfolio(1000.0, insts, margin_leverage=2.0)
+    model, lots = Recording(0.0), FifoLotBook()
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
+    strat = Hooked(insts, {d(1): [buy("b1", ps, 1.0)]})
+    cfg = EngineConfig(delisted_mark=mark)  # pyright: ignore[reportArgumentType]
+    feed = EndFeed(insts, bars, funding)
+    return run_engine(strat, feed, broker, pf, log, cfg, tax=model, lots=lots), calls
+
+
+def test_perp_funding_before_the_delisting_step_is_still_paid() -> None:
+    # P's last bar is d3; funding at d3 08:00 (rate 0.01 on 1 @ mark 100 = 1 paid) arrives with
+    # the d4 step, which delists P. The funding is applied first and erodes the posted margin
+    # (50 -> 49), so the write-off loses 49: cash 1000 - 1 - 49 = 950.
+    ev = FundingEvent("PUSDT", d(3) + timedelta(hours=8), 0.01)
+    res, calls = _perp_delisting("zero", funding=[ev])
+    (f,) = res.funding
+    assert (f.symbol, f.amount, f.applied_ts) == ("PUSDT", pytest.approx(-1.0, abs=1e-9), d(4))
+    (rec,) = res.delistings
+    assert rec.value_lost == pytest.approx(49.0, abs=1e-9)
+    assert [e.equity for e in res.equity[2:4]] == pytest.approx([1000.0, 950.0], abs=1e-9)
+    assert res.equity[3].funding_paid == pytest.approx(1.0, abs=1e-9)
+    assert len(calls) == 1
+
+
+def test_perp_last_mark_closes_at_last_close_through_an_engine_fill() -> None:
+    # long 1 @100 (posted 50), last close 110: sold at 110, +10, no fee, no on_liquidation
+    res, calls = _perp_delisting("last", p_close_d3=110.0)
+    (f,) = [x for x in res.fills if x.order_id.startswith("bt-delist-")]
+    assert (f.ts, f.side, f.qty, f.price, f.fee) == (d(4), Side.SELL, 1.0, 110.0, 0.0)
+    (rec,) = res.delistings
+    assert (rec.mark, rec.value_lost, rec.last_price) == ("last", 0.0, 110.0)
+    assert [e.equity for e in res.equity[2:4]] == pytest.approx([1010.0, 1010.0], abs=1e-9)
+    assert res.equity[3].cash == pytest.approx(1010.0, abs=1e-9)
+    assert calls == []
+    assert not res.final_positions
+    rec_orders = [x for x in res.orders if x.order.id == f.order_id]
+    assert rec_orders[0].order.reduce_only
+
+
+SS_ON = EngineConfig(same_step_proceeds=True)
+SS_BARS = [flat(A, 1, 100), flat(A, 2, 100), flat(A, 3, 100), flat(B, 1, 50)] + [
+    flat(B, i, 50) for i in (2, 3)
+]
+
+
+def test_sale_credit_edge_cases() -> None:
+    got: dict[str, float] = {}
+
+    def hook(ctx: Context) -> Intent | None:
+        if ctx.now == d(2):
+            got["held"] = ctx.sale_credit(A, 4.0)
+            got["too_many"] = ctx.sale_credit(A, 4.001)
+            got["zero"] = ctx.sale_credit(A, 0.0)
+            got["negative"] = ctx.sale_credit(A, -1.0)
+            got["unheld"] = ctx.sale_credit(B, 1.0)
+        return None
+
+    run(SS_BARS, {d(1): [buy("b0", A, 4.0)]}, insts=(AAA, BBB), hook=hook, config=SS_ON)
+    assert got["held"] == pytest.approx(400.0 * 0.9945, abs=1e-9)  # default buy_buffer 0.0055
+    assert got["too_many"] == 0.0
+    assert got["zero"] == 0.0
+    assert got["negative"] == 0.0
+    assert got["unheld"] == 0.0
+
+
+def test_limit_sell_is_not_credited() -> None:
+    lim = Order("ls", A, Side.SELL, 10.0, OrderType.LIMIT, limit_price=100.0)
+    script = {d(1): [buy("b0", A, 10.0)], d(2): [lim, buy("bb", B, 20.0)]}
+    r = run(SS_BARS, script, insts=(AAA, BBB), config=SS_ON)
+    assert records(r, "bb") == [(d(2), OrderStatus.REJECTED, "insufficient_cash")]
+
+
+def test_open_market_sell_from_earlier_step_funds_buy() -> None:
+    bars = [flat(A, i, 100) for i in range(1, 5)] + [flat(B, i, 50) for i in range(1, 5)]
+    stop = Order("st", A, Side.SELL, 10.0, OrderType.STOP, stop_price=50.0)
+    script = {d(1): [buy("b0", A, 10.0)], d(2): [stop], d(3): [buy("bb", B, 20.0)]}
+    r = run(bars, script, insts=(AAA, BBB), config=SS_ON)
+    assert records(r, "bb")[0] == (
+        d(3),
+        OrderStatus.REJECTED,
+        "insufficient_cash",
+    )  # stop: no credit
+
+    # a market sell still open at the next step (no bar for A at d3's fill) is credited
+    bars2 = [flat(A, 1, 100), flat(A, 2, 100), flat(B, 1, 50), flat(B, 2, 50), flat(B, 3, 50)]
+    bars2 += [flat(A, 4, 100), flat(B, 4, 50)]
+    script2 = {d(1): [buy("b0", A, 10.0)], d(2): [sell("s", A, 10.0)], d(3): [buy("bb", B, 19.0)]}
+    r2 = run(bars2, script2, insts=(AAA, BBB), config=SS_ON)
+    assert records(r2, "s")[0][1] == OrderStatus.NEW
+    assert records(r2, "bb")[0] == (d(3), OrderStatus.NEW, "")
+
+
+def test_sells_validated_before_buys_in_record_order() -> None:
+    script = {d(1): [buy("b0", A, 5.0)], d(2): [buy("bb", B, 1.0), sell("s", A, 5.0)]}
+    r = run(SS_BARS, script, insts=(AAA, BBB), config=SS_ON)
+    ids = [x.order.id for x in r.result.orders if x.ts == d(2) and x.status == OrderStatus.NEW]
+    assert ids == ["s", "bb"]
+
+
+def test_sale_credit_is_zero_when_an_open_limit_sell_holds_the_position() -> None:
+    got: dict[str, float] = {}
+    lim = Order("ls", A, Side.SELL, 10.0, OrderType.LIMIT, limit_price=500.0)
+
+    def hook(ctx: Context) -> Intent | None:
+        if ctx.now == d(3):
+            got["all"] = ctx.sale_credit(A, 10.0)
+            got["one"] = ctx.sale_credit(A, 1.0)
+        return None
+
+    script = {d(1): [buy("b0", A, 10.0)], d(2): [lim]}
+    run(SS_BARS, script, insts=(AAA, BBB), hook=hook, config=SS_ON)
+    assert got["all"] == 0.0
+    assert got["one"] == 0.0
+
+
+def _two_lot_tax_run(b_qty: float) -> tuple[Run, dict[str, float]]:
+    """Lots 5 @ 100 and 5 @ 120; at d3 an open market sell of 4 (A has no bar at d4); at d4 the
+    strategy sells 6 and buys b_qty B at 50. Initial cash 1100, no fees or slippage, buffer 0.
+
+    Hand numbers at ref 120 (VDA 31.2%, TDS 1%): sell 4 is all lot 1: tax 4*20*0.312 = 24.96,
+    TDS 4.8, credit 480 - 29.76 = 450.24. Sell 6 skips those 4: 1 from lot 1 (gain 20) and 5 from
+    lot 2 (gain 0): tax 6.24, TDS 7.2, credit 720 - 13.44 = 706.56. Total 1156.8.
+    """
+    from bt.costs.tax import IndiaVDA
+    from bt.portfolio.lots import FifoLotBook
+
+    insts = (AAA, BBB)
+    bars = [flat(A, 1, 100), oc(A, 2, 100, 120), flat(A, 3, 120)]
+    bars += [flat(B, i, 50) for i in range(1, 5)]
+    got: dict[str, float] = {}
+
+    def hook(ctx: Context) -> Intent | None:
+        if ctx.now == d(4):
+            got["six"] = ctx.sale_credit(A, 6.0)
+            got["seven"] = ctx.sale_credit(A, 7.0)
+        return None
+
+    script = {
+        d(1): [buy("b1", A, 5.0)],
+        d(2): [buy("b2", A, 5.0)],
+        d(3): [sell("s4", A, 4.0)],
+        d(4): [sell("s6", A, 6.0), buy("bb", B, b_qty)],
+    }
+    log = EventLog()
+    pf = Portfolio(1100.0, insts)
+    model, lots = IndiaVDA(0.30, 0.04, 0.01), FifoLotBook()
+    broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
+    strat = Hooked(insts, script, hook=hook)
+    cfg = EngineConfig(same_step_proceeds=True, buy_buffer=0.0, close_at_end=False)
+    res = run_engine(strat, MemoryFeed(insts, bars), broker, pf, log, cfg, tax=model, lots=lots)
+    return Run(res, strat, 4), got
+
+
+def test_open_market_sell_and_same_step_sell_do_not_double_count_lots() -> None:
+    r, got = _two_lot_tax_run(23.13)  # cost 1156.5 <= 1156.8
+    assert got["six"] == pytest.approx(706.56, abs=1e-9)
+    assert got["seven"] == 0.0  # only 6 are free
+    assert records(r, "s4")[0][1] == OrderStatus.NEW
+    assert records(r, "s6")[0] == (d(4), OrderStatus.NEW, "")
+    assert records(r, "bb")[0] == (d(4), OrderStatus.NEW, "")
+    r2, _ = _two_lot_tax_run(23.14)  # cost 1157 > 1156.8
+    assert records(r2, "bb") == [(d(4), OrderStatus.REJECTED, "insufficient_cash")]

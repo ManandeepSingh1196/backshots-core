@@ -147,3 +147,14 @@ def test_remove_conserves_quantity(qtys: list[float], f_skip: float, f_rm: float
     assert cost >= 0.0
     b.remove("BTC", qty, 100.0, T4)
     assert b.qty("BTC") == pytest.approx(held - qty, abs=2e-9 * max(1.0, held))
+
+
+def test_write_off_drops_lots_and_returns_cost_basis() -> None:
+    b = _book()
+    b.add("ETH", 2.0, 10.0, T1)
+    assert b.write_off("BTC") == pytest.approx(250.0, abs=1e-9)
+    assert b.lots("BTC") == ()
+    assert b.qty("BTC") == 0.0
+    assert b.lots("ETH") == ((2.0, 10.0, T1),)  # symbols are independent
+    assert b.write_off("BTC") == 0.0  # nothing left: a no-op
+    assert b.write_off("NONE") == 0.0

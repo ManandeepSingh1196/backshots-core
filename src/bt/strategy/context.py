@@ -1,7 +1,7 @@
 """The strategy's only window on the world: read-only history, pinned to the bar just closed."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
@@ -63,6 +63,13 @@ class Context(Protocol):
         ...
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]: ...
+
+    def sale_credit(self, symbol: str, qty: float) -> float:
+        """Haircut net proceeds the engine credits a MARKET SELL of `qty` now:
+        qty * last_close * (1 - max fee) * (1 - buy_buffer) minus the sale's tax withholding.
+        0.0 when qty exceeds the free holding, qty <= 0, the symbol has no reference price yet,
+        or the run is perps. Pure; independent of `engine.same_step_proceeds`."""
+        ...
 
     def position(self, symbol: str) -> PositionView: ...
 
@@ -203,7 +210,15 @@ class StepContext:
     fresh, owned, read-only copies; no method takes a timestamp or reads the clock.
     """
 
-    __slots__ = ("_buy_buffer", "_instruments", "_log", "_now", "_portfolio", "_source")
+    __slots__ = (
+        "_buy_buffer",
+        "_instruments",
+        "_log",
+        "_now",
+        "_portfolio",
+        "_sale_credit",
+        "_source",
+    )
 
     def __init__(
         self,
@@ -213,7 +228,9 @@ class StepContext:
         instruments: Sequence[Instrument],
         log: EventLog,
         buy_buffer: float = 0.0,
+        sale_credit: Callable[[str, float], float] | None = None,
     ) -> None:
+        self._sale_credit = sale_credit
         self._now = ensure_utc(now, "StepContext.now")
         if not math.isfinite(buy_buffer) or not 0.0 <= buy_buffer < 1.0:
             raise EngineError(f"StepContext: buy_buffer must be in [0, 1), got {buy_buffer!r}")
@@ -325,6 +342,12 @@ class StepContext:
         if any(x.ts > y.ts for x, y in pairwise(events)):
             raise EngineError(f"funding_history({symbol!r}) events are not ascending")
         return events
+
+    def sale_credit(self, symbol: str, qty: float) -> float:
+        self._known(symbol)
+        if self._sale_credit is None:
+            return 0.0
+        return self._sale_credit(symbol, qty)
 
     def position(self, symbol: str) -> PositionView:
         self._known(symbol)

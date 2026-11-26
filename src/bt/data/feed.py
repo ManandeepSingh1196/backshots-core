@@ -93,6 +93,9 @@ class ParquetFeed:
     bar (no limit once exhausted), and return read-only views of read-only feed storage (ts
     strictly increasing, no NaT); funding ts are floored to the minute; trailing_funding() raises
     LookAheadError until steps() has been fully consumed; the step sequence is deterministic.
+    Every symbol has at least one bar in the window but need not have one at every step: a step
+    holds only the symbols with a bar at its ts, and history() of a symbol before its first
+    bar holds only its warmup rows (normally none).
     """
 
     def __init__(
@@ -144,13 +147,7 @@ class ParquetFeed:
         for sym, bars in window_bars.items():
             if not bars:
                 raise DataError(f"{sym} has no bars in [{start.isoformat()}, {end.isoformat()})")
-        for label, ts in (("first", step_ts[0]), ("last", step_ts[-1])):
-            for sym in sorted(window_bars):
-                if ts not in window_bars[sym]:
-                    raise DataError(
-                        f"{sym} does not cover the window: no bar at the {label} step "
-                        f"{ts.isoformat()}"
-                    )
+        self._last_bar = {sym: max(bars) for sym, bars in window_bars.items()}
 
         # Events after the last step but within one bar are trailing: they never reach
         # funding_history() (L = last step ts); later ones are dropped.
@@ -258,6 +255,13 @@ class ParquetFeed:
 
     def instruments(self) -> Sequence[Instrument]:
         return self._instruments
+
+    def last_bar_ts(self, symbol: str) -> datetime:
+        """Ts of the symbol's last bar in the window. Engine-only: strategies never see it."""
+        ts = self._last_bar.get(symbol)
+        if ts is None:
+            raise DataError(f"last_bar_ts: unknown symbol {symbol!r}")
+        return ts
 
     def steps(self) -> Iterator[Step]:
         if self._started:

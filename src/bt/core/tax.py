@@ -58,6 +58,10 @@ class LotBook(Protocol):
 
     def peek_cost(self, symbol: str, qty: float, skip_qty: float = 0.0) -> float: ...
 
+    def write_off(self, symbol: str) -> float:
+        """Drop all lots of `symbol` (no sale, no tax event); returns the cost basis removed."""
+        ...
+
 
 class TaxModel(Protocol):
     """Turns fills, funding and period ends into TaxEvents."""

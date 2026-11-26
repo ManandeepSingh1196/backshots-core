@@ -228,6 +228,9 @@ def _disposal_sources(result: EngineResult) -> dict[tuple[datetime, str], list[t
     if result.perp:
         for liq in result.liquidations:
             events.append((liq.ts, _liq_rank(liq.phase), 0, liq.symbol, 0.0))
+        for d in result.delistings:  # a zero-marked perp closes like a liquidation
+            if d.mark == "zero":
+                events.append((d.ts, 3, 0, d.symbol, 0.0))
     events.sort(key=lambda x: (x[0], x[1], x[2]))
     held: dict[str, float] = {}
     out: dict[tuple[datetime, str], list[tuple[int, int]]] = {}
@@ -289,7 +292,8 @@ def orders_frame(result: EngineResult) -> pl.DataFrame:
 
 
 def messages_frame(result: EngineResult) -> pl.DataFrame:
-    """One row per LogRecord; fields is a canonical JSON object."""
+    """One row per LogRecord (delistings are logged by the engine as "delisted" rows); fields is
+    a canonical JSON object."""
     msgs = result.messages
     cols: Mapping[str, Sequence[object]] = {
         "ts": [m.ts for m in msgs],
