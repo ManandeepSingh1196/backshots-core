@@ -256,6 +256,15 @@ def _performance(config: RunConfig, m: Mapping[str, float], width: int) -> list[
         row("Calmar", "calmar", ".2f"),
         row(f"Final equity {config.run.report_currency}", "final_equity_report", "money"),
     ]
+    if _g(m, "deferred_tax_usdt") > 0.0 and not untaxed:
+        rows.append(
+            [
+                f"Final equity {config.run.report_currency}, after tax if closed at last price",
+                _money(m["final_equity_report_pre_tax"]),
+                _money(m["final_equity_report_after_tax_liquidation"]),
+                "",
+            ]
+        )
     out = ["Performance"]
     out += _table(["metric", "pre-tax", "after-tax", "BTC buy&hold"], rows)
     if not _untaxed(config):
@@ -345,6 +354,13 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         f"({_usdt(_g(m, 'tds_held_end_usdt'))} USDT), counted in after-tax equity as a receivable",
         width,
     )
+    if _g(m, "tax_payable_end_usdt") > 0.0:
+        out += _wrap(
+            f"Tax payable at end: {_money(_g(m, 'tax_payable_end_report'), cur)} "
+            f"({_usdt(_g(m, 'tax_payable_end_usdt'))} USDT), perp tax due but not yet debited "
+            "for lack of cash; deducted from after-tax equity",
+            width,
+        )
     out += _wrap(TAX_NOTE, width)
     return out
 

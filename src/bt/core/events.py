@@ -119,8 +119,8 @@ class EquitySnapshot:
     """One per step, after marking at the bar's close.
 
     Invariants: ts is UTC; all floats finite; gross_exposure, slippage_paid, tax_paid and
-    tds_held >= 0 (fees_paid may be negative for rebates); gross_exposure >= |net_exposure| within
-    a relative tolerance.
+    tds_held and tax_payable >= 0 (fees_paid may be negative for rebates); gross_exposure >=
+    |net_exposure| within a relative tolerance.
     """
 
     ts: datetime
@@ -134,6 +134,7 @@ class EquitySnapshot:
     funding_paid: float = 0.0
     tax_paid: float = 0.0
     tds_held: float = 0.0
+    tax_payable: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "EquitySnapshot.ts"))
@@ -149,11 +150,13 @@ class EquitySnapshot:
             funding_paid=self.funding_paid,
             tax_paid=self.tax_paid,
             tds_held=self.tds_held,
+            tax_payable=self.tax_payable,
         )
         _require(self.gross_exposure >= 0, "EquitySnapshot: gross_exposure must be >= 0")
         _require(self.slippage_paid >= 0, "EquitySnapshot: slippage_paid must be >= 0")
         _require(self.tax_paid >= 0, "EquitySnapshot: tax_paid must be >= 0")
         _require(self.tds_held >= 0, "EquitySnapshot: tds_held must be >= 0")
+        _require(self.tax_payable >= 0, "EquitySnapshot: tax_payable must be >= 0")
         _require(
             self.gross_exposure
             >= abs(self.net_exposure) - _EXPOSURE_REL_TOL * max(1.0, self.gross_exposure),

@@ -159,7 +159,7 @@ uv run bt gate        --grid grid.toml --config run.toml --dataset validation --
 - `sweep` runs every combination on a parameter grid. A grid file is a `[params]` table of lists, like `lookback = [20, 40, 60, 90]`.
 - `walkforward` picks the best parameters on one window and tests them on the next.
 - `stress` reruns a finished run with doubled fees, doubled slippage, a bar of delay, and so on.
-- `gate` combines all of these into a single pass or fail. It also adds a regime breakdown, a parameter stability check, and a deflated Sharpe that adjusts for how many variants you've tried. You can set the thresholds in `[research.gate]`.
+- `gate` combines all of these into a single pass or fail. With `close_at_end = false` it judges the after-tax liquidation value, the after-tax equity minus the tax due if every open position were closed at the last close. It also adds a regime breakdown, a parameter stability check, and a deflated Sharpe that adjusts for how many variants you've tried. You can set the thresholds in `[research.gate]`.
 
 All four commands work on perp configs too, with tax on, and report the after-tax numbers. The benchmark stays BTCUSDT spot. The gate also counts liquidations.
 

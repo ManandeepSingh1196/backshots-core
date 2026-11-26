@@ -336,3 +336,21 @@ def test_daily_returns_one_per_utc_day_at_1h() -> None:
     assert r[0] == pytest.approx(eq[23] / eq[0] - 1.0, abs=1e-12)
     assert r[1] == pytest.approx(eq[47] / eq[23] - 1.0, abs=1e-12)
     assert r[2] == pytest.approx(eq[71] / eq[47] - 1.0, abs=1e-12)
+
+
+def test_judged_after_tax_curve_ends_at_the_liquidation_value() -> None:
+    from bt.research.simulate import _judged_after_tax  # pyright: ignore[reportPrivateUsage]
+
+    curve_in = [1000.0, 1050.0, 1100.0]
+    metrics = {"deferred_tax_usdt": 31.2, "final_equity_usdt_after_tax_liquidation": 1068.8}
+    out = _judged_after_tax(curve_in, metrics)
+    assert out[:2] == (1000.0, 1050.0)
+    assert out[-1] == pytest.approx(1068.8, abs=1e-9)
+    # total return, final drawdown and CAGR of the judged curve include the deferred tax
+    ts = daily(dt.date(2024, 1, 1), 3)
+    stats = curve_stats(ts, list(out), "1d")
+    assert stats.total_return == pytest.approx(0.0688, abs=1e-12)
+    # no deferred tax: the curve is untouched
+    same = _judged_after_tax(curve_in, {"deferred_tax_usdt": 0.0})
+    assert same == (1000.0, 1050.0, 1100.0)
+    assert _judged_after_tax(curve_in, {}) == (1000.0, 1050.0, 1100.0)

@@ -72,6 +72,9 @@ class NoTax:
     ) -> float:
         return 0.0
 
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        return 0.0
+
 
 def _rate(name: str, value: float) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value < 1.0:
@@ -239,6 +242,24 @@ class IndiaVDA:
             gain -= fee
         return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
 
+    def _spot_deferred(self, symbol: str, qty: float, price: float, lots: LotBook) -> float:
+        gain = qty * price - lots.peek_cost(symbol, qty)
+        return self.effective_rate * max(gain, 0.0)  # the hypothetical close has fee 0
+
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        """Per-symbol sum of rate x max(gain, 0) of closing every position; no offset."""
+        parts: list[float] = []
+        for symbol, (qty, price) in sorted(positions.items()):
+            _check_price_fee(price, 0.0)
+            if qty == 0.0:
+                continue
+            if symbol in self._perp_symbols:
+                gain = _peek_gain(self._perp_lots.get(symbol, []), abs(qty), price, 0.0)
+                parts.append(self.effective_rate * max(gain, 0.0))
+            else:
+                parts.append(self._spot_deferred(symbol, qty, price, lots))
+        return math.fsum(parts)
+
 
 class IndiaSpecBusiness:
     """Sensitivity model: spot as `IndiaVDA`, perp P&L as business income netted per FY.
@@ -280,6 +301,7 @@ class IndiaSpecBusiness:
         self._perp_symbols: set[str] = set()
         self._net: dict[int, float] = {}  # fiscal year -> perp net
         self._liability: dict[int, float] = {}  # fiscal year -> liability accrued so far
+        self._current_fy: int | None = None  # fiscal year of the latest perp accrual
 
     @property
     def effective_rate(self) -> float:
@@ -314,6 +336,7 @@ class IndiaSpecBusiness:
         already accrued is not re-accrued when an earlier FY changes. A zero change still
         emits an event."""
         fy = fiscal_year(ts)
+        self._current_fy = fy
         net = self._net.get(fy, 0.0) + delta_net
         self._net[fy] = net
         taxable = max(net - self._carry_available(fy), 0.0)
@@ -366,6 +389,10 @@ class IndiaSpecBusiness:
 
     def on_period_end(self, ts: datetime) -> list[TaxEvent]:
         # Perp carry is derived from the per-year nets, so only spot TDS needs a release here.
+        # A new fiscal year starts: the hypothetical close uses its carry window.
+        now_fy = fiscal_year(ensure_utc(ts, "on_period_end ts"))
+        if self._current_fy is not None and now_fy > self._current_fy:
+            self._current_fy = now_fy
         return self._vda.on_period_end(ts)
 
     def sale_withholding(
@@ -381,6 +408,30 @@ class IndiaSpecBusiness:
             _check_price_fee(price, fee)
             return 0.0  # no perp TDS
         return self._vda.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
+
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        """Spot as IndiaVDA; perps: liability(net + U, carry) - liability(net, carry), >= 0.
+
+        U is the unrealised gain of every open perp at its price (fee 0); net and carry are the
+        current fiscal year's perp net so far and the losses still available to it."""
+        spot = {s: p for s, p in positions.items() if s not in self._perp_symbols}
+        spot_tax = self._vda.deferred_tax(spot, lots)
+        unrealised: list[float] = []
+        for symbol, (qty, price) in sorted(positions.items()):
+            pos = self._perp_pos.get(symbol)
+            if symbol not in self._perp_symbols or qty == 0.0 or pos is None or pos[0] == 0.0:
+                continue
+            _check_price_fee(price, 0.0)
+            unrealised.append(pos[0] * (price - pos[1]))
+        fy = self._current_fy
+        if fy is None or not unrealised:
+            return spot_tax
+        net = self._net.get(fy, 0.0)
+        carry = self._carry_available(fy)
+        u = math.fsum(unrealised)
+        before = max(net - carry, 0.0)
+        after = max(net + u - carry, 0.0)
+        return spot_tax + self.effective_rate * max(after - before, 0.0)
 
 
 def _consume(book: list[list[float]], qty: float, price: float, tol: float) -> float:
@@ -478,6 +529,27 @@ class _CheckedPlugin:
             raise self._bad("has no callable on_liquidation (required on a perp run)")
         call = cast("Callable[[str, datetime, float, float], list[TaxEvent]]", inner)
         return self._call("on_liquidation", lambda: call(symbol, ts, qty, price))
+
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        inner = cast("object", getattr(self._inner, "deferred_tax", None))
+        if not callable(inner):
+            raise self._bad("has no callable deferred_tax (add it or set close_at_end = true)")
+        call = cast("Callable[[Mapping[str, tuple[float, float]], LotBook], object]", inner)
+        try:
+            raw = call(positions, lots)
+        except Exception as exc:
+            raise self._bad(f"deferred_tax raised {exc!r}") from exc
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int | float)
+            or not math.isfinite(raw)
+            or raw < 0.0
+        ):
+            raise self._bad(f"deferred_tax must be a finite number >= 0, got {raw!r}")
+        return float(raw)
+
+    def has_deferred_tax(self) -> bool:
+        return callable(getattr(self._inner, "deferred_tax", None))
 
     def has_on_liquidation(self) -> bool:
         return callable(getattr(self._inner, "on_liquidation", None))

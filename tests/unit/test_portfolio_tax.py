@@ -6,6 +6,8 @@ import pytest
 from bt.core.errors import InvariantError, PortfolioError
 from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
+from bt.costs.tax import IndiaVDA
+from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 
 T = datetime(2024, 5, 1, tzinfo=UTC)
@@ -144,3 +146,74 @@ def test_business_accrual_over_cash_raises_and_changes_nothing() -> None:
     assert (p.cash, p.tds_held, _paid(p)) == (1000.0, 0.0, 0.0)
     p.apply_tax(_ev("business_accrual", 1000.0))  # exactly the cash is fine
     assert p.cash == pytest.approx(0.0, abs=1e-9)
+
+
+# --- tax payable (T105): perp tax beyond the available cash waits, then settles ---------------
+
+
+def _repro() -> tuple[Portfolio, IndiaVDA, FifoLotBook]:
+    inst = _inst(InstrumentKind.PERP)
+    p = Portfolio(1100.0, [inst], margin_leverage=10.0)
+    model, lots = IndiaVDA(tds_rate=0.0), FifoLotBook()
+    for oid, side, price in (("b1", Side.BUY, 100.0), ("b2", Side.BUY, 1000.0)):
+        _trade(p, model, lots, inst, oid, side, price)
+    return p, model, lots
+
+
+def _trade(
+    p: Portfolio,
+    model: IndiaVDA,
+    lots: FifoLotBook,
+    inst: Instrument,
+    oid: str,
+    side: Side,
+    px: float,
+) -> None:
+    fill = Fill(oid, "AAAUSDT", T, side, 10.0, px, 0.0, 0.0, False)
+    p.apply_fill(fill)
+    p.mark(T, {"AAAUSDT": px})
+    for event in model.on_fill(fill, lots, inst):
+        p.apply_tax(event)
+
+
+def test_payable_repro_scale_in_then_sell_half() -> None:
+    p, model, lots = _repro()
+    assert p.available_cash == pytest.approx(0.0, abs=1e-9)
+    _trade(p, model, lots, _inst(InstrumentKind.PERP), "s1", Side.SELL, 550.0)
+    # average entry 550 -> realised 0; 550 margin released; FIFO gain 4500, tax 1404.
+    assert p.tax_payable == pytest.approx(1404.0 - 550.0, abs=1e-9)
+    assert p.available_cash == pytest.approx(0.0, abs=1e-9)
+    snap = p.snapshot()
+    assert snap.tax_paid == pytest.approx(1404.0, abs=1e-9)
+    assert snap.tax_payable == pytest.approx(854.0, abs=1e-9)
+    assert p.equity == pytest.approx(550.0, abs=1e-9)  # cash 550, remaining 10 @ 550 flat
+    assert p.equity - p.tax_payable == pytest.approx(-304.0, abs=1e-9)
+    # identity: equity - initial == realised + unrealised - fees - funding - tax_paid + payable
+    assert p.equity - 1100.0 == pytest.approx(0.0 - 1404.0 + 854.0, abs=1e-9)
+
+
+def test_payable_settles_from_released_margin_of_the_next_sale() -> None:
+    p, model, lots = _repro()
+    inst = _inst(InstrumentKind.PERP)
+    _trade(p, model, lots, inst, "s1", Side.SELL, 550.0)
+    _trade(p, model, lots, inst, "s2", Side.SELL, 550.0)  # FIFO loss (550-1000) x 10: no tax
+    assert p.tax_payable == pytest.approx(854.0 - 550.0, abs=1e-9)
+    assert p.available_cash == pytest.approx(0.0, abs=1e-9)
+    assert p.snapshot().tax_paid == pytest.approx(1404.0, abs=1e-9)
+    assert p.positions() == {}
+
+
+def test_payable_never_goes_negative_and_available_cash_stays_non_negative() -> None:
+    p, model, lots = _repro()
+    inst = _inst(InstrumentKind.PERP)
+    _trade(p, model, lots, inst, "s1", Side.SELL, 550.0)
+    p.apply_tax(TaxEvent(T, "AAAUSDT", "business_accrual", 1.0, -1000.0, 2024))  # a refund
+    assert p.tax_payable == 0.0
+    assert p.available_cash == pytest.approx(146.0, abs=1e-9)
+
+
+def test_spot_tax_beyond_cash_still_raises() -> None:
+    p = _p()
+    with pytest.raises(PortfolioError, match="would leave cash"):
+        p.apply_tax(_ev("disposal", 2000.0))
+    assert p.tax_payable == 0.0

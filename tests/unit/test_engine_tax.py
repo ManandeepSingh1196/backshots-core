@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 import polars as pl
 import pytest
 
-from bt.core.errors import EngineError
+from bt.core.errors import ConfigError, EngineError
 from bt.core.events import EventLog, OrderRecord
 from bt.core.tax import LotBook, TaxEvent, TaxModel
 from bt.core.types import (
@@ -395,6 +395,7 @@ def perp_run(
     leverage: float = 2.0,
     funding: Sequence[FundingEvent] = (),
     strategy: Strategy | None = None,
+    config: EngineConfig = PERP_CFG,
 ) -> Out:
     log = SeqLog()
     pf = Portfolio(cash, (PP,), margin_leverage=leverage)
@@ -402,7 +403,7 @@ def perp_run(
     broker = BrokerSim((PP,), VenueFees(), FixedBps(0), pf.view(), log, tax=tax, lots=lots)
     strat = strategy or ScriptedStrategy(ScriptedStrategy.Params(), (PP,), script)
     feed = MemoryFeed((PP,), bars, funding)
-    return Out(run_engine(strat, feed, broker, pf, log, PERP_CFG, tax=tax, lots=lots), log)
+    return Out(run_engine(strat, feed, broker, pf, log, config, tax=tax, lots=lots), log)
 
 
 def mkt(oid: str, side: Side, qty: float) -> Order:
@@ -684,3 +685,142 @@ def test_perp_trades_frame_orders_liquidation_and_funding_tax_rows_with_their_so
     fund = [FundingEvent("PUSDT", dd(3), -0.002)]
     out = perp_run(bars, {dd(1): [mkt("b", Side.BUY, 1.0)]}, IndiaVDA(), funding=fund)
     assert _seq(out, dd(3)) == [("funding", "funding"), ("tax", "funding")]
+
+
+# --- deferred tax and tax payable (T105) --------------------------------------------------
+OPEN_CFG = EngineConfig(
+    max_drawdown_kill=None, rebalance_band=0.0, buy_buffer=0.0, close_at_end=False
+)
+
+
+def test_spot_open_position_deferred_tax_hand_numbers() -> None:
+    # Buy 2 @100 (fills d2 open), last close 150: G = 2 x 50 = 100, deferred 0.312 x 100.
+    bars = rotation_bars(T0, [100, 100, 150], [50, 50, 50])
+    script = {T0: [Order("b", BTC, Side.BUY, 2.0)]}
+    out = taxed(bars, scripted(script), cash=1000.0)
+    res = out.result
+    assert res.deferred_tax == pytest.approx(31.2, abs=TOL)
+    last = res.equity[-1]
+    assert last.equity == pytest.approx(1000 - 200 + 300, abs=TOL)  # mark-to-market 1100
+    assert last.equity - res.deferred_tax == pytest.approx(1068.8, abs=TOL)
+    assert len(res.final_positions) == 1  # nothing was sold, no tax event
+    assert res.taxes == ()
+
+
+def test_two_symbols_gain_and_loss_do_not_offset() -> None:
+    bars = rotation_bars(T0, [100, 100, 150], [100, 100, 60])
+    script = {T0: [Order("a", BTC, Side.BUY, 2.0), Order("b", ETH, Side.BUY, 1.0)]}
+    res = taxed(bars, scripted(script), cash=1000.0).result
+    assert res.deferred_tax == pytest.approx(0.312 * 100.0, abs=TOL)  # BTC +100, ETH -40
+
+
+def test_close_at_end_true_has_zero_deferred_tax() -> None:
+    bars = rotation_bars(T0, [100, 100, 150], [50, 50, 50])
+    cfg = EngineConfig(max_drawdown_kill=None, close_at_end=True)
+    res = taxed(bars, scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]}), cash=1000.0, config=cfg)
+    assert res.result.deferred_tax == 0.0
+
+
+def test_no_tax_model_has_zero_deferred_tax() -> None:
+    bars = rotation_bars(T0, [100, 100, 150], [50, 50, 50])
+    res = go(bars, scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]}), cash=1000.0).result
+    assert res.deferred_tax == 0.0
+    res = go(
+        bars,
+        scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]}),
+        cash=1000.0,
+        tax=NoTax(),
+        lots=FifoLotBook(),
+    ).result
+    assert res.deferred_tax == 0.0
+
+
+def test_perp_short_deferred_tax() -> None:
+    # Short 1 @110 (fills at d2 open), last close 100: gain 10, deferred 0.312 x 10.
+    bars = [pbar(1, 110), pbar(2, 110), pbar(3, 100)]
+    script = {dd(1): [mkt("s", Side.SELL, 1.0)]}
+    out = perp_run(bars, script, IndiaVDA(), config=OPEN_CFG)
+    assert out.result.deferred_tax == pytest.approx(3.12, abs=TOL)
+
+
+def test_plugin_without_deferred_tax_is_a_config_error_only_when_positions_stay_open() -> None:
+    target = "tests.support.tax_plugin:flat_tax_no_deferred"
+    bars = rotation_bars(T0, [100, 100, 150], [50, 50, 50])
+    strat = scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]})
+    with pytest.raises(ConfigError, match=target) as err:
+        go(
+            bars,
+            strat,
+            cash=1000.0,
+            tax=load_tax_plugin(target, {"rate": 0.3}),
+            lots=FifoLotBook(),
+        )
+    assert "close_at_end = true" in str(err.value)
+    closing = EngineConfig(max_drawdown_kill=None, close_at_end=True)
+    go(
+        bars,
+        scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]}),
+        cash=1000.0,
+        config=closing,
+        tax=load_tax_plugin(target, {"rate": 0.3}),
+        lots=FifoLotBook(),
+    )
+
+
+def test_plugin_with_deferred_tax_runs() -> None:
+    target = "tests.support.tax_plugin:flat_tax"
+    bars = rotation_bars(T0, [100, 100, 150], [50, 50, 50])
+    res = go(
+        bars,
+        scripted({T0: [Order("b", BTC, Side.BUY, 2.0)]}),
+        cash=1000.0,
+        tax=load_tax_plugin(target, {"rate": 0.3}),
+        lots=FifoLotBook(),
+    ).result
+    assert res.deferred_tax == pytest.approx(30.0, abs=TOL)
+
+
+def test_perp_tax_payable_repro_through_the_engine() -> None:
+    # initial 1100, leverage 10: buy 10 @100, buy 10 @1000, sell 10 @550 (FIFO tax 1404 > the 550
+    # margin released): payable 854, logged once, tax_paid 1404, the run does not abort.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 1000), pbar(4, 550), pbar(5, 550)]
+    script = {
+        dd(1): [mkt("b1", Side.BUY, 10.0)],
+        dd(2): [mkt("b2", Side.BUY, 10.0)],
+        dd(3): [mkt("s1", Side.SELL, 10.0)],
+    }
+    out = perp_run(bars, script, IndiaVDA(tds_rate=0.0), cash=1100.0, leverage=10.0)
+    last = out.result.equity[-1]
+    # the remaining 10 @550 is closed at the end at 550: FIFO loss (550-1000) x 10, no tax
+    assert last.tax_paid == pytest.approx(1404.0, abs=TOL)
+    assert last.tax_payable == pytest.approx(854.0 - 550.0, abs=TOL)
+    notes = [m for m in out.result.messages if m.message == "tax_payable"]
+    assert len(notes) == 1
+    assert dict(notes[0].fields)["amount"] == pytest.approx(854.0, abs=TOL)
+    assert dict(notes[0].fields)["symbol"] == "PUSDT"
+
+
+def test_perp_tds_never_pushes_available_cash_below_zero() -> None:
+    # The tax-payable repro with perp TDS on: TDS is capped at available cash, not wallet cash.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 1000), pbar(4, 550), pbar(5, 550)]
+    script = {
+        dd(1): [mkt("b1", Side.BUY, 10.0)],
+        dd(2): [mkt("b2", Side.BUY, 10.0)],
+        dd(3): [mkt("s1", Side.SELL, 10.0)],
+    }
+    pf = Portfolio(1100.0, (PP,), margin_leverage=10.0)
+    tax, lots = IndiaVDA(perp_tds_rate=0.01), FifoLotBook()
+    strat = ScriptedStrategy(ScriptedStrategy.Params(), (PP,), script)
+    seen: list[float] = []
+
+    class Watch(EventLog):
+        def record_equity(self, snap: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
+            seen.append(pf.available_cash)
+            super().record_equity(snap)  # pyright: ignore[reportArgumentType]
+
+    watch = Watch()
+    broker = BrokerSim((PP,), VenueFees(), FixedBps(0), pf.view(), watch, tax=tax, lots=lots)
+    run_engine(strat, MemoryFeed((PP,), bars), broker, pf, watch, PERP_CFG, tax=tax, lots=lots)
+    assert seen
+    assert min(seen) >= -1e-6
+    assert pf.available_cash >= -1e-6

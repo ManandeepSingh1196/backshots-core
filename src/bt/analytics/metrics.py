@@ -340,12 +340,13 @@ def tax_by_fiscal_year(
 
 
 def _pre_tax_curve(result: EngineResult, pre_tax: EngineResult | None) -> list[float]:
-    """The pre-tax equity curve: the shadow run's equity when given, else equity + tax_paid.
+    """The pre-tax equity curve: the shadow run's equity when given, else equity + tax_paid -
+    tax_payable (the part of tax_paid not yet debited from cash).
 
     The shadow's snapshot timestamps must equal the result's exactly, else InvariantError."""
     snaps = result.equity
     if pre_tax is None:
-        return [s.equity + s.tax_paid for s in snaps]
+        return [s.equity + s.tax_paid - s.tax_payable for s in snaps]
     shadow = pre_tax.equity
     if [s.ts for s in shadow] != [s.ts for s in snaps]:
         raise InvariantError("pre_tax run's equity timestamps differ from the result's")
@@ -364,6 +365,17 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
     gains += math.fsum(v for v in business.values() if v > 0)  # a year's perp net, when positive
     m["tds_held_end_usdt"] = float(last.tds_held)
     m["tds_held_end_report"] = float(last.tds_held * fx)
+    m["tax_payable_end_usdt"] = float(last.tax_payable)
+    m["tax_payable_end_report"] = float(last.tax_payable * fx)
+    deferred = float(result.deferred_tax)
+    m["deferred_tax_usdt"] = deferred
+    m["deferred_tax_report"] = float(deferred * fx)
+    m["final_equity_usdt_after_tax_liquidation"] = float(
+        m["final_equity_usdt_after_tax"] - deferred
+    )
+    m["final_equity_report_after_tax_liquidation"] = float(
+        m["final_equity_report_after_tax"] - deferred * fx
+    )
     m["tax_effective_rate"] = float(m["cost_tax_usdt"] / gains) if gains > 0 else _NAN
     m["n_disposals"] = float(len(disposals))
     m["n_loss_disposals"] = float(sum(e.taxable_amount <= 0 for e in disposals))
@@ -392,7 +404,7 @@ def compute_metrics(
     """Return every metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
     ts = [s.ts for s in snaps]
-    after = [s.equity + s.tds_held for s in snaps]
+    after = [s.equity + s.tds_held - s.tax_payable for s in snaps]
     pre = _pre_tax_curve(result, pre_tax)
     m: dict[str, float] = {}
 

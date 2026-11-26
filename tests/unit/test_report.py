@@ -581,3 +581,24 @@ def test_no_delistings_section_without_delistings() -> None:
     text = render(meta=make_meta(coverage=()))
     assert "Delistings" not in text.splitlines()
     assert STALE_DATA_WARNING not in " ".join(text.split())
+
+
+def test_liquidation_row_only_when_deferred_tax_is_positive() -> None:
+    m = vda_metrics()
+    assert "if closed at last price" not in render(m, config=tax_config())
+    m.update(
+        {
+            "deferred_tax_usdt": 31.2,
+            "final_equity_report_after_tax_liquidation": 90848.0,
+        }
+    )
+    text = render(m, config=tax_config())
+    (row,) = [ln for ln in text.splitlines() if "if closed at last price" in ln]
+    assert "90,848.00" in row or "90848" in row
+
+
+def test_tax_payable_line_only_when_positive() -> None:
+    m = vda_metrics()
+    assert "Tax payable at end" not in render(m, config=tax_config())
+    m.update({"tax_payable_end_usdt": 304.0, "tax_payable_end_report": 25840.0})
+    assert "Tax payable at end" in " ".join(render(m, config=tax_config()).split())

@@ -463,3 +463,24 @@ def test_untagged_events_land_in_the_none_row(tmp_path: Path) -> None:
 def test_india_vda_report_labels_india_fy(tmp_path: Path) -> None:
     res = run("india_vda", tmp_path)
     assert "India FY" in read_run(res.run_dir).report.splitlines()
+
+
+def test_close_at_end_true_has_zero_deferred_tax_and_equal_finals(tmp_path: Path) -> None:
+    m = run("india_vda", tmp_path).metrics
+    assert m["deferred_tax_usdt"] == 0.0
+    assert m["final_equity_usdt_after_tax_liquidation"] == m["final_equity_usdt_after_tax"]
+    assert m["final_equity_report_after_tax_liquidation"] == m["final_equity_report_after_tax"]
+
+
+def test_open_positions_report_the_liquidation_value(tmp_path: Path) -> None:
+    cfg = golden("india_vda")
+    cfg = cfg.model_copy(update={"run": cfg.run.model_copy(update={"close_at_end": False})})
+    res = run_backtest(cfg, data_dir=FIXTURE_DIR, runs_dir=tmp_path / "open")
+    m = res.metrics
+    assert res.metrics["cost_tax_usdt"] == 0.0  # nothing was sold, nothing taxed yet
+    assert m["deferred_tax_usdt"] > 0.0
+    assert m["final_equity_usdt_after_tax_liquidation"] == pytest.approx(
+        m["final_equity_usdt_after_tax"] - m["deferred_tax_usdt"], abs=TOL
+    )
+    text = (res.run_dir / "report.txt").read_text()
+    assert "if closed at last price" in text

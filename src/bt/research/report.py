@@ -529,6 +529,9 @@ def render_gate(run: GateRun, *, width: int = 100) -> str:
         verdict += "   tax not modelled; after-tax = pre-tax"
     out += _wrap(verdict, width, "  ")
     out.append(f"scope: {run.result.scope}")
+    first = folds[0].test.config if folds else None
+    if first is not None and not untaxed and not first.run.close_at_end:
+        out.append("after-tax = liquidation value (close_at_end = false)")
 
     out += ["", "Evidence (fixed config on the walk-forward test windows)"]
     out += _table(["measure", "pre-tax", "after-tax"], _measure_rows(run, untaxed), width)

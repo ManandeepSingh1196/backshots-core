@@ -90,6 +90,8 @@ def test_equity_identities_hold(
         assert abs(p.equity - (spot_equity + perp_equity)) <= TOL
         unrealised = sum(v.unrealized_pnl for v in p.positions().values())
         lhs = p.equity - (SPOT_CASH + PERP_CASH)
-        rhs = s.realized_pnl + unrealised - s.fees_paid - s.funding_paid - s.tax_paid
+        rhs = (
+            s.realized_pnl + unrealised - s.fees_paid - s.funding_paid - s.tax_paid + s.tax_payable
+        )
         assert abs(lhs - rhs) <= TOL
         assert abs(s.equity - p.equity) <= TOL

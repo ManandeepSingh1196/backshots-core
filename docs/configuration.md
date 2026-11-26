@@ -28,6 +28,8 @@ close_at_end = true            # sell everything on the last bar so the results 
 seed = 7                       # seed for anything random
 ```
 
+With `close_at_end = false` the positions stay open at the end. With a tax model on, the run still reports the after-tax equity it has realised, and also a liquidation value: the after-tax equity minus the tax that would be due if every open position were closed at the last close (no fee on that hypothetical close). The report adds a row for it, the metrics have `deferred_tax_usdt` and `final_equity_usdt_after_tax_liquidation`, and `bt gate` judges the liquidation value. A tax plugin needs a `deferred_tax(positions, lots)` method for this; without one the run stops with a config error (or set `close_at_end = true`).
+
 Sharpe, volatility and Sortino are computed on daily returns whatever the timeframe (the equity curve is sampled once per UTC day, annualised with 365), so a 1h run and a 1d run compare directly. Total return, CAGR, drawdown and Calmar use every bar. The BTC benchmark is built from bars at the run's own timeframe and its correlation is also measured on daily returns.
 
 `report_currency` and `report_fx` only change how the report is shown. Internally everything stays in USDT. For a report in rupees, set `report_currency = "INR"` and `report_fx` to the rate you want to use.

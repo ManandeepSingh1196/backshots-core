@@ -385,7 +385,10 @@ class PortfolioView(Protocol):
 
     @property
     def equity(self) -> float:
-        """Cash plus sum of qty * last mark."""
+        """Cash plus sum of qty * last mark.
+
+        Does not subtract tax_payable (perp tax owed but not yet debited from cash).
+        """
         ...
 
     @property

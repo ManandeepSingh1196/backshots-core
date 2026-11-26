@@ -4,6 +4,7 @@
 period label None. Targets: `tests.support.tax_plugin:flat_tax` and `:untagged_flat_tax`.
 """
 
+from collections.abc import Mapping
 from datetime import datetime
 
 from bt.core.errors import ConfigError
@@ -27,6 +28,10 @@ class FlatTax:
         gain = lots.remove(fill.symbol, fill.qty, fill.price, fill.ts)
         fy = fill.ts.year if self._tag_year else None
         return [TaxEvent(fill.ts, fill.symbol, "disposal", gain, self._rate * max(gain, 0.0), fy)]
+
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        gains = (qty * px - lots.peek_cost(sym, qty) for sym, (qty, px) in positions.items())
+        return self._rate * sum(max(g, 0.0) for g in gains)
 
     def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
         return []
@@ -130,3 +135,24 @@ class BadTax(FlatTax):
 
 def bad_tax(mode: str) -> BadTax:
     return BadTax(mode)
+
+
+class FlatTaxNoDeferred(FlatTax):
+    """FlatTax without deferred_tax (so it cannot run with close_at_end = false)."""
+
+    deferred_tax = None  # pyright: ignore[reportAssignmentType]
+
+
+def flat_tax_no_deferred(rate: float) -> FlatTaxNoDeferred:
+    return FlatTaxNoDeferred(rate)
+
+
+class BadDeferredTax(FlatTax):
+    """FlatTax whose deferred_tax returns a negative number."""
+
+    def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
+        return -1.0
+
+
+def bad_deferred_tax(rate: float) -> BadDeferredTax:
+    return BadDeferredTax(rate)

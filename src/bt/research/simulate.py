@@ -64,7 +64,9 @@ class SimResult:
     """Outcome of one in-memory run.
 
     Invariants: metrics is a plain dict; ts and both equity tuples have equal length; the
-    object is picklable.
+    object is picklable; the last equity_after_tax value is the liquidation value (after the
+    tax due on closing every open position), equal to the plain after-tax equity when
+    close_at_end is true.
     """
 
     config: RunConfig
@@ -289,10 +291,18 @@ def simulate(
         metrics=dict(metrics),
         ts=tuple(equity["ts"].to_list()),
         equity_pre_tax=tuple(equity["equity_pre_tax"].to_list()),
-        equity_after_tax=tuple(equity["equity_after_tax"].to_list()),
+        equity_after_tax=_judged_after_tax(equity["equity_after_tax"].to_list(), metrics),
         liquidated=result.liquidated,
         killed=result.killed_at is not None,
     )
+
+
+def _judged_after_tax(curve: list[float], metrics: Mapping[str, float]) -> tuple[float, ...]:
+    """The after-tax curve research judges: its last value is the liquidation value (the
+    after-tax equity less the tax due if every open position were closed at the last close)."""
+    if metrics.get("deferred_tax_usdt", 0.0) > 0.0:
+        curve = [*curve[:-1], metrics["final_equity_usdt_after_tax_liquidation"]]
+    return tuple(curve)
 
 
 def _run_job(data_dir: Path, job: SimJob) -> SimResult:

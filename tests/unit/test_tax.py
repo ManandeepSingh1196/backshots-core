@@ -7,7 +7,7 @@ from hypothesis import strategies as st
 
 from bt.core import tax as core_tax
 from bt.core.errors import ConfigError, InvariantError, PortfolioError
-from bt.core.tax import PerpTaxModel
+from bt.core.tax import DeferredTaxModel, PerpTaxModel
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
 from bt.costs.tax import IndiaSpecBusiness, IndiaVDA, LotBook, NoTax, TaxEvent, load_tax_plugin
@@ -772,3 +772,111 @@ def test_spec_business_partial_close_accrues_tax_on_wallet_pnl() -> None:
     pf.apply_fill(f)
     events += m.on_fill(f, lots, inst)
     assert sum(e.taxable_amount for e in events) == pytest.approx(30.0 - 100.0, abs=TOL)
+
+
+# --- deferred_tax: tax due if every open position were closed now (T105) ----------------------
+
+
+def _open_perp(
+    m: IndiaSpecBusiness | IndiaVDA, sym: str, qty: float, price: float, ts: datetime
+) -> None:
+    side = Side.BUY if qty > 0 else Side.SELL
+    m.on_fill(_fill(side, abs(qty), price, ts, sym), FifoLotBook(), _inst(sym, InstrumentKind.PERP))
+
+
+def test_deferred_no_tax_is_zero() -> None:
+    assert NoTax().deferred_tax({"BTCUSDT": (1.0, 100.0)}, FifoLotBook()) == 0.0
+
+
+def test_deferred_vda_spot_gain_and_no_offset_across_symbols() -> None:
+    m, lots = IndiaVDA(), FifoLotBook()
+    t = _d(2024, 6, 1)
+    m.on_fill(_fill(Side.BUY, 2.0, 100.0, t, "AAAUSDT"), lots, _inst("AAAUSDT"))
+    m.on_fill(_fill(Side.BUY, 1.0, 100.0, t, "BBBUSDT"), lots, _inst("BBBUSDT"))
+    # A: 2 x (150 - 100) = +100, B: 1 x (60 - 100) = -40: tax only on A, 31.2.
+    got = m.deferred_tax({"AAAUSDT": (2.0, 150.0), "BBBUSDT": (1.0, 60.0)}, lots)
+    assert got == pytest.approx(31.2, abs=TOL)
+    assert lots.qty("AAAUSDT") == 2.0  # nothing mutated
+    assert lots.qty("BBBUSDT") == 1.0
+    assert m.tds_held() == 0.0
+
+
+def test_deferred_vda_spot_uses_fifo_cost_of_the_held_quantity() -> None:
+    m, lots = _setup()  # lots 1 @100 then 1 @150
+    got = m.deferred_tax({"BTCUSDT": (1.0, 160.0)}, lots)
+    assert got == pytest.approx(0.312 * 60.0, abs=TOL)  # the oldest lot is the one closed
+
+
+def test_deferred_vda_perp_short_gain() -> None:
+    m = IndiaVDA()
+    _open_perp(m, _SYM, -1.0, 110.0, _d(2024, 6, 1))
+    assert m.deferred_tax({_SYM: (-1.0, 100.0)}, FifoLotBook()) == pytest.approx(3.12, abs=TOL)
+    assert m.deferred_tax({_SYM: (-1.0, 120.0)}, FifoLotBook()) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("net", "carry", "perps", "expect"),
+    [
+        (100.0, 0.0, (50.0, -20.0), 9.36),  # U = 30: 0.312 * 130 - 0.312 * 100
+        (-100.0, 0.0, (150.0,), 15.60),  # net -100, U +150: 0.312 * 50 - 0
+        (100.0, 40.0, (50.0,), 15.60),  # carry 40: 0.312 * 110 - 0.312 * 60
+        (100.0, 0.0, (-30.0,), 0.0),  # U < 0: liability falls, clamped to 0
+    ],
+)
+def test_deferred_spec_business_perp_netting(
+    net: float, carry: float, perps: tuple[float, ...], expect: float
+) -> None:
+    m = IndiaSpecBusiness()
+    if carry:
+        _perp_trip(m, _d(2023, 6, 1), -carry)  # FY2023 loss carried into FY2024
+    _perp_trip(m, _d(2024, 6, 1), net)
+    positions: dict[str, tuple[float, float]] = {}
+    for i, gain in enumerate(perps):
+        sym = f"P{i}USDT"
+        _open_perp(m, sym, 1.0, 1000.0, _d(2024, 6, 2))
+        positions[sym] = (1.0, 1000.0 + gain)
+    got = m.deferred_tax(positions, FifoLotBook())
+    assert got == pytest.approx(expect, abs=TOL)
+    assert got >= 0.0
+
+
+def test_deferred_spec_business_spot_adds_the_vda_rule() -> None:
+    m, lots = IndiaSpecBusiness(), FifoLotBook()
+    t = _d(2024, 6, 1)
+    _perp_trip(m, t, 100.0)
+    _open_perp(m, "P0USDT", 1.0, 1000.0, t)
+    m.on_fill(_fill(Side.BUY, 1.0, 100.0, t, "AAAUSDT"), lots, _inst("AAAUSDT"))
+    got = m.deferred_tax({"P0USDT": (1.0, 1030.0), "AAAUSDT": (1.0, 200.0)}, lots)
+    assert got == pytest.approx(9.36 + 31.20, abs=TOL)  # perps 0.312 x 30, spot 0.312 x 100
+
+
+def test_deferred_spec_business_without_perps_or_events_is_spot_only() -> None:
+    m, lots = IndiaSpecBusiness(), FifoLotBook()
+    assert m.deferred_tax({}, lots) == 0.0
+    m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 6, 1)), lots, _inst())
+    assert m.deferred_tax({"BTCUSDT": (1.0, 150.0)}, lots) == pytest.approx(15.6, abs=TOL)
+
+
+def test_checked_plugin_deferred_tax() -> None:
+    target = f"{_MOD}:flat_tax_no_deferred"
+    plain = cast("DeferredTaxModel", load_tax_plugin(target, {"rate": 0.3}))  # no deferred_tax
+    with pytest.raises(ConfigError, match=target):
+        plain.deferred_tax({}, FifoLotBook())
+    bad = cast("DeferredTaxModel", load_tax_plugin(f"{_MOD}:bad_deferred_tax", {"rate": 0.3}))
+    with pytest.raises(ConfigError, match="deferred_tax"):
+        bad.deferred_tax({}, FifoLotBook())
+    good = cast("DeferredTaxModel", load_tax_plugin(f"{_MOD}:flat_tax", {"rate": 0.3}))
+    lots = FifoLotBook()
+    lots.add("BTCUSDT", 2.0, 100.0, _d(2024, 1, 1))
+    got = good.deferred_tax({"BTCUSDT": (2.0, 150.0)}, lots)
+    assert got == pytest.approx(30.0, abs=TOL)
+
+
+def test_deferred_spec_business_uses_the_new_fy_window_after_a_period_end() -> None:
+    m = IndiaSpecBusiness(carry_forward_years=0)  # a loss is usable in its own FY only
+    _perp_trip(m, _d(2023, 6, 1), -100.0)  # FY2023 net -100
+    _open_perp(m, "P0USDT", 1.0, 1000.0, _d(2024, 3, 30))  # still FY2023
+    pos = {"P0USDT": (1.0, 1150.0)}
+    assert m.deferred_tax(pos, FifoLotBook()) == pytest.approx(0.312 * 50.0, abs=TOL)
+    m.on_period_end(_d(2024, 4, 2))  # FY2024 begins: the FY2023 loss is no longer available
+    assert m.deferred_tax(pos, FifoLotBook()) == pytest.approx(0.312 * 150.0, abs=TOL)

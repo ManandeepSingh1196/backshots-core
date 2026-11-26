@@ -98,11 +98,11 @@ def equity_frame(
 ) -> pl.DataFrame:
     """One row per EquitySnapshot; ts is the bar open, close_ts = ts + timeframe.
 
-    equity_after_tax is equity + tds_held; equity_pre_tax is the shadow run's equity when
-    `pre_tax` is given, else equity + tax_paid."""
+    equity_after_tax is equity + tds_held - tax_payable; equity_pre_tax is the shadow run's
+    equity when `pre_tax` is given, else equity + tax_paid - tax_payable."""
     snaps = result.equity
     delta = TIMEFRAME_DELTA[timeframe]
-    after = [s.equity + s.tds_held for s in snaps]
+    after = [s.equity + s.tds_held - s.tax_payable for s in snaps]
     cols: Mapping[str, Sequence[object]] = {
         "ts": [s.ts for s in snaps],
         "close_ts": [s.ts + delta for s in snaps],

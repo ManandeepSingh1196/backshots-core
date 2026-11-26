@@ -50,12 +50,15 @@ class Portfolio:
     sum(posted_margin), posted_margin >= 0 per position (0 when flat), and
     equity == cash + sum(qty * (mark - avg_entry)). Sums run in ascending symbol order.
     On both kinds equity - initial_cash == realized + unrealized - fees_paid - funding_paid
-    (funding_paid is 0 on spot; liquidation losses are inside realized; fees are never part
-    of avg_entry or posted_margin). A position's opened_at is the ts of the fill that took it
-    from flat (or flipped it); it is None when flat. apply_fill, mark, apply_funding, liquidate
-    and write_off are atomic (a PortfolioError leaves state unchanged); fill, mark, liquidation
-    and write-off timestamps never go backwards; funding has its own clock; no state is shared
-    between instances.
+    - tax_paid + tax_payable (funding_paid is 0 on spot; liquidation losses are inside
+    realized; fees are never part of avg_entry or posted_margin). tax_payable >= 0 and only
+    arises on perps: a disposal, funding or accrual tax larger than the available cash debits
+    only that cash and the rest waits in tax_payable, settled first from any later rise in
+    available cash; available cash never falls below -1e-6 because of tax. A position's
+    opened_at is the ts of the fill that took it from flat (or flipped it); it is None when
+    flat. apply_fill, mark, apply_funding, liquidate and write_off are atomic (a PortfolioError
+    leaves state unchanged); fill, mark, liquidation and write-off timestamps never go
+    backwards; funding has its own clock; no state is shared between instances.
     """
 
     def __init__(
@@ -110,6 +113,7 @@ class Portfolio:
         self._realized = 0.0
         self._tax_paid = 0.0
         self._tds_held = 0.0
+        self._tax_payable = 0.0
 
     @property
     def ts(self) -> datetime | None:
@@ -124,6 +128,14 @@ class Portfolio:
     def tds_held(self) -> float:
         """TDS withheld and not yet released (USDT); excluded from equity."""
         return self._tds_held
+
+    @property
+    def tax_payable(self) -> float:
+        """Perp tax due but not yet debited for lack of available cash (USDT, >= 0).
+
+        Counted in tax_paid, not yet out of cash; settled from later positive cash changes.
+        Equity after tax is equity - tax_payable."""
+        return self._tax_payable
 
     @property
     def margin_leverage(self) -> float:
@@ -268,6 +280,7 @@ class Portfolio:
         self._fees_paid += fill.fee
         self._slippage_paid += fill.slippage_cost
         self._marks.setdefault(fill.symbol, fill.price)
+        self._settle_payable()
 
     def apply_tax(self, event: TaxEvent) -> None:
         """Apply one tax event atomically; PortfolioError (nothing changes) on violation.
@@ -286,17 +299,38 @@ class Portfolio:
                 )
         elif tax < 0 and event.kind != "business_accrual":  # an accrual may release tax
             raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
-        new_cash = self._cash - tax
+        debit = tax
+        owed = 0.0
+        if self._perp and tax > 0 and event.kind in ("disposal", "funding", "business_accrual"):
+            debit = min(tax, max(self.available_cash, 0.0))
+            owed = tax - debit
+        new_cash = self._cash - debit
         if new_cash < -_CASH_ABS_TOL:
             raise PortfolioError(f"apply_tax: would leave cash {new_cash!r}")
         # All checks passed: mutate.
         self._cash = new_cash
+        self._tax_payable += owed
         if release:
             self._tds_held = max(self._tds_held + tax, 0.0)
         elif event.kind == "tds_withheld":
             self._tds_held += tax
         else:
             self._tax_paid += tax
+        self._settle_payable()
+
+    def settle_tax_payable(self) -> None:
+        """Pay tax_payable from available cash (called after any cash arrives from outside)."""
+        self._settle_payable()
+
+    def _settle_payable(self) -> None:
+        """Pay tax_payable from available cash, if any."""
+        if self._tax_payable <= 0.0:
+            return
+        pay = min(self._tax_payable, max(self.available_cash, 0.0))
+        self._cash -= pay
+        self._tax_payable -= pay
+        if self._tax_payable < 1e-12:
+            self._tax_payable = 0.0
 
     def apply_funding(self, event: FundingEvent, applied_ts: datetime) -> FundingRecord | None:
         """Apply one funding event; None when the position is flat.
@@ -328,6 +362,7 @@ class Portfolio:
         if amount < 0:
             pos.posted_margin = max(pos.posted_margin + amount, 0.0)
         self._last_funding_ts = event.ts
+        self._settle_payable()
         return record
 
     def liquidation_price(self, symbol: str) -> float | None:
@@ -449,6 +484,7 @@ class Portfolio:
             funding_paid=self._funding_paid,
             tax_paid=self._tax_paid,
             tds_held=self._tds_held,
+            tax_payable=self._tax_payable,
         )
 
     def view(self) -> PortfolioView:

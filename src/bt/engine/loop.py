@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 
-from bt.core.errors import BtError, EngineError, StrategyError
+from bt.core.errors import BtError, ConfigError, EngineError, StrategyError
 from bt.core.events import (
     DelistRecord,
     EquitySnapshot,
@@ -20,7 +20,7 @@ from bt.core.events import (
     SkippedOrder,
 )
 from bt.core.margin import bankruptcy_price, close_credit, split_close
-from bt.core.tax import LotBook, PerpTaxModel, TaxEvent, TaxModel
+from bt.core.tax import DeferredTaxModel, LotBook, PerpTaxModel, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
@@ -98,7 +98,9 @@ class EngineResult:
     close-out); all sequences are in event order; final_positions are non-flat and sorted by
     symbol; liquidated is True exactly when `liquidations` is non-empty; `funding` and
     `liquidations` are in event order and empty on spot; perp is True when the instruments
-    are perps; `delistings` holds one record per symbol that stopped trading while held.
+    are perps; `delistings` holds one record per symbol that stopped trading while held;
+    `deferred_tax` (>= 0, USDT) is the tax due if every open position were closed at its last
+    close, and is 0.0 when `close_at_end` is true or there is no tax model.
     """
 
     equity: tuple[EquitySnapshot, ...]
@@ -114,6 +116,7 @@ class EngineResult:
     perp: bool = False
     taxes: tuple[TaxEvent, ...] = ()
     delistings: tuple[DelistRecord, ...] = ()
+    deferred_tax: float = 0.0
 
 
 @runtime_checkable
@@ -374,7 +377,7 @@ def _fit(event: TaxEvent, taxing: _Taxing, portfolio: Portfolio, log: EventLog) 
     perp = inst is not None and inst.kind == InstrumentKind.PERP
     key = (event.fy, event.symbol)
     if event.kind == "tds_withheld" and perp:
-        paid = min(event.tax, max(portfolio.cash, 0.0))
+        paid = min(event.tax, max(portfolio.available_cash, 0.0))
         if paid < event.tax:
             taxing.shortfall[key] = taxing.shortfall.get(key, 0.0) + event.tax - paid
             fields = (("due", event.tax), ("symbol", event.symbol), ("withheld", paid))
@@ -399,8 +402,12 @@ def _apply_tax(
         event = _fit(raw, taxing, portfolio, log)
         if event is None:
             continue
+        before = portfolio.tax_payable
         portfolio.apply_tax(event)
         log.record_tax(event)
+        if before <= 0.0 < portfolio.tax_payable:
+            fields = (("amount", portfolio.tax_payable), ("symbol", event.symbol))
+            log.record_message(LogRecord(event.ts, "tax_payable", fields))
 
 
 def _tax_funding(
@@ -639,7 +646,9 @@ def run_engine(
     withholding = None if taxing is None else taxing.withholding
     if perp and taxing is not None:
         taxing.perp_model()  # fail before the first step, not at the first liquidation
-    peak = portfolio.equity + portfolio.tds_held
+    if taxing is not None and not config.close_at_end:
+        _deferred_model(taxing).deferred_tax({}, taxing.lots)  # a plugin without it fails now
+    peak = portfolio.equity + portfolio.tds_held - portfolio.tax_payable
     killed_at: datetime | None = None
     kill_ids: dict[str, str] = {}
     seen: set[str] = set()
@@ -701,7 +710,9 @@ def run_engine(
 
         k = config.max_drawdown_kill
         if k is not None and killed_at is None:
-            equity = portfolio.equity + portfolio.tds_held  # held TDS is paid, not lost
+            equity = (
+                portfolio.equity + portfolio.tds_held - portfolio.tax_payable
+            )  # TDS held is paid
             peak = max(peak, equity)
             if equity <= peak * (1 - k) + _KILL_REL_TOL * peak:
                 killed_at = ts
@@ -760,6 +771,9 @@ def run_engine(
         orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", perp=perp)
         _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
     log.record_equity(portfolio.snapshot())
+    deferred = 0.0
+    if taxing is not None and not config.close_at_end:
+        deferred = _deferred_tax(portfolio, taxing, last_close)
     return EngineResult(
         equity=log.equity(),
         fills=log.fills(),
@@ -774,7 +788,25 @@ def run_engine(
         perp=perp,
         taxes=log.taxes(),
         delistings=log.delistings(),
+        deferred_tax=deferred,
     )
+
+
+def _deferred_model(taxing: _Taxing) -> DeferredTaxModel:
+    if not isinstance(taxing.model, DeferredTaxModel):
+        raise ConfigError("the tax model has no deferred_tax: add it or set close_at_end = true")
+    return taxing.model
+
+
+def _deferred_tax(portfolio: Portfolio, taxing: _Taxing, last_close: Mapping[str, float]) -> float:
+    """Tax due if every open position were closed at its last close (fee 0)."""
+    positions: dict[str, tuple[float, float]] = {}
+    for sym, pv in portfolio.positions().items():
+        price = last_close.get(sym, pv.market_value / pv.qty)
+        positions[sym] = (pv.qty, price)
+    if not positions:
+        return 0.0
+    return _deferred_model(taxing).deferred_tax(positions, taxing.lots)
 
 
 def _apply_funding(

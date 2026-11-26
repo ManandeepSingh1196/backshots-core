@@ -491,3 +491,21 @@ def test_walkforward_tax_none_points_to_fold_parquet_train_scores() -> None:
     # results.parquet always carries train_score (asserted in test_walkforward_run).
     text = " ".join(render_walkforward(wf()).split())
     assert "train scores are shown in the fold parquet" in text
+
+
+def _open_ended(run: GateRun, close_at_end: bool) -> GateRun:
+    def flip(fold: FoldResult) -> FoldResult:
+        cfg = fold.test.config
+        run_cfg = cfg.run.model_copy(update={"close_at_end": close_at_end})
+        test = replace(fold.test, config=cfg.model_copy(update={"run": run_cfg}))
+        return replace(fold, test=test)
+
+    folds = tuple(flip(f) for f in run.walkforward.folds)
+    return replace(run, walkforward=replace(run.walkforward, folds=folds))
+
+
+def test_gate_says_after_tax_is_the_liquidation_value_when_positions_stay_open() -> None:
+    line = "after-tax = liquidation value (close_at_end = false)"
+    assert line in render_gate(_open_ended(gate_run("india_vda"), False))
+    assert line not in render_gate(_open_ended(gate_run("india_vda"), True))
+    assert line not in render_gate(_open_ended(gate_run("none"), False))

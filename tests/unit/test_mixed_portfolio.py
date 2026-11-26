@@ -258,3 +258,16 @@ def test_back_dated_transfer_refused_and_done_transfer_advances_clock() -> None:
     assert p.transfer(10.0, "perp", T2).status == "done"
     with pytest.raises(PortfolioError):  # a fill before the transfer is now back-dated
         p.apply_fill(fill("BTCUSDT", Side.BUY, 0.1, 100.0, T1))
+
+
+def test_transfer_into_a_book_settles_its_tax_payable_first() -> None:
+    p = make()
+    p.mark(T0, {"BTCUSDT": 100.0, "BTCUSDT-PERP": 100.0})
+    # perp wallet 1000, no positions: a 1304 disposal tax debits 1000 and leaves 304 payable
+    p.apply_tax(TaxEvent(T0, "BTCUSDT-PERP", "disposal", 4000.0, 1304.0, 2023))
+    assert p.tax_payable == pytest.approx(304.0, abs=1e-9)
+    assert p.book_cash("perp") == pytest.approx(0.0, abs=1e-9)
+    rec = p.transfer(500.0, "perp", T1)
+    assert rec.status == "done"
+    assert p.tax_payable == pytest.approx(0.0, abs=1e-9)
+    assert p.book_cash("perp") == pytest.approx(196.0, abs=1e-9)  # 500 - 304

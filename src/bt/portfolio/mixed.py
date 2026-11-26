@@ -108,6 +108,10 @@ class MixedPortfolio:
         return self._spot.tds_held + self._perp.tds_held
 
     @property
+    def tax_payable(self) -> float:
+        return self._spot.tax_payable + self._perp.tax_payable
+
+    @property
     def available_cash(self) -> float:
         raise PortfolioError("available_cash is per book in a mixed run: use book_cash(book)")
 
@@ -189,6 +193,7 @@ class MixedPortfolio:
             funding_paid=a.funding_paid + b.funding_paid,
             tax_paid=a.tax_paid + b.tax_paid,
             tds_held=a.tds_held + b.tds_held,
+            tax_payable=a.tax_payable + b.tax_payable,
         )
 
     def transfer(self, amount: float, to: Book, ts: datetime) -> TransferRecord:
@@ -208,6 +213,7 @@ class MixedPortfolio:
         # Portfolio has no deposit API and is not ours to change: move the wallet cash directly.
         source._cash -= amount  # pyright: ignore[reportPrivateUsage]
         dest._cash += amount  # pyright: ignore[reportPrivateUsage]
+        dest.settle_tax_payable()  # tax owed is paid before the strategy can use the money
         self._last_event_ts = ts
         return TransferRecord(ts, amount, to, "done")
 

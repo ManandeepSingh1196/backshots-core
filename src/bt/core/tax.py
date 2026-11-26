@@ -1,5 +1,6 @@
 """Tax records, protocols and fiscal-year helpers (India FY, 1 April to 31 March IST)."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Final, Literal, Protocol, runtime_checkable
@@ -94,3 +95,17 @@ class PerpTaxModel(TaxModel, Protocol):
     def on_liquidation(
         self, symbol: str, ts: datetime, qty: float, price: float
     ) -> list[TaxEvent]: ...
+
+
+@runtime_checkable
+class DeferredTaxModel(TaxModel, Protocol):
+    """A tax model that can price the tax due on closing every open position.
+
+    `deferred_tax(positions, lots)`: positions maps symbol to (signed qty, price) for every
+    open position. Returns the tax only (no TDS, which is refundable) that closing all of
+    them now, one fill each at its price with fee 0, would add. Never mutates anything.
+    """
+
+    def deferred_tax(
+        self, positions: Mapping[str, tuple[float, float]], lots: LotBook
+    ) -> float: ...

@@ -323,6 +323,12 @@ _EXPECTED_KEYS = (
     }
     | {
         "tds_held_end_usdt",
+        "tax_payable_end_usdt",
+        "tax_payable_end_report",
+        "deferred_tax_usdt",
+        "deferred_tax_report",
+        "final_equity_usdt_after_tax_liquidation",
+        "final_equity_report_after_tax_liquidation",
         "tds_held_end_report",
         "tax_effective_rate",
         "n_disposals",
@@ -615,3 +621,34 @@ def test_non_utc_stamps_are_still_rejected() -> None:
     ts = [datetime(2024, 1, 1 + i, tzinfo=ZoneInfo("Asia/Kolkata")) for i in range(3)]
     with pytest.raises(InvariantError):
         curve_stats(ts, [100.0, 101.0, 102.0], "1d")
+
+
+def test_deferred_tax_keys_and_liquidation_value() -> None:
+    # MTM after-tax final 1100, deferred 31.2: liquidation value 1068.8 (report: x 85).
+    base = _tax_result(eq=1100.0)
+    r = replace(base, deferred_tax=31.2)
+    m = compute_metrics(r, "1d", 1000.0, 85.0)
+    assert m["deferred_tax_usdt"] == pytest.approx(31.2, abs=1e-12)
+    assert m["final_equity_usdt_after_tax"] == pytest.approx(1100.0, abs=1e-9)
+    assert m["final_equity_usdt_after_tax_liquidation"] == pytest.approx(1068.8, abs=1e-9)
+    assert m["final_equity_report_after_tax_liquidation"] == pytest.approx(1068.8 * 85, abs=1e-6)
+    plain = compute_metrics(base, "1d", 1000.0, 85.0)  # close_at_end or no tax: deferred 0
+    assert plain["deferred_tax_usdt"] == 0.0
+    assert plain["final_equity_usdt_after_tax_liquidation"] == plain["final_equity_usdt_after_tax"]
+    assert (
+        plain["final_equity_report_after_tax_liquidation"] == plain["final_equity_report_after_tax"]
+    )
+
+
+def test_tax_payable_lowers_the_after_tax_and_pre_tax_curves() -> None:
+    snaps = tuple(
+        EquitySnapshot(
+            D1 + timedelta(days=i), 1000.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 300.0, 0.0, 120.0
+        )
+        for i in range(3)
+    )
+    r = EngineResult(snaps, (), (), (), (), (), None, False)
+    m = compute_metrics(r, "1d", 1000.0, 85.0)
+    assert m["final_equity_usdt_after_tax"] == pytest.approx(880.0, abs=1e-9)
+    assert m["final_equity_usdt_pre_tax"] == pytest.approx(1000.0 + 300.0 - 120.0, abs=1e-9)
+    assert m["tax_payable_end_usdt"] == pytest.approx(120.0, abs=1e-12)
