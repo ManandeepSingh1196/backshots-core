@@ -13,7 +13,14 @@ import polars as pl
 
 from bt.core.errors import BtError, RunError
 from bt.runs.config import RunConfig
-from bt.runs.frames import EQUITY_SCHEMA, MESSAGES_SCHEMA, ORDERS_SCHEMA, TRADES_SCHEMA
+from bt.runs.frames import (
+    EQUITY_SCHEMA,
+    MESSAGES_SCHEMA,
+    ORDERS_MIXED_SCHEMA,
+    ORDERS_SCHEMA,
+    TRADES_MIXED_SCHEMA,
+    TRADES_SCHEMA,
+)
 from bt.runs.meta import RunMeta, meta_from_json
 from bt.runs.writer import RUN_FILES
 
@@ -68,6 +75,10 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         raise RunError(f"cannot read {name} in {run_dir}: {exc}") from exc
     if name == "equity.parquet" and df.columns == [c for c in schema if c != "tds_held"]:
         df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("tds_held"))  # pre-M8 run
+    if df.columns[-1:] == ["book"]:  # a mixed run's trades / orders
+        schema = {"trades.parquet": TRADES_MIXED_SCHEMA, "orders.parquet": ORDERS_MIXED_SCHEMA}.get(
+            name, schema
+        )
     if df.columns != list(schema) or dict(df.schema) != dict(schema):
         raise RunError(f"{name} in {run_dir} does not match its schema: {dict(df.schema)}")
     return df

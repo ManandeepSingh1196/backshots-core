@@ -4,6 +4,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Protocol, runtime_checkable
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ExecutionError
@@ -13,6 +14,7 @@ from bt.core.rounding import close_tolerance
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import (
     Bar,
+    Book,
     Fill,
     Instrument,
     InstrumentKind,
@@ -27,6 +29,13 @@ from bt.core.types import (
 from bt.execution.fees import FeeModel
 from bt.execution.rules import CASH_ABS_TOL
 from bt.execution.slippage import SlippageModel
+
+
+@runtime_checkable
+class _BookedView(Protocol):
+    """A PortfolioView of a mixed run: it reports each book's available cash separately."""
+
+    def book_cash(self, book: Book) -> float: ...
 
 
 @dataclass(slots=True)
@@ -44,14 +53,18 @@ class _Exec:
 
 @dataclass(slots=True)
 class _Run:
-    """Running budgets of one walk: available cash and per-symbol signed position state."""
+    """Running budgets of one walk: available cash per book and per-symbol position state."""
 
-    cash: float
+    cash: dict[Book, float]
     held: dict[str, float]
     posted: dict[str, float]
     avg: dict[str, float]
     sold: dict[str, float] = field(default_factory=dict[str, float])  # qty sold/closed this walk
     start: dict[str, float] = field(default_factory=dict[str, float])  # start-of-step perp qty
+
+
+def _book(inst: Instrument) -> Book:
+    return "perp" if inst.kind == InstrumentKind.PERP else "spot"
 
 
 def _stops_first(orders: list[Order]) -> list[Order]:
@@ -84,11 +97,13 @@ class BrokerSim:
     ever; process() timestamps strictly increase; each order gets exactly ttl_bars
     fill chances; within a step orders that close a position are walked first, then
     sells, then buys, and fills are checked against running cash, holdings and margin
-    budgets; no partial fills; deterministic. With a tax model, a spot SELL credits running
-    cash net of tax.sale_withholding (so a same-step buy cannot spend withheld tax); on a perp
-    the same holds for the closing part of a fill against start-of-step lots (never its opening
-    part), capped at the free cash, and withholding never rejects a fill; `tax` and `lots` are
-    both given or both absent.
+    budgets; no partial fills; deterministic. Cash is budgeted per book: a spot SELL's proceeds
+    fund only spot BUYs and a perp close frees only perp margin (a run with one kind has one
+    book; a mixed run needs a portfolio view with `book_cash`). With a tax model, a spot SELL
+    credits running cash net of tax.sale_withholding (so a same-step buy cannot spend withheld
+    tax); on a perp the same holds for the closing part of a fill against start-of-step lots
+    (never its opening part), capped at the free cash, and withholding never rejects a fill;
+    `tax` and `lots` are both given or both absent.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -113,6 +128,9 @@ class BrokerSim:
             if inst.symbol in self._inst:
                 raise ExecutionError(f"BrokerSim: duplicate instrument {inst.symbol}")
             self._inst[inst.symbol] = inst
+        kinds = {i.kind for i in instruments}
+        if len(kinds) > 1 and not isinstance(portfolio, _BookedView):
+            raise ExecutionError("BrokerSim: spot and perp instruments need a view with book_cash")
         if isinstance(ttl_bars, bool) or not isinstance(ttl_bars, int) or ttl_bars < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ExecutionError(f"BrokerSim: ttl_bars must be an int >= 1, got {ttl_bars!r}")
         self._fees = fees
@@ -242,12 +260,20 @@ class BrokerSim:
     def _start_run(self) -> _Run:
         views = {s: self._portfolio.position(s) for s in self._inst}
         return _Run(
-            self._portfolio.available_cash,
+            self._book_cash(),
             {s: v.qty for s, v in views.items()},
             {s: v.posted_margin for s, v in views.items()},
             {s: v.avg_entry for s, v in views.items()},
             start={s: v.qty for s, v in views.items()},
         )
+
+    def _book_cash(self) -> dict[Book, float]:
+        """Available cash of each book the instruments live in."""
+        port = self._portfolio
+        if isinstance(port, _BookedView):
+            books: set[Book] = {_book(i) for i in self._inst.values()}
+            return {b: port.book_cash(b) for b in sorted(books)}
+        return {_book(next(iter(self._inst.values()))): port.available_cash}
 
     def _closes(self, order: Order, run: _Run) -> bool:
         """True for a perp order that closes part of the start-of-step position (never on spot)."""
@@ -344,16 +370,18 @@ class BrokerSim:
             if qty > run.held[sym] + close_tolerance(run.held[sym], inst.qty_step):
                 return "insufficient_holdings_at_fill"
             run.held[sym] -= qty
-            run.cash += qty * price - fee
+            run.cash["spot"] += qty * price - fee
             if self._tax is not None and self._lots is not None:
                 skip = run.sold.get(sym, 0.0)
-                run.cash -= self._tax.sale_withholding(sym, qty, price, fee, self._lots, skip)
+                run.cash["spot"] -= self._tax.sale_withholding(
+                    sym, qty, price, fee, self._lots, skip
+                )
                 run.sold[sym] = skip + qty
         else:
             cost = qty * price + fee
-            if cost > run.cash + CASH_ABS_TOL:
+            if cost > run.cash["spot"] + CASH_ABS_TOL:
                 return "insufficient_cash_at_fill"
-            run.cash -= cost
+            run.cash["spot"] -= cost
         return None
 
     def _settle_perp(
@@ -370,7 +398,7 @@ class BrokerSim:
         posted, avg, new_held = run.posted[sym], run.avg[sym], held
         sold = run.sold.get(sym, 0.0)
         withheld = 0.0
-        avail = run.cash - fee
+        avail = run.cash["perp"] - fee
         if closing > 0:
             sgn = 1.0 if held > 0 else -1.0
             avail += posted * (closing / abs(held)) + closing * sgn * (price - avg)
@@ -396,7 +424,7 @@ class BrokerSim:
             avail -= opening * price / self._portfolio.margin_leverage
             if avail - withheld < -CASH_ABS_TOL:  # the closing half's tax is not spendable
                 return "insufficient_margin_at_fill"
-        run.cash = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
+        run.cash["perp"] = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
         run.sold[sym] = sold
         run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg
         return None

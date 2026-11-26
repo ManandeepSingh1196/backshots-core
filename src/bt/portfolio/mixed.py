@@ -141,8 +141,9 @@ class MixedPortfolio:
         self._last_event_ts = fill.ts
 
     def apply_tax(self, event: TaxEvent) -> None:
-        """Route by symbol; funding-tax events always go to the perp book."""
-        owner = self._perp if event.kind == "funding" else self._owner(event.symbol)
+        """Route by symbol; funding-tax and business-accrual events always go to the perp book."""
+        perp_only = event.kind in ("funding", "business_accrual")
+        owner = self._perp if perp_only else self._owner(event.symbol)
         owner.apply_tax(event)
 
     def apply_funding(self, event: FundingEvent, applied_ts: datetime) -> FundingRecord | None:
@@ -160,6 +161,15 @@ class MixedPortfolio:
         record = owner.liquidate(symbol, ts, trigger_price, phase)
         self._last_event_ts = ts
         return record
+
+    def write_off(self, symbol: str, ts: datetime) -> float:
+        """Write a held position off in the book that owns it (the other book is untouched)."""
+        owner = self._owner(symbol)
+        ts = ensure_utc(ts, "write_off ts")
+        self._not_before(ts, "write_off")
+        lost = owner.write_off(symbol, ts)
+        self._last_event_ts = ts
+        return lost
 
     def mark(self, ts: datetime, prices: Mapping[str, float]) -> None:
         """Mark both books (atomic: bad input changes neither)."""

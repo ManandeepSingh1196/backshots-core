@@ -14,9 +14,11 @@ from bt.research.splits import walk_forward_folds
 from bt.research.store import VOLATILE_FILES
 from bt.research.stress import GATE_SCENARIO, get_scenario
 from bt.runs.config import RunConfig, load_config
+from bt.strategy import registry
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
+from tests.support.script_mixed import HedgeOnce
 
 BASE = [
     "run.strategy=ma_cross",
@@ -145,3 +147,45 @@ def test_perp_gate_with_tax_runs_end_to_end(tmp_path: Path) -> None:
     assert not math.isnan(r.evidence.oos_sharpe.after_tax)
     # the benchmark stays BTCUSDT spot
     assert not math.isnan(r.evidence.btc_sharpe)
+
+
+def test_mixed_gate_runs_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hedged spot + perp universe through the whole gate (T104)."""
+    reg = dict(registry._REGISTRY)  # pyright: ignore[reportPrivateUsage]
+    reg["test_hedge_once"] = HedgeOnce
+    monkeypatch.setattr(registry, "_REGISTRY", reg)
+    data = build_perp_research_catalog(tmp_path / "data")
+    mixed = load_config(
+        None,
+        [
+            "run.strategy=test_hedge_once",
+            "run.start=2023-01-01",
+            "run.end=2023-12-31",
+            "run.initial_equity=10000",
+            'universe.spot=["BTCUSDT"]',
+            'universe.perp=["BTCUSDT"]',
+            "engine.perp_wallet=3000",
+            "engine.perp_leverage=2",
+            "costs.slippage.model=fixed_bps",
+            "costs.slippage.bps=5",
+            "costs.tax.model=india_vda",
+        ],
+    )
+    grid = ParamGrid(axes=(("frac", (0.1, 0.2)),))
+    r = run_gate(
+        mixed,
+        grid,
+        prior_trials=1,
+        access="design",
+        plan=PLAN,
+        data_dir=data,
+        research_dir=tmp_path / "research",
+        workers=1,
+    )
+    assert r.evidence.n_perp_runs == r.evidence.n_runs  # a perp book counts as a perp run
+    assert r.result.verdict in {"pass", "fail"}
+    assert r.run_dir is not None
+    report = (r.run_dir / "report.txt").read_text()
+    assert "tax model: india_vda" in report
+    assert not math.isnan(r.evidence.oos_sharpe.after_tax)
+    assert not math.isnan(r.evidence.btc_sharpe)  # the BTCUSDT spot benchmark still applies

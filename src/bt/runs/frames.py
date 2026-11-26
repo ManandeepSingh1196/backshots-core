@@ -5,11 +5,14 @@ Every frame has exactly its `*_SCHEMA` columns, in order, even when empty. Times
 
 Row order in `trades_frame`: stable by (ts, rank), see its docstring.
 
+A mixed (spot + perp) run adds a last `book` column ("spot" or "perp") to the trades and orders
+frames (`TRADES_MIXED_SCHEMA`, `ORDERS_MIXED_SCHEMA`); other runs keep the plain schemas.
+
 Row order in `orders_frame`: log order (OrderRecord) first, then skipped orders. Within one
 step, engine rejections precede broker NEW records, so row order is NOT intent order.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
@@ -21,6 +24,7 @@ from bt.analytics.metrics import (
     drawdown_series,
     trade_replay,
 )
+from bt.core.tax import MODEL_PERP_SYMBOL
 from bt.core.types import Side
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
@@ -82,9 +86,27 @@ ORDERS_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
         "reason": _S,
     }
 )
+TRADES_MIXED_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
+    {**TRADES_SCHEMA, "book": _S}
+)
+ORDERS_MIXED_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
+    {**ORDERS_SCHEMA, "book": _S}
+)
 MESSAGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
     {"ts": _TS, "message": _S, "fields": _S}
 )
+
+
+def _is_perp_fn(result: EngineResult) -> Callable[[str], bool]:
+    """Whether a symbol is on the perp book: by name in a mixed run, else the run's own kind."""
+    if result.books_end is not None:
+        return frozenset(result.perp_symbols).__contains__
+    return lambda _symbol: result.perp
+
+
+def _book_of(is_perp: Callable[[str], bool], symbol: str) -> str:
+    model_level = symbol == MODEL_PERP_SYMBOL  # e.g. business accruals
+    return "perp" if is_perp(symbol) or model_level else "spot"
 
 
 def _frame(
@@ -136,6 +158,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost."""
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
+    is_perp = _is_perp_fn(result)
     realized = trade_replay(result).fill_realized if result.perp else ()
     rows: list[tuple[datetime, int, int, dict[str, object]]] = []
     for fr in result.funding:
@@ -170,7 +193,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
         )
     for i, f in enumerate(fills):
         n = f.qty * f.price
-        if result.perp:
+        if is_perp(f.symbol):
             flow = realized[i] - f.fee
         else:
             flow = -(n + f.fee) if f.side == Side.BUY else n - f.fee
@@ -188,7 +211,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     # Each disposal takes the next closing source of its (ts, symbol): a SELL fill on spot; on
     # perps a fill against the held side or a liquidation, in event order. Its tds_withheld
     # follows it; a funding tax row sits with its funding row.
-    sources = _disposal_sources(result)
+    sources = _disposal_sources(result, is_perp)
     used: dict[tuple[datetime, str], int] = {}
     current: dict[tuple[datetime, str], tuple[int, int]] = {}
     end = (2, len(fills))
@@ -217,10 +240,15 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
         )
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     cols: Mapping[str, Sequence[object]] = {k: [r[3][k] for r in rows] for k in TRADES_SCHEMA}
-    return _frame(cols, TRADES_SCHEMA)
+    if result.books_end is None:
+        return _frame(cols, TRADES_SCHEMA)
+    books = [_book_of(is_perp, r[3]["symbol"]) for r in rows]  # pyright: ignore[reportArgumentType]
+    return _frame({**cols, "book": books}, TRADES_MIXED_SCHEMA)
 
 
-def _disposal_sources(result: EngineResult) -> dict[tuple[datetime, str], list[tuple[int, int]]]:
+def _disposal_sources(
+    result: EngineResult, is_perp: Callable[[str], bool]
+) -> dict[tuple[datetime, str], list[tuple[int, int]]]:
     """Per (ts, symbol), the (rank, sub) of each event that can carry a disposal, in order."""
     events: list[tuple[datetime, int, int, str, float]] = []  # ts, rank, index, symbol, signed qty
     for i, f in enumerate(result.fills):
@@ -229,7 +257,7 @@ def _disposal_sources(result: EngineResult) -> dict[tuple[datetime, str], list[t
         for liq in result.liquidations:
             events.append((liq.ts, _liq_rank(liq.phase), 0, liq.symbol, 0.0))
         for d in result.delistings:  # a zero-marked perp closes like a liquidation
-            if d.mark == "zero":
+            if d.mark == "zero" and is_perp(d.symbol):
                 events.append((d.ts, 3, 0, d.symbol, 0.0))
     events.sort(key=lambda x: (x[0], x[1], x[2]))
     held: dict[str, float] = {}
@@ -240,7 +268,7 @@ def _disposal_sources(result: EngineResult) -> dict[tuple[datetime, str], list[t
             out.setdefault((ts, sym), []).append((rank, idx))
             continue
         before = held.get(sym, 0.0)
-        if result.perp:
+        if is_perp(sym):
             if before * signed < 0.0:
                 out.setdefault((ts, sym), []).append((rank, idx))
             now = before + signed
@@ -288,7 +316,11 @@ def orders_frame(result: EngineResult) -> pl.DataFrame:
         "status": [r.status.value for r in recs] + ["skipped" for _ in skips],
         "reason": [r.reason for r in recs] + [s.reason for s in skips],
     }
-    return _frame(cols, ORDERS_SCHEMA)
+    if result.books_end is None:
+        return _frame(cols, ORDERS_SCHEMA)
+    is_perp = _is_perp_fn(result)
+    books = [_book_of(is_perp, sym) for sym in cols["symbol"]]  # pyright: ignore[reportArgumentType]
+    return _frame({**cols, "book": books}, ORDERS_MIXED_SCHEMA)
 
 
 def messages_frame(result: EngineResult) -> pl.DataFrame:

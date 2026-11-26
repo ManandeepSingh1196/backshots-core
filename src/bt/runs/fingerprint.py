@@ -111,8 +111,8 @@ def data_fingerprint(
 ) -> DataFingerprint:
     """Hash the klines file of every instrument, and the funding file of every perp (plus its
     open-interest metrics file when present), against the
-    manifest and fingerprint the set. The kline path comes from each instrument's own kind;
-    `market` is kept for signature stability."""
+    manifest and fingerprint the set. The kline path comes from each instrument's own kind, so a
+    mixed run hashes its (market, symbol) pairs; `market` is kept for signature stability."""
     insts = _check_instruments(instruments)
     manifest = catalog.manifest()
     files: list[FileFingerprint] = []
@@ -142,7 +142,9 @@ def window_coverage(
     start: datetime,
     end: datetime,
 ) -> tuple[SymbolCoverage, ...]:
-    """Per-symbol bar counts inside [start, end); gaps count between its first and last bar."""
+    """Per-symbol bar counts inside [start, end); gaps count between its first and last bar.
+
+    Each instrument's klines come from its own market (`market` is kept for signature stability)."""
     start = ensure_utc(start, "start")
     end = ensure_utc(end, "end")
     if start >= end:
@@ -150,7 +152,9 @@ def window_coverage(
     insts = _check_instruments(instruments)
     kept: dict[str, list[datetime]] = {}
     for inst in insts:
-        df = catalog.read_klines(market, timeframe, inst.venue_symbol, start=start, end=end)
+        df = catalog.read_klines(
+            inst.kind.value, timeframe, inst.venue_symbol, start=start, end=end
+        )
         kept[inst.symbol] = sorted(ensure_utc(x, "kline ts") for x in df["ts"].to_list())
     steps = {t for ts in kept.values() for t in ts}
     return tuple(

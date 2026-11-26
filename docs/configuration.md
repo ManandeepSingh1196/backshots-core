@@ -55,6 +55,19 @@ signals = ["BTCUSDT-PERP"]     # readable through ctx, never traded
 
 Each signal must be a perp in your instrument snapshot, and it needs perp klines at the run's timeframe (and funding, if you read it). `signals` only works with `kind = "spot"`, and it is left out of the saved config when empty. See "Signals" in the strategy guide.
 
+A run can also hold spot and perps together. List the two markets apart (venue symbols, no `-PERP` suffix; the perp is `BTCUSDT-PERP` in your bot):
+
+```toml
+[universe]
+spot = ["BTCUSDT"]
+perp = ["BTCUSDT"]             # trade BTCUSDT-PERP too
+
+[engine]
+perp_wallet = 1000             # USDT of initial_equity that starts in the perp book
+```
+
+With `spot` or `perp` set, `symbols` and `kind` must not be. If only one of the two lists is given, the config is read as the usual `kind` + `symbols` form (and gets the same run hash). `signals` does not combine with a mixed universe. See "Mixed books" in the strategy guide.
+
 ## [params]
 
 Your bot's parameters, passed to its `Params` model. Anything you leave out uses the model's default.
@@ -76,7 +89,7 @@ model = "fixed_bps"
 bps = 5.0                      # charged against you on every fill
 
 [costs.tax]
-model = "none"                 # "none", "india_vda" or "plugin"
+model = "none"                 # "none", "india_vda", "india_spec_business" or "plugin"
 
 [costs.ramp]
 model = "none"                 # "none" or "assumed"
@@ -151,6 +164,7 @@ perp_leverage = 2.0            # isolated margin leverage, capped by each instru
 signal_delay_bars = 0          # send each decision this many bars late
 delisted_mark = "zero"         # "zero" or "last": what a held position of a delisted coin is worth
 same_step_proceeds = false     # spot Orders: let market sells sent with a buy count towards paying for it
+perp_wallet = 0.0              # mixed runs only: USDT of initial_equity that starts in the perp book
 ```
 
 Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
@@ -158,6 +172,8 @@ Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
 `delisted_mark` decides what happens to a position you still hold when its coin stops trading before the window ends. With `"zero"` (the default, and the harsh choice) a spot position is written off: its whole cost is a realised loss, no tax is charged for it and nothing is withheld. A perp is closed at its bankruptcy price like a liquidation, so you lose its posted margin. With `"last"` the position is sold at the coin's last close with no fee and no slippage, like any other sale, so tax and TDS apply. Either way the report lists the event.
 
 `same_step_proceeds` only matters when a strategy returns `Orders` (target weights always work this way). It is off by default so that configs saved before it existed reproduce exactly, with the same run id. Turn it on for rotations that sell one coin and buy another in the same bar. With it on, the intent's sells are checked before its buys, and every market sell, including one still open from an earlier bar, is credited to the buys at a haircut: last close less fee, less `buy_buffer`, less tax and TDS. Limit and stop sells are never credited. Perp runs are unaffected. When it is off, a buy that depends on a sale in the same step is rejected `insufficient_cash`. The key is only written to the saved config when it is on, so switching it on gives the run a different hash.
+
+`perp_wallet` is only for mixed spot + perp runs, where it must be above 0 and below `initial_equity`: the spot book starts with the rest. In every other run it must be 0, and it is left out of the saved config while it is 0, so older configs keep their hash.
 
 ## [data]
 

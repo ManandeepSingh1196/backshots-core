@@ -21,7 +21,7 @@ from bt.research.simulate import (
 )
 from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.research.store import write_research
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, resolve_config, universe_symbols
 from bt.runs.fingerprint import canonical_json, data_fingerprint
 
 _KIND = "sweep"
@@ -88,7 +88,7 @@ def run_sweep(
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
     fp_insts = (*insts, *_select_signals(catalog, base))
-    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
+    fp = data_fingerprint(catalog, fp_insts, universe_symbols(base)[0][0], base.run.timeframe)
 
     results = tuple(
         run_jobs([SimJob(c, access=access) for c in configs], data_dir=data_dir, workers=workers)

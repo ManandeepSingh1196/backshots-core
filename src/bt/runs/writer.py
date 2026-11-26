@@ -26,7 +26,14 @@ from bt.core.clock import ensure_utc
 from bt.core.errors import RunError
 from bt.runs.config import RunConfig, config_to_toml
 from bt.runs.fingerprint import DataFingerprint, canonical_json
-from bt.runs.frames import EQUITY_SCHEMA, MESSAGES_SCHEMA, ORDERS_SCHEMA, TRADES_SCHEMA
+from bt.runs.frames import (
+    EQUITY_SCHEMA,
+    MESSAGES_SCHEMA,
+    ORDERS_MIXED_SCHEMA,
+    ORDERS_SCHEMA,
+    TRADES_MIXED_SCHEMA,
+    TRADES_SCHEMA,
+)
 from bt.runs.meta import RunMeta, meta_to_json
 
 RUN_FILES: Final[tuple[str, ...]] = (
@@ -118,8 +125,9 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
     if artifacts.meta.run_id != run_id:
         raise RunError(f"meta.run_id {artifacts.meta.run_id!r} != run_id {run_id!r}")
     _check_schema("equity", artifacts.equity, EQUITY_SCHEMA)
-    _check_schema("trades", artifacts.trades, TRADES_SCHEMA)
-    _check_schema("orders", artifacts.orders, ORDERS_SCHEMA)
+    mixed = artifacts.trades.columns[-1:] == ["book"]
+    _check_schema("trades", artifacts.trades, TRADES_MIXED_SCHEMA if mixed else TRADES_SCHEMA)
+    _check_schema("orders", artifacts.orders, ORDERS_MIXED_SCHEMA if mixed else ORDERS_SCHEMA)
     _check_schema("messages", artifacts.messages, MESSAGES_SCHEMA)
     final = runs_dir / run_id
     tmp = runs_dir / f".{run_id}.tmp"

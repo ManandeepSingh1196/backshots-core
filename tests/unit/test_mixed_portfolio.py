@@ -271,3 +271,31 @@ def test_transfer_into_a_book_settles_its_tax_payable_first() -> None:
     assert rec.status == "done"
     assert p.tax_payable == pytest.approx(0.0, abs=1e-9)
     assert p.book_cash("perp") == pytest.approx(196.0, abs=1e-9)  # 500 - 304
+
+
+def test_write_off_hits_only_the_owning_book() -> None:
+    p = opened()
+    p.mark(T1, {"BTCUSDT": 150.0, "BTCUSDT-PERP": 150.0})
+    lost = p.write_off("BTCUSDT", T1)
+    assert lost == pytest.approx(150.0, abs=A)  # spot: qty x last mark
+    assert p.position("BTCUSDT").qty == pytest.approx(0.0, abs=A)
+    assert p.position("BTCUSDT-PERP").qty == pytest.approx(-1.0, abs=A)  # perp untouched
+    assert p.view_for("perp").equity == pytest.approx(950.0, abs=A)
+    assert p.book_cash("spot") == pytest.approx(900.0, abs=A)  # cash untouched on spot
+
+
+def test_write_off_perp_loses_its_margin_only() -> None:
+    p = opened()
+    p.mark(T1, {"BTCUSDT": 100.0, "BTCUSDT-PERP": 100.0})
+    lost = p.write_off("BTCUSDT-PERP", T1)
+    assert lost == pytest.approx(50.0, abs=A)
+    assert p.book_cash("perp") == pytest.approx(950.0, abs=A)  # wallet 1000 - 50 margin lost
+    assert p.position("BTCUSDT").qty == pytest.approx(1.0, abs=A)
+
+
+def test_business_accrual_goes_to_the_perp_book() -> None:
+    p = opened()
+    p.mark(T1, {"BTCUSDT": 100.0, "BTCUSDT-PERP": 100.0})
+    p.apply_tax(TaxEvent(T1, "PERP", "business_accrual", 10.0, 3.0, 2023))
+    assert p.view_for("spot").equity == pytest.approx(1000.0, abs=A)
+    assert p.view_for("perp").equity == pytest.approx(1000.0 - 3.0, abs=A)

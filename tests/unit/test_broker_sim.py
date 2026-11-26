@@ -804,3 +804,99 @@ def test_stops_first_keeps_other_order() -> None:
     got = [o.id for o in _stops_first([lm, mk_, other, s1, s2])]
     assert got == ["s1", "s2", "lm", "mk", "ob"]
     assert [o.id for o in _stops_first([s1, lm, s2])] == ["s1", "s2", "lm"]
+
+
+# -- mixed books (T104) -----------------------------------------------------------------
+
+
+class BookedView:
+    """Fixed mixed portfolio: spot cash, perp available cash, positions (qty, avg, posted)."""
+
+    def __init__(
+        self, spot: float, perp: float, pos: Mapping[str, tuple[float, float, float]]
+    ) -> None:
+        self.books = {"spot": spot, "perp": perp}
+        self.pos = dict(pos)
+
+    @property
+    def ts(self) -> datetime | None:
+        return None
+
+    @property
+    def cash(self) -> float:
+        return sum(self.books.values())
+
+    @property
+    def available_cash(self) -> float:
+        raise AssertionError("the combined available_cash must never be read in a mixed run")
+
+    @property
+    def equity(self) -> float:
+        return self.cash
+
+    @property
+    def margin_leverage(self) -> float:
+        return 2.0
+
+    def book_cash(self, book: str) -> float:
+        return self.books[book]
+
+    def position(self, symbol: str) -> PositionView:
+        q, avg, posted = self.pos.get(symbol, (0.0, 0.0, 0.0))
+        return PositionView(symbol, q, avg, 0.0, 0.0, posted)
+
+    def positions(self) -> Mapping[str, PositionView]:
+        return {s: self.position(s) for s in sorted(self.pos)}
+
+
+def mkm(
+    spot: float, perp: float, pos: Mapping[str, tuple[float, float, float]]
+) -> tuple[BrokerSim, EventLog]:
+    log = EventLog()
+    view = BookedView(spot, perp, pos)
+    b = BrokerSim([AAA, PA], VenueFees(), FixedBps(0.0), view, log, 3)
+    b.process(Step(T0, {}, []))
+    return b, log
+
+
+def test_mixed_spot_sale_funds_spot_buys_not_perp_margin() -> None:
+    # the sale credits 99.9 (100 less the 0.1 fee) to spot only; the perp buy needs margin 50
+    # against a perp book with 10, the spot buy 100.1 against 1.0 + 99.9
+    b, log = mkm(1.0, 10.0, {"AAAUSDT": (1.0, 100.0, 0.0)})
+    b.submit(
+        [
+            order("sell", Side.SELL, 1.0, sym="AAAUSDT"),
+            pord("openP", "PAUSDT", Side.BUY, 1.0),
+            order("buyS", Side.BUY, 1.0, sym="AAAUSDT"),
+        ]
+    )
+    fills = b.process(pstep(1, AAAUSDT=100.0, PAUSDT=100.0))
+    assert [f.order_id for f in fills] == ["sell", "buyS"]
+    assert _rejects(log) == {"openP": "insufficient_margin_at_fill"}
+
+
+def test_mixed_perp_close_frees_only_perp_margin() -> None:
+    b, log = mkm(0.0, 0.0, {"PAUSDT": (-1.0, 100.0, 50.0)})
+    b.submit([order("buyS", Side.BUY, 1.0, sym="AAAUSDT"), pord("closeP", "PAUSDT", Side.BUY, 1.0)])
+    fills = b.process(pstep(1, AAAUSDT=100.0, PAUSDT=100.0))
+    assert [f.order_id for f in fills] == ["closeP"]  # closes walk first; the freed 50 stays perp
+    assert _rejects(log) == {"buyS": "insufficient_cash_at_fill"}
+
+
+def test_mixed_each_book_keeps_its_own_running_cash() -> None:
+    b, log = mkm(100.2, 50.0, {})
+    b.submit(
+        [
+            order("buyS", Side.BUY, 1.0, sym="AAAUSDT"),  # spends 100.1 of the 100.2 of spot
+            pord("openP", "PAUSDT", Side.BUY, 1.0),  # margin 50 = all of perp
+            order("buyS2", Side.BUY, 1.0, sym="AAAUSDT"),  # 0.1 of spot is left
+        ]
+    )
+    fills = b.process(pstep(1, AAAUSDT=100.0, PAUSDT=100.0))
+    assert [f.order_id for f in fills] == ["buyS", "openP"]
+    assert _rejects(log) == {"buyS2": "insufficient_cash_at_fill"}
+
+
+def test_mixed_instruments_need_a_booked_view() -> None:
+    with pytest.raises(ExecutionError, match="book_cash"):
+        BrokerSim([AAA, PA], VenueFees(), FixedBps(0.0), PerpView(0.0, {}), EventLog())

@@ -1,0 +1,41 @@
+{
+  "files": {
+    "binance/perp/funding/BTCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-04T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-04T00:00:00+00:00",
+      "path": "binance/perp/funding/BTCUSDT.parquet",
+      "rows": 1,
+      "sha256": "feb4d3f18940d33dbcb99b6149e4345553a05a82d94a5f42bf2738df9163dbe3",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/BTCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/BTCUSDT.parquet",
+      "rows": 6,
+      "sha256": "4e623745598a159471797154f0d37b425c98c7162521af57d26a7123a2bca969",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/spot/klines/1d/BTCUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-01-01T00:00:00+00:00",
+      "ingested_at": "2024-02-01T00:00:00+00:00",
+      "last_ts": "2024-01-06T00:00:00+00:00",
+      "path": "binance/spot/klines/1d/BTCUSDT.parquet",
+      "rows": 6,
+      "sha256": "4e623745598a159471797154f0d37b425c98c7162521af57d26a7123a2bca969",
+      "sources": [
+        "golden"
+      ]
+    }
+  },
+  "version": 1
+}

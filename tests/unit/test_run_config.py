@@ -795,16 +795,6 @@ MIXED = [
 ]
 
 
-@pytest.fixture
-def _mixed_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("bt.runs.config._ALLOW_MIXED", True)
-
-
-def test_mixed_resolve_is_guarded_until_engine_support() -> None:
-    with pytest.raises(ConfigError, match="not wired into the engine"):
-        resolve_config(load_config(None, MIXED))
-
-
 def _hash(c: RunConfig) -> str:
     import hashlib
 
@@ -813,7 +803,6 @@ def _hash(c: RunConfig) -> str:
     return hashlib.sha256(canonical_json(c.model_dump(mode="json")).encode()).hexdigest()
 
 
-@pytest.mark.usefixtures("_mixed_allowed")
 def test_mixed_config_loads() -> None:
     c = load_config(None, MIXED)
     assert c.universe.spot == ("BTCUSDT",)
@@ -823,7 +812,6 @@ def test_mixed_config_loads() -> None:
     assert universe_symbols(resolve_config(c)) == universe_symbols(c)
 
 
-@pytest.mark.usefixtures("_mixed_allowed")
 def test_mixed_round_trips_through_toml_and_json() -> None:
     c = resolve_config(load_config(None, MIXED))
     again = RunConfig.model_validate(tomllib.loads(config_to_toml(c)))

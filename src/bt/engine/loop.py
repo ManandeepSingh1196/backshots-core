@@ -18,11 +18,13 @@ from bt.core.events import (
     LogRecord,
     OrderRecord,
     SkippedOrder,
+    TransferRecord,
 )
 from bt.core.margin import bankruptcy_price, close_credit, split_close
 from bt.core.tax import DeferredTaxModel, LotBook, PerpTaxModel, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
+    Book,
     Fill,
     FundingEvent,
     Instrument,
@@ -37,9 +39,10 @@ from bt.core.types import (
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
-from bt.execution.rules import validate_order
+from bt.execution.rules import CASH_ABS_TOL, validate_order
+from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
-from bt.strategy.base import NoAction, Orders, Strategy, TargetWeights
+from bt.strategy.base import NoAction, Orders, Strategy, TargetWeights, Transfer
 from bt.strategy.context import Context, SignalSource, StepContext
 
 _KILL_REL_TOL: Final = 1e-9
@@ -47,6 +50,7 @@ _RESERVED_PREFIX: Final = "bt-"
 _REBALANCE_PREFIX: Final = "bt-rb-"
 
 _Withholding = Callable[[str, float, float, float], float]
+type _Account = Portfolio | MixedPortfolio
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +95,15 @@ class EngineConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class BookBalances:
+    """End-of-run balances of a mixed run: spot cash, perp wallet and margin posted on perps."""
+
+    spot_cash: float
+    perp_wallet: float
+    perp_margin: float
+
+
+@dataclass(frozen=True, slots=True)
 class EngineResult:
     """Everything a run produced, in memory.
 
@@ -100,7 +113,10 @@ class EngineResult:
     `liquidations` are in event order and empty on spot; perp is True when the instruments
     are perps; `delistings` holds one record per symbol that stopped trading while held;
     `deferred_tax` (>= 0, USDT) is the tax due if every open position were closed at its last
-    close, and is 0.0 when `close_at_end` is true or there is no tax model.
+    close, and is 0.0 when `close_at_end` is true or there is no tax model. In a mixed run
+    (`books_end` is not None) `perp` means "has a perp book", `transfers` holds every transfer
+    the strategy asked for in event order, `perp_symbols` names the symbols of the perp book,
+    and `books_end` is the cash of each book after the close-out.
     """
 
     equity: tuple[EquitySnapshot, ...]
@@ -117,6 +133,9 @@ class EngineResult:
     taxes: tuple[TaxEvent, ...] = ()
     delistings: tuple[DelistRecord, ...] = ()
     deferred_tax: float = 0.0
+    transfers: tuple[TransferRecord, ...] = ()
+    perp_symbols: tuple[str, ...] = ()
+    books_end: BookBalances | None = None
 
 
 @runtime_checkable
@@ -180,6 +199,9 @@ class _ReservingView:
     delegates to the base view.
     On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
     base posted_margin, and reserve/credit_sale follow the perp margin rules.
+    In a mixed run (`books` given) every rule is chosen by the order's own symbol, the reserved
+    cash is kept per book, and `for_symbol(sym)` is the view of sym's book: its own cash less its
+    own reservations (the combined `available_cash` is never defined there).
     """
 
     def __init__(
@@ -188,22 +210,46 @@ class _ReservingView:
         instruments: Mapping[str, Instrument],
         last_close: Mapping[str, float],
         withholding: _Withholding | None = None,
+        books: Mapping[Book, PortfolioView] | None = None,
     ) -> None:
         self._base = base
         self._withholding = withholding
         self._credited: dict[str, float] = {}
         self._inst = instruments
         self._last_close = last_close
-        self._cash = 0.0
+        self._books = books
+        self._cash_by: dict[Book, float] = {"spot": 0.0, "perp": 0.0}
         self._sells: dict[str, float] = {}
-        self._perp = any(i.kind == InstrumentKind.PERP for i in instruments.values())
+        self._perp = all(i.kind == InstrumentKind.PERP for i in instruments.values())
         self._runs: dict[str, _PerpRun] = {}
         # order id -> (closing qty, held, avg_entry, posted) of the running position before it
         self._closes: dict[str, tuple[float, float, float, float]] = {}
 
     @property
     def perp(self) -> bool:
+        """True in a pure perp run (every instrument is a perp)."""
         return self._perp
+
+    def _is_perp(self, symbol: str) -> bool:
+        inst = self._inst.get(symbol)
+        return inst is not None and inst.kind == InstrumentKind.PERP
+
+    def for_symbol(self, symbol: str) -> PortfolioView:
+        """The view validation sees for `symbol`: this one, or its book's view in a mixed run."""
+        if self._books is None:
+            return self
+        return _BookView(self, "perp" if self._is_perp(symbol) else "spot")
+
+    def book_available(self, book: Book) -> float:
+        """Available cash of one book of a mixed run, less what pending orders reserve there."""
+        if self._books is None:
+            raise EngineError("book_available: not a mixed run")
+        return self._books[book].available_cash - self._cash_by[book]
+
+    def book_base(self, book: Book) -> PortfolioView:
+        if self._books is None:
+            raise EngineError("book_base: not a mixed run")
+        return self._books[book]
 
     def _price(self, order: Order) -> float:
         if order.type == OrderType.LIMIT:
@@ -225,7 +271,7 @@ class _ReservingView:
         return run
 
     def reserve(self, order: Order) -> None:
-        if self._perp:
+        if self._is_perp(order.symbol):
             self._reserve_perp(order)
             return
         if order.side == Side.SELL:
@@ -233,7 +279,7 @@ class _ReservingView:
             return
         inst = self._inst[order.symbol]
         p = self._price(order)
-        self._cash += order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        self._cash_by["spot"] += order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
 
     def _reserve_perp(self, order: Order) -> None:
         inst = self._inst[order.symbol]
@@ -243,7 +289,7 @@ class _ReservingView:
         closing, opening = split_close(run.qty, order.side, order.qty)
         self._closes[order.id] = (closing, run.qty, run.avg_entry, run.posted)
         lev = self._base.margin_leverage
-        self._cash += opening * p / lev + order.qty * p * rate
+        self._cash_by["perp"] += opening * p / lev + order.qty * p * rate
         _advance(run, order.side, order.qty, p, lev)
 
     def credit_sale(self, order: Order, buffer: float) -> None:
@@ -252,7 +298,7 @@ class _ReservingView:
         On perps: the close_credit of the order's closing part against the running position.
         """
         inst = self._inst[order.symbol]
-        if self._perp:
+        if self._is_perp(order.symbol):
             snap = self._closes.get(order.id)
             if snap is None:
                 raise EngineError(f"credit_sale: order {order.id} was never reserved")
@@ -268,11 +314,11 @@ class _ReservingView:
                 w = self._withholding(order.symbol, closing, ref, skip)
                 net -= min(w, max(net, 0.0))  # capped at the credit, like the broker
                 self._credited[order.symbol] = skip + closing
-            self._cash -= net
+            self._cash_by["perp"] -= net
             return
         skip = self._credited.get(order.symbol, 0.0)
         ref = self._last_close[order.symbol]
-        self._cash -= _spot_credit(inst, order.qty, ref, buffer, self._withholding, skip)
+        self._cash_by["spot"] -= _spot_credit(inst, order.qty, ref, buffer, self._withholding, skip)
         self._credited[order.symbol] = skip + order.qty
 
     def credited(self, symbol: str) -> float:
@@ -289,7 +335,7 @@ class _ReservingView:
 
     @property
     def available_cash(self) -> float:
-        return self._base.available_cash - self._cash
+        return self._base.available_cash - sum(self._cash_by.values())
 
     @property
     def equity(self) -> float:
@@ -301,7 +347,7 @@ class _ReservingView:
 
     def position(self, symbol: str) -> PositionView:
         pv = self._base.position(symbol)
-        if self._perp:
+        if self._is_perp(symbol):
             run = self._runs.get(symbol)
             if run is None or run.qty == pv.qty:
                 return pv
@@ -332,6 +378,62 @@ class _ReservingView:
 
     def positions(self) -> Mapping[str, PositionView]:
         return self._base.positions()
+
+
+class _BookView:
+    """PortfolioView of one book of a mixed run, seen through a _ReservingView.
+
+    Invariants: available_cash is the book's own available cash less the reservations made in
+    that book; equity, cash and margin_leverage are the book's; positions are the combined ones.
+    """
+
+    __slots__ = ("_book", "_rv")
+
+    def __init__(self, rv: _ReservingView, book: Book) -> None:
+        self._rv = rv
+        self._book: Book = book
+
+    @property
+    def ts(self) -> datetime | None:
+        return self._rv.ts
+
+    @property
+    def cash(self) -> float:
+        return self._rv.book_base(self._book).cash
+
+    @property
+    def available_cash(self) -> float:
+        return self._rv.book_available(self._book)
+
+    @property
+    def equity(self) -> float:
+        return self._rv.book_base(self._book).equity
+
+    @property
+    def margin_leverage(self) -> float:
+        return self._rv.book_base(self._book).margin_leverage
+
+    def position(self, symbol: str) -> PositionView:
+        return self._rv.position(symbol)
+
+    def positions(self) -> Mapping[str, PositionView]:
+        return self._rv.positions()
+
+
+def _new_view(
+    portfolio: _Account,
+    inst_by_sym: Mapping[str, Instrument],
+    last_close: Mapping[str, float],
+    withholding: _Withholding | None = None,
+) -> _ReservingView:
+    """A fresh reserving view of the account (per-book views for a mixed run)."""
+    if isinstance(portfolio, MixedPortfolio):
+        books: dict[Book, PortfolioView] = {
+            "spot": portfolio.view_for("spot"),
+            "perp": portfolio.view_for("perp"),
+        }
+        return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding, books)
+    return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
 
 
 def _guard[**P, T](
@@ -369,7 +471,14 @@ class _Taxing:
         return self.model.sale_withholding(symbol, qty, price, fee, self.lots, skip_qty)
 
 
-def _fit(event: TaxEvent, taxing: _Taxing, portfolio: Portfolio, log: EventLog) -> TaxEvent | None:
+def _perp_cash(portfolio: _Account) -> float:
+    """Available cash of the perp book (the whole account in a pure perp run)."""
+    if isinstance(portfolio, MixedPortfolio):
+        return portfolio.book_cash("perp")
+    return portfolio.available_cash
+
+
+def _fit(event: TaxEvent, taxing: _Taxing, portfolio: _Account, log: EventLog) -> TaxEvent | None:
     """Perp TDS is capped at the wallet cash there is (so it can never make cash negative);
     the shortfall is logged and later subtracted from that (fy, symbol)'s release. Everything
     else passes through."""
@@ -377,7 +486,7 @@ def _fit(event: TaxEvent, taxing: _Taxing, portfolio: Portfolio, log: EventLog) 
     perp = inst is not None and inst.kind == InstrumentKind.PERP
     key = (event.fy, event.symbol)
     if event.kind == "tds_withheld" and perp:
-        paid = min(event.tax, max(portfolio.available_cash, 0.0))
+        paid = min(event.tax, max(_perp_cash(portfolio), 0.0))
         if paid < event.tax:
             taxing.shortfall[key] = taxing.shortfall.get(key, 0.0) + event.tax - paid
             fields = (("due", event.tax), ("symbol", event.symbol), ("withheld", paid))
@@ -396,7 +505,7 @@ def _fit(event: TaxEvent, taxing: _Taxing, portfolio: Portfolio, log: EventLog) 
 
 
 def _apply_tax(
-    events: Sequence[TaxEvent], portfolio: Portfolio, log: EventLog, taxing: _Taxing
+    events: Sequence[TaxEvent], portfolio: _Account, log: EventLog, taxing: _Taxing
 ) -> None:
     for raw in events:
         event = _fit(raw, taxing, portfolio, log)
@@ -411,14 +520,14 @@ def _apply_tax(
 
 
 def _tax_funding(
-    rec: FundingRecord, taxing: _Taxing | None, portfolio: Portfolio, log: EventLog
+    rec: FundingRecord, taxing: _Taxing | None, portfolio: _Account, log: EventLog
 ) -> None:
     if taxing is not None:
         _apply_tax(taxing.model.on_funding(rec.symbol, rec.ts, rec.amount), portfolio, log, taxing)
 
 
 def _apply(
-    fills: Sequence[Fill], portfolio: Portfolio, log: EventLog, taxing: _Taxing | None = None
+    fills: Sequence[Fill], portfolio: _Account, log: EventLog, taxing: _Taxing | None = None
 ) -> None:
     for fill in fills:
         portfolio.apply_fill(fill)
@@ -428,29 +537,39 @@ def _apply(
             _apply_tax(events, portfolio, log, taxing)
 
 
-def _check_wiring(strategy: Strategy, feed: DataFeed) -> tuple[tuple[Instrument, ...], int, bool]:
+def _check_wiring(
+    strategy: Strategy, feed: DataFeed, portfolio: _Account
+) -> tuple[tuple[Instrument, ...], int, bool, bool]:
+    """(instruments, warmup, perp, mixed): perp is a pure perp run, mixed has both kinds.
+
+    A mixed feed needs a MixedPortfolio and a MixedPortfolio needs a mixed feed."""
     feed_insts = tuple(sorted(feed.instruments(), key=lambda i: i.symbol))
     if tuple(sorted(strategy.instruments, key=lambda i: i.symbol)) != feed_insts:
         raise EngineError("strategy instruments differ from feed instruments")
     kinds = {inst.kind for inst in feed_insts}
-    if len(kinds) > 1:
-        raise EngineError("instruments mix spot and perp; a run has one kind")
+    mixed = len(kinds) > 1
+    if mixed != isinstance(portfolio, MixedPortfolio):
+        raise EngineError("a mixed spot+perp feed needs a MixedPortfolio, and only that")
     perp = kinds == {InstrumentKind.PERP}
     warmup = cast("object", _guard("warmup_bars", None, strategy.warmup_bars))
     if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
         raise StrategyError(f"warmup_bars must be an int >= 0, got {warmup!r}")
-    return feed_insts, warmup, perp
+    return feed_insts, warmup, perp, mixed
 
 
 def _market_sells(
-    portfolio: Portfolio, prefix: str, ts: datetime, tag: str, *, perp: bool
+    portfolio: _Account,
+    prefix: str,
+    ts: datetime,
+    tag: str,
+    inst_by_sym: Mapping[str, Instrument],
 ) -> list[Order]:
     """Market orders that flatten every position: SELLs on spot; on perps the closing side
     (BUY for a short), |qty|, reduce_only."""
     orders: list[Order] = []
     for sym, pv in sorted(portfolio.positions().items()):
         oid = f"{prefix}-{sym}-{ts:%Y%m%d%H%M}"
-        if perp:
+        if inst_by_sym[sym].kind == InstrumentKind.PERP:
             side = Side.BUY if pv.qty < 0 else Side.SELL
             orders.append(
                 Order(oid, sym, side, abs(pv.qty), OrderType.MARKET, tag=tag, reduce_only=True)
@@ -462,14 +581,13 @@ def _market_sells(
 
 def _submit_kill(
     ts: datetime,
-    portfolio: Portfolio,
+    portfolio: _Account,
     broker: BacktestBroker,
     log: EventLog,
     inst_by_sym: Mapping[str, Instrument],
     last_close: Mapping[str, float],
     seen: set[str],
     kill_ids: dict[str, str],
-    perp: bool,
     only: set[str] | None,
 ) -> None:
     """Submit the close-out orders of the kill switch (for `only` symbols, when given).
@@ -477,15 +595,20 @@ def _submit_kill(
     Perp kill orders skip validation: a dust position below min_qty must still be closable,
     and the broker's perp fill path has no size floor.
     """
-    view = _ReservingView(portfolio.view(), inst_by_sym, last_close)
+    view = _new_view(portfolio, inst_by_sym, last_close)
     accepted: list[Order] = []
-    for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", perp=perp):
+    for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", inst_by_sym):
         if only is not None and order.symbol not in only:
             continue
         seen.add(order.id)
         kill_ids[order.symbol] = order.id
-        if not perp:
-            ack = validate_order(order, inst_by_sym[order.symbol], last_close[order.symbol], view)
+        if inst_by_sym[order.symbol].kind != InstrumentKind.PERP:
+            ack = validate_order(
+                order,
+                inst_by_sym[order.symbol],
+                last_close[order.symbol],
+                view.for_symbol(order.symbol),
+            )
             if ack.status == OrderStatus.REJECTED:
                 log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
                 continue
@@ -495,7 +618,7 @@ def _submit_kill(
 
 
 def _lapsed_kills(
-    portfolio: Portfolio, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
+    portfolio: _Account, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
 ) -> set[str]:
     """Symbols still held, with no open order, whose last kill order expired (ttl_expired)."""
     held = {sym for sym in portfolio.positions() if sym in kill_ids}
@@ -520,7 +643,7 @@ def _liquidation_pass(
     step_bars: Mapping[str, Bar],
     ts: datetime,
     phase: LiquidationPass,
-    portfolio: Portfolio,
+    portfolio: _Account,
     broker: BacktestBroker,
     log: EventLog,
     taxing: _Taxing | None = None,
@@ -563,7 +686,7 @@ def _delist(
     ts: datetime,
     last_close: Mapping[str, float],
     mark: Literal["zero", "last"],
-    portfolio: Portfolio,
+    portfolio: _Account,
     broker: BacktestBroker,
     log: EventLog,
     seen: set[str],
@@ -623,7 +746,7 @@ def run_engine(
     strategy: Strategy,
     feed: DataFeed,
     broker: BacktestBroker,
-    portfolio: Portfolio,
+    portfolio: Portfolio | MixedPortfolio,
     log: EventLog,
     config: EngineConfig,
     *,
@@ -637,15 +760,21 @@ def run_engine(
     kill counts held TDS. On perps the model must also have on_liquidation; it is called after
     every liquidation, and on_funding for every applied funding record. Without `tax` and
     `lots` nothing tax-related runs.
+
+    A feed with both spot and perp instruments is a mixed run: it needs a MixedPortfolio,
+    the strategy returns Orders (TargetWeights raise StrategyError), and each Orders' transfers
+    run first at the step's time. The perp rules (funding, liquidation, trailing funding) apply
+    to the perp book only.
     """
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
-    instruments, warmup, perp = _check_wiring(strategy, feed)
+    instruments, warmup, perp, mixed = _check_wiring(strategy, feed, portfolio)
+    has_perp = perp or mixed
     inst_by_sym = {i.symbol: i for i in instruments}
     signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
     withholding = None if taxing is None else taxing.withholding
-    if perp and taxing is not None:
+    if has_perp and taxing is not None:
         taxing.perp_model()  # fail before the first step, not at the first liquidation
     if taxing is not None and not config.close_at_end:
         _deferred_model(taxing).deferred_tax({}, taxing.lots)  # a plugin without it fails now
@@ -683,13 +812,13 @@ def run_engine(
                 log,
                 seen,
                 taxing,
-                perp,
+                inst_by_sym[sym].kind == InstrumentKind.PERP,
             )
-        if perp:
+        if has_perp:
             _liquidation_pass(step.bars, ts, "open", portfolio, broker, log, taxing)
         fills = broker.process(step)
         _apply(fills, portfolio, log, taxing)
-        if perp:
+        if has_perp:
             _liquidation_pass(step.bars, ts, "range", portfolio, broker, log, taxing)
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
@@ -727,7 +856,7 @@ def run_engine(
                 )
                 broker.cancel_all("kill_switch")
                 _submit_kill(
-                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, perp, None
+                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, None
                 )
         elif killed_at is not None:
             # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
@@ -742,7 +871,6 @@ def run_engine(
                     last_close,
                     seen,
                     kill_ids,
-                    perp,
                     lapsed,
                 )
 
@@ -767,10 +895,10 @@ def run_engine(
     if last_ts is None:
         raise EngineError("feed yielded no steps")
     broker.cancel_all("end_of_data")
-    if perp:
+    if has_perp:
         _apply_funding(feed.trailing_funding(), last_ts, portfolio, log, taxing)
     if config.close_at_end:
-        orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", perp=perp)
+        orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", inst_by_sym)
         _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
     log.record_equity(portfolio.snapshot())
     deferred = 0.0
@@ -787,11 +915,24 @@ def run_engine(
         liquidated=bool(log.liquidations()),
         funding=log.funding(),
         liquidations=log.liquidations(),
-        perp=perp,
+        perp=has_perp,
         taxes=log.taxes(),
         delistings=log.delistings(),
         deferred_tax=deferred,
+        transfers=log.transfers(),
+        perp_symbols=_perp_symbols(instruments) if mixed else (),
+        books_end=_books_end(portfolio) if isinstance(portfolio, MixedPortfolio) else None,
     )
+
+
+def _perp_symbols(instruments: Sequence[Instrument]) -> tuple[str, ...]:
+    return tuple(sorted(i.symbol for i in instruments if i.kind == InstrumentKind.PERP))
+
+
+def _books_end(portfolio: MixedPortfolio) -> BookBalances:
+    perp = portfolio.view_for("perp")
+    margin = math.fsum(pv.posted_margin for pv in perp.positions().values())
+    return BookBalances(portfolio.view_for("spot").cash, perp.cash, margin)
 
 
 def _deferred_model(taxing: _Taxing) -> DeferredTaxModel:
@@ -800,7 +941,7 @@ def _deferred_model(taxing: _Taxing) -> DeferredTaxModel:
     return taxing.model
 
 
-def _deferred_tax(portfolio: Portfolio, taxing: _Taxing, last_close: Mapping[str, float]) -> float:
+def _deferred_tax(portfolio: _Account, taxing: _Taxing, last_close: Mapping[str, float]) -> float:
     """Tax due if every open position were closed at its last close (fee 0)."""
     positions: dict[str, tuple[float, float]] = {}
     for sym, pv in portfolio.positions().items():
@@ -814,7 +955,7 @@ def _deferred_tax(portfolio: Portfolio, taxing: _Taxing, last_close: Mapping[str
 def _apply_funding(
     events: Sequence[FundingEvent],
     applied_ts: datetime,
-    portfolio: Portfolio,
+    portfolio: _Account,
     log: EventLog,
     taxing: _Taxing | None = None,
 ) -> None:
@@ -826,7 +967,7 @@ def _apply_funding(
 
 
 def _sale_credit_fn(
-    portfolio: Portfolio,
+    portfolio: _Account,
     broker: BacktestBroker,
     inst_by_sym: Mapping[str, Instrument],
     last_close: Mapping[str, float],
@@ -846,18 +987,32 @@ def _sale_credit_fn(
             return 0.0
         if not math.isfinite(qty) or qty <= 0:
             return 0.0
-        view = _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
+        view = _new_view(portfolio, inst_by_sym, last_close, withholding)
         open_orders = broker.open_orders()
         for o in open_orders:
             view.reserve(o)
         for o in open_orders:
-            if o.type == OrderType.MARKET and o.side == Side.SELL:
+            if (
+                o.type == OrderType.MARKET
+                and o.side == Side.SELL
+                and inst_by_sym[o.symbol].kind == InstrumentKind.SPOT
+            ):
                 view.credit_sale(o, buffer)
         if qty > view.position(symbol).qty:
             return 0.0
         return _spot_credit(inst, qty, ref, buffer, withholding, view.credited(symbol))
 
     return credit
+
+
+def _transfer(
+    portfolio: MixedPortfolio, view: _ReservingView, t: Transfer, ts: datetime
+) -> TransferRecord:
+    """Execute one transfer, refusing what the source book has promised to its open orders."""
+    source: Book = "spot" if t.to == "perp" else "perp"
+    if t.amount > view.book_available(source) + CASH_ABS_TOL:
+        return TransferRecord(ts, t.amount, t.to, "rejected", "insufficient_funds")
+    return portfolio.transfer(t.amount, t.to, ts)
 
 
 def _submit_intent(
@@ -869,7 +1024,7 @@ def _submit_intent(
     inst_by_sym: Mapping[str, Instrument],
     last_close: Mapping[str, float],
     seen: set[str],
-    portfolio: Portfolio,
+    portfolio: _Account,
     withholding: _Withholding | None = None,
     delisted: set[str] | None = None,
 ) -> None:
@@ -877,16 +1032,38 @@ def _submit_intent(
         return
     if not isinstance(raw, Orders | TargetWeights):
         raise StrategyError(f"on_bar returned {type(raw).__name__}, not an Intent")
+    mixed = isinstance(portfolio, MixedPortfolio)
+    if mixed and isinstance(raw, TargetWeights):
+        raise StrategyError("TargetWeights in a mixed spot+perp run: use Orders in mixed books")
     named = raw.weights if isinstance(raw, TargetWeights) else (o.symbol for o in raw.orders)
     for sym in named:
         if ctx.is_signal(sym):
             raise StrategyError(f"{sym!r} is a signal symbol and cannot be traded")
-    view = _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
+    view = _new_view(portfolio, inst_by_sym, last_close, withholding)  # live: sees transfers
     open_orders = broker.open_orders()
     for o in open_orders:
         view.reserve(o)
+    if isinstance(raw, Orders) and raw.transfers:
+        if not isinstance(portfolio, MixedPortfolio):
+            raise StrategyError("transfers need a mixed spot+perp run (both books)")
+        for t in raw.transfers:  # first, in order, so a transfer can fund this step's orders
+            rec = _transfer(portfolio, view, t, ctx.now)
+            log.record_transfer(rec)
+            log.record_message(
+                LogRecord(
+                    rec.ts,
+                    "transfer",
+                    (
+                        ("amount", rec.amount),
+                        ("reason", rec.reason),
+                        ("status", rec.status),
+                        ("to", rec.to),
+                    ),
+                )
+            )
     if isinstance(raw, TargetWeights):
         # Errors from weights_to_orders are raised after on_bar returned: not guarded.
+        assert isinstance(portfolio, Portfolio)  # TargetWeights never reach a mixed account
         orders, skipped = _target_orders(
             raw, ctx, config, open_orders, portfolio, view, withholding
         )
@@ -903,7 +1080,8 @@ def _submit_intent(
         engine_ids = False
         if config.same_step_proceeds and not view.perp:
             for o in open_orders:
-                if o.type == OrderType.MARKET and o.side == Side.SELL:
+                spot = inst_by_sym[o.symbol].kind == InstrumentKind.SPOT
+                if spot and o.type == OrderType.MARKET and o.side == Side.SELL:
                     view.credit_sale(o, config.buy_buffer)
             orders = [o for o in orders if o.side == Side.SELL] + [
                 o for o in orders if o.side != Side.SELL
@@ -980,7 +1158,12 @@ def _admit(
             reason = "no_reference_price"
         seen.add(order.id)
         if not reason:
-            ack = validate_order(order, inst_by_sym[order.symbol], last_close[order.symbol], view)
+            ack = validate_order(
+                order,
+                inst_by_sym[order.symbol],
+                last_close[order.symbol],
+                view.for_symbol(order.symbol),
+            )
             reason = ack.reason
         if reason:
             log.record_order(_rejected(ts, order, reason))
@@ -988,7 +1171,11 @@ def _admit(
             view.reserve(order)
             if credit_buffer is not None and (
                 (engine_ids and view.perp)
-                or (order.side == Side.SELL and (engine_ids or order.type == OrderType.MARKET))
+                or (
+                    order.side == Side.SELL
+                    and inst_by_sym[order.symbol].kind == InstrumentKind.SPOT
+                    and (engine_ids or order.type == OrderType.MARKET)
+                )
             ):
                 view.credit_sale(order, credit_buffer)
             accepted.append(order)

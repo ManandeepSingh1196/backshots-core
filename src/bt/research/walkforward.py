@@ -35,7 +35,7 @@ from bt.research.splits import (
     walk_forward_folds,
 )
 from bt.research.store import write_research
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, resolve_config, universe_symbols
 from bt.runs.fingerprint import canonical_json, data_fingerprint
 
 SELECTION_METRIC: Final = "sharpe_after_tax"
@@ -180,7 +180,7 @@ def run_walkforward(
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
     fp_insts = (*insts, *_select_signals(catalog, base))
-    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
+    fp = data_fingerprint(catalog, fp_insts, universe_symbols(base)[0][0], base.run.timeframe)
 
     train_jobs = [
         SimJob(_in_window(c, f.train_start, f.train_end), access=access)

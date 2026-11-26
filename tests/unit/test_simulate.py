@@ -212,6 +212,20 @@ def test_engine_config_and_ttl_match_run_backtest(
     assert spy.ttl == 1
 
 
+def test_same_step_proceeds_reaches_the_engine_from_simulate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(None, [*EQUAL_WEIGHT, "engine.same_step_proceeds=true"])
+    spy = _install_spy(monkeypatch, bt_backtest)
+    simulate(cfg, data_dir=CROSSCHECK_DIR)
+    sim_cfg = spy.engine_cfg
+    spy.engine_cfg = None
+    run_backtest(cfg, data_dir=CROSSCHECK_DIR, runs_dir=tmp_path)
+    assert sim_cfg is not None
+    assert sim_cfg.same_step_proceeds is True
+    assert sim_cfg == spy.engine_cfg
+
+
 def test_simulate_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     simulate(load_config(None, MA_CROSS), data_dir=CROSSCHECK_DIR)

@@ -146,6 +146,36 @@ After its last bar a coin is treated as delisted, from the first step that has a
 
 Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`. With `india_vda` on, each close is taxed on its own gain and funding you receive is taxed too, so a strategy that flips often pays tax on every winning leg while its losing legs offset nothing.
 
+## Mixed books
+
+A run can hold spot and perps together (`universe.spot` and `universe.perp`, see the configuration guide). `BTCUSDT` and `BTCUSDT-PERP` are then two instruments, so a bot can hold 1 BTC spot and short 1 BTC of perp to hedge it.
+
+The two kinds live in separate books under one equity. The spot book has its cash, the perp book has its wallet, and perp positions use isolated margin out of that wallet. Money moves between them only when your bot asks, with a transfer in the intent:
+
+```python
+from bt.strategy.base import Orders, Transfer
+
+
+def on_bar(self, ctx):
+    spot_free = ctx.book_cash("spot")  # that book's available cash
+    perp_free = ctx.book_cash("perp")
+    return Orders(
+        [Order("hedge", "BTCUSDT-PERP", Side.SELL, 1.0)],
+        transfers=(Transfer(200.0, "perp"),),
+    )
+```
+
+Transfers run first, in order, at the time of the bar your bot just saw, so a transfer can pay for an order in the same intent. Each one is logged (a `transfer` row in `messages.parquet` and a table in the report). A transfer larger than the source book's available cash is rejected, with the reason `insufficient_funds`, and the run goes on. Posted margin is not available, and a transfer into a book first pays any tax that book owes.
+
+Things that differ from a single-market run:
+
+- Return `Orders`. `TargetWeights` raises a `StrategyError` ("use Orders in mixed books"), and so does a transfer in a run that is not mixed.
+- Each order is checked against its own book. Spot sale proceeds can only pay for spot buys, and closing a perp frees only perp margin. The spot book never tops up margin: if a perp runs short it is liquidated, as in a perp-only run.
+- The kill switch and `close_at_end` close both books (spot sells, reduce-only perp closes).
+- Tax: one tax model sees every fill. Spot fills follow the spot rules and perp fills the perp rules, each tax is paid from its own book, and nothing offsets across instruments. With `india_vda`, a perp gain is taxed even while a spot loss sits next to it.
+- Metrics, the benchmark and the gate use the combined equity. The report adds each book's balance at the end (spot cash, perp wallet, posted margin).
+- `trades.parquet` and `orders.parquet` get a last `book` column ("spot" or "perp") in a mixed run.
+
 ## Signals
 
 A spot run can read perp data without trading it. Put the perp in `universe.signals` (with the `-PERP` suffix) and the strategy can read its bars, funding and open interest through `ctx`:
@@ -170,7 +200,7 @@ On 1h and shorter timeframes a few things work differently from daily bars.
 
 - **Stop before take-profit.** If one bar reaches both a protective stop and a take-profit limit on the same holding, the stop fills and the take-profit is rejected with `insufficient_holdings_at_fill`. Inside a bar there's no way to know which was hit first, so the engine assumes the worse one.
 - **Order lifetime is counted in bars.** `engine.order_ttl_bars` is a number of bars, so the same value is five minutes of waiting at 5m and five days at 1d. Scale it when you change timeframe.
-- **Slippage.** A fixed bps number that is reasonable for daily bars is usually too kind on short bars. Use the `SqrtImpact` slippage model for 1h and below, and look at the `volume_slippage` stress scenario, which reruns the backtest with volume-based slippage.
+- **Slippage.** A fixed bps number that is reasonable for daily bars is usually too kind on short bars. Config only offers `fixed_bps` for now, so raise `costs.slippage.bps` for 1h and below. The `volume_slippage` stress scenario reruns a finished run with the `SqrtImpact` model, which charges more on bigger orders relative to bar volume. Compare the two before you trust a short-bar result.
 - **Wall-clock delay.** `delay_1bar` is only 5 minutes on 5m bars. For runs whose bars are shorter than an hour, stress also adds `delay_1h`, which delays decisions by `ceil(1h / bar length)` bars (12 at 5m, 60 at 1m). It is not added at 1h and above, where it would equal or be covered by `delay_1bar`.
 
 ## Logging

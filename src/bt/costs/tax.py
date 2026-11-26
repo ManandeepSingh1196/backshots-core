@@ -12,6 +12,7 @@ from bt.core.errors import ConfigError, InvariantError
 from bt.core.margin import split_close
 from bt.core.rounding import close_tolerance
 from bt.core.tax import (
+    MODEL_PERP_SYMBOL,
     LotBook,
     PerpTaxModel,
     TaxEvent,
@@ -343,7 +344,7 @@ class IndiaSpecBusiness:
         liability = self.effective_rate * taxable
         delta_tax = liability - self._liability.get(fy, 0.0)
         self._liability[fy] = liability
-        return [TaxEvent(ts, "PERP", "business_accrual", delta_net, delta_tax, fy)]
+        return [TaxEvent(ts, MODEL_PERP_SYMBOL, "business_accrual", delta_net, delta_tax, fy)]
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         if inst.kind is not InstrumentKind.PERP:

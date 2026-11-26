@@ -16,17 +16,20 @@ import polars as pl
 from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics, buy_hold_curve
 from bt.analytics.metrics import compute_metrics
 from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
-from bt.core.types import Instrument
+from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import ParquetFeed
 from bt.data.validate import Timeframe
 from bt.engine.backtest import (
+    _book_metrics,  # pyright: ignore[reportPrivateUsage]
     _check_perp_margin,  # pyright: ignore[reportPrivateUsage]
     _engine_pass,  # pyright: ignore[reportPrivateUsage]
     _fresh_tax_parts,  # pyright: ignore[reportPrivateUsage]
     _fy_metrics,  # pyright: ignore[reportPrivateUsage]
+    _has_perp,  # pyright: ignore[reportPrivateUsage]
     _open_interest_notes,  # pyright: ignore[reportPrivateUsage]
     _ramp_fractions,  # pyright: ignore[reportPrivateUsage]
+    _select_instruments,  # pyright: ignore[reportPrivateUsage]
     _select_signals,  # pyright: ignore[reportPrivateUsage]
     _TaxParts,  # pyright: ignore[reportPrivateUsage]
 )
@@ -34,7 +37,7 @@ from bt.engine.delay import DelayedStrategy as DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
 from bt.research.splits import ResearchAccess, Splits, check_research_access
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, resolve_config, universe_symbols
 from bt.runs.fingerprint import funding_gaps, window_coverage
 from bt.runs.frames import equity_frame
 from bt.strategy.base import Strategy
@@ -106,18 +109,6 @@ def _scale_fees(inst: Instrument, s: StressScenario) -> Instrument:
     return replace(inst, maker_fee=maker * s.fee_mult, taker_fee=inst.taker_fee * s.fee_mult)
 
 
-def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
-    all_insts, _ = catalog.read_instruments()
-    wanted = set(cfg.universe.symbols)
-    selected = [
-        i for i in all_insts if i.kind.value == cfg.universe.kind and i.venue_symbol in wanted
-    ]
-    missing = sorted(wanted - {i.venue_symbol for i in selected})
-    if missing:
-        raise DataError(f"symbols not in the instrument snapshot: {missing}")
-    return tuple(sorted(selected, key=lambda i: i.symbol))
-
-
 def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
     all_insts, _ = catalog.read_instruments()
     for i in all_insts:
@@ -169,12 +160,16 @@ def check_slice_coverage(config: RunConfig, access: ResearchAccess, data_dir: Pa
     cfg = resolve_config(config)
     try:
         catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
-        rng = catalog.date_range(cfg.universe.kind, cfg.run.timeframe, cfg.universe.symbols)
+        ranges = [
+            catalog.date_range(market, cfg.run.timeframe, [sym])
+            for market, sym in universe_symbols(cfg)
+        ]
     except DataError:
         return  # the data errors that follow name the problem
-    if rng is None:
+    found = [r for r in ranges if r is not None]
+    if not found:
         return
-    first, last = rng
+    first, last = min(r[0] for r in found), max(r[1] for r in found)
     if access == "design" or cfg.run.end <= splits.design_end:  # the window stays in design
         name, lo, hi = "design", None, splits.design_end
         empty = first > hi
@@ -214,10 +209,12 @@ def simulate(
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = tuple(_scale_fees(i, scenario) for i in _select_instruments(catalog, cfg))
     signals = _select_signals(catalog, cfg)
-    perp = cfg.universe.kind == "perp"
+    perp = _has_perp(cfg)
     if perp:
-        _check_perp_margin(insts, cfg.engine.perp_leverage)
-    market, tf = cfg.universe.kind, cfg.run.timeframe
+        _check_perp_margin(
+            [i for i in insts if i.kind == InstrumentKind.PERP], cfg.engine.perp_leverage
+        )
+    market, tf = universe_symbols(cfg)[0][0], cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
@@ -239,6 +236,7 @@ def simulate(
         cfg.engine.global_max_leverage,
         buy_buffer=bps / 10_000 + cfg.engine.gap_buffer,
         delisted_mark=cfg.engine.delisted_mark,
+        same_step_proceeds=cfg.engine.same_step_proceeds,
     )
 
     feeds: list[ParquetFeed] = []
@@ -291,7 +289,10 @@ def simulate(
         metrics["missing_funding"] = float(
             sum(n for _, n in funding_gaps(catalog, insts, start, end))
         )
-        metrics["maint_margin_rate"] = max(i.maint_margin_rate for i in insts)
+        metrics["maint_margin_rate"] = max(
+            i.maint_margin_rate for i in insts if i.kind == InstrumentKind.PERP
+        )
+    metrics.update(_book_metrics(result))
 
     return SimResult(
         config=cfg,

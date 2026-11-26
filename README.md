@@ -17,7 +17,7 @@ It worked out better than I expected. There are 2,000+ tests, the accounting is 
 
 backshots is a plug-n-play engine for crypto bots. You write a bot as a small Python class, give it price data, and backshots runs it the way an exchange would. Orders fill at the next bar's open, fees and slippage are charged, lot sizes and minimums are enforced, and perps pay funding and can be liquidated. The report shows what all of that cost and how many orders would have been rejected. Tax is optional and pluggable.
 
-It supports daily and 4h bars, for spot and USDT perps. Live trading isn't built yet.
+It supports bars from 1d down to 1m, for spot and USDT perps, and one run can hold both at once (a spot position with a perp hedge, say). Live trading isn't built yet.
 
 ## Contents
 
@@ -169,8 +169,8 @@ Research commands run their jobs in parallel by default (`--workers auto`: the s
 
 | What | Time |
 | --- | --- |
-| One `ma_cross` backtest, BTCUSDT 5m, 2024 | 9 s (13.9 s before the speed-up) |
-| `bt gate`, 9-point grid, 3 symbols, 5m, 2019 to 2025 | 599 s on 8 workers |
+| One `ma_cross` backtest, BTCUSDT 5m, 2024 | 9.5 s (13.9 s before the speed-up) |
+| `bt gate`, 9-point grid, 3 symbols, 5m, 2019 to 2025 | 549 s on 8 workers |
 
 The numbers are for this laptop; the benchmark prints your CPU and core count, so run it to see yours. A 1d or 1h gate is a small fraction of the 5m time.
 
@@ -196,7 +196,7 @@ You can override any setting from the command line with `--set section.key=value
 ## Limitations
 
 - No paper or live trading yet.
-- Only 1d and 4h bars. There's no order book data, so slippage is estimated rather than simulated.
+- There's no order book data, so slippage is estimated rather than simulated.
 - The universe is whatever symbols you give it. A coin that lists late or stops trading early is handled (a held position in a delisted coin is written off by default, and the report lists it), but I can't fetch coins that were delisted before today. If your list only has coins that still trade, results look better than they were. The report notes this.
 
 ## Project layout

@@ -63,7 +63,7 @@ from bt.research.walkforward import (
     _in_window,  # pyright: ignore[reportPrivateUsage]
     run_walkforward,
 )
-from bt.runs.config import RunConfig, regimes_of, resolve_config
+from bt.runs.config import RunConfig, regimes_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import canonical_json
 
 _KIND = "gate"
@@ -320,7 +320,7 @@ def run_gate(
     evidence = GateEvidence(
         tax_model=base.costs.tax.model,
         n_runs=sims_total,
-        n_perp_runs=sims_total if base.universe.kind == "perp" else 0,
+        n_perp_runs=sims_total if any(m == "perp" for m, _ in universe_symbols(base)) else 0,
         n_liquidated_runs=n_liq,
         oos_sharpe=Measure(fixed.stats_pre_tax.sharpe, fixed.stats_after_tax.sharpe),
         oos_max_drawdown=Measure(

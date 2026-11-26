@@ -12,10 +12,10 @@ import plotext  # pyright: ignore[reportMissingTypeStubs]
 import polars as pl
 
 from bt.analytics.metrics import yearly_returns
-from bt.core.events import DelistRecord
+from bt.core.events import DelistRecord, TransferRecord
 from bt.data.validate import TIMEFRAME_DELTA
 from bt.research.splits import Splits, splits_lines
-from bt.runs.config import RunConfig
+from bt.runs.config import RunConfig, universe_symbols
 from bt.runs.meta import RunMeta
 
 SURVIVORSHIP_NOTE: Final = (
@@ -35,6 +35,7 @@ SKIP_WARN_FRAC: Final = 0.05
 WARNING_PREFIX: Final = "WARNING: "
 
 DELIST_MARK: Final = " delisted while held: "
+TRANSFER_MARK: Final = " UTC transfer: "
 STALE_DATA_WARNING: Final = (
     "a symbol whose data simply stops early (for example a stale catalog) is treated as delisted."
 )
@@ -140,6 +141,21 @@ def _dedupe_dates(axis: str) -> str:
     return _DATE_LABEL.sub(keep, axis).rstrip()
 
 
+def _has_perp(config: RunConfig) -> bool:
+    return any(m == "perp" for m, _ in universe_symbols(config))
+
+
+def _universe_line(config: RunConfig) -> str:
+    """`universe A, B (kind)`; a mixed universe lists its spot and perp symbols apart."""
+    pairs = universe_symbols(config)
+    spot = [s for m, s in pairs if m == "spot"]
+    perp = [s for m, s in pairs if m == "perp"]
+    if spot and perp:
+        return f"universe spot {', '.join(spot)}; perp {', '.join(perp)} (mixed)"
+    names = [s for _, s in pairs]
+    return f"universe {', '.join(names)} ({pairs[0][0]})"
+
+
 def _header(
     config: RunConfig, metrics: Mapping[str, float], meta: RunMeta, width: int
 ) -> list[str]:
@@ -153,7 +169,7 @@ def _header(
         f"window {run.start} → {run.end} ({_count(metrics['n_bars'])} bars, {run.timeframe})",
         width,
     )
-    out += _wrap(f"universe {', '.join(config.universe.symbols)} ({config.universe.kind})", width)
+    out += _wrap(_universe_line(config), width)
     capital = f"capital {_usdt(metrics['initial_equity_usdt'])} USDT"
     if run.report_currency != "USDT":
         capital += (
@@ -178,7 +194,7 @@ def _header(
     else:
         tax_line = f"tax: {tax.model}"
     out += _wrap(tax_line, width)
-    if config.universe.kind == "perp":
+    if _has_perp(config):
         maint = _pct(metrics.get("maint_margin_rate", math.nan), 1)
         out += _wrap(
             f"Perps: isolated {config.engine.perp_leverage:g}x, maint {maint}, "
@@ -190,7 +206,7 @@ def _header(
     out.append(f"code {commit}  hash {meta.hash8}")
     out.append(SURVIVORSHIP_NOTE)
     for note in meta.data_notes:
-        if DELIST_MARK not in note:  # delistings have their own section
+        if DELIST_MARK not in note and TRANSFER_MARK not in note:  # own sections
             out += _wrap(f"Data: {note}", width)
     return out
 
@@ -206,6 +222,30 @@ def delist_note(rec: DelistRecord) -> str:
         f"{rec.symbol}{DELIST_MARK}{_num_text(rec.qty)} @ {_num_text(rec.last_price)}{how}, "
         f"value lost {_num_text(rec.value_lost)}"
     )
+
+
+def transfer_note(rec: TransferRecord) -> str:
+    """One row of the report's transfers table, kept in RunMeta.data_notes."""
+    outcome = rec.status if not rec.reason else f"{rec.status}: {rec.reason}"
+    amount = f"{_num_text(rec.amount)} USDT to {rec.to}"
+    return f"{rec.ts:%Y-%m-%d %H:%M}{TRANSFER_MARK}{amount} ({outcome})"
+
+
+def _books(m: Mapping[str, float], meta: RunMeta, width: int) -> list[str]:
+    """Mixed runs: each book's balance at the end, then the transfers table."""
+    out = ["Books"]
+    out += _wrap(
+        f"at the end: spot cash {_usdt(_g(m, 'spot_cash_end_usdt'))} USDT, "
+        f"perp wallet {_usdt(_g(m, 'perp_wallet_end_usdt'))} USDT, "
+        f"posted margin {_usdt(_g(m, 'perp_margin_end_usdt'))} USDT",
+        width,
+    )
+    notes = [n for n in meta.data_notes if TRANSFER_MARK in n]
+    if not notes:
+        out.append("transfers: none")
+    for note in notes:
+        out += _wrap(f"transfer {note.replace(TRANSFER_MARK, ' UTC ')}", width)
+    return out
 
 
 def _has_delistings(meta: RunMeta) -> bool:
@@ -336,7 +376,7 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         total = row.get("tax", math.nan)
         funding_tax = row.get("funding_tax", 0.0)
         tax_cells = f"tax {_money(total * fx, cur)}"
-        split = config.universe.kind == "perp" and config.costs.tax.model != "india_spec_business"
+        split = _has_perp(config) and config.costs.tax.model != "india_spec_business"
         if split:  # disposal and funding tax on separate cells
             tax_cells = (
                 f"disposal tax {_money((total - funding_tax) * fx, cur)}"
@@ -536,6 +576,7 @@ def render_report(
         _ramp_block(config, metrics, width),
         _activity(metrics, width),
         *([_delistings(meta, width)] if _has_delistings(meta) else []),
+        *([_books(metrics, meta, width)] if "spot_cash_end_usdt" in metrics else []),
         _yearly(ts, pre, pre if untaxed else after),
         _chart(
             ts,

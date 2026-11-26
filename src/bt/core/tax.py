@@ -13,6 +13,7 @@ from bt.core.types import (
 )
 
 IST: Final = timezone(timedelta(hours=5, minutes=30))
+MODEL_PERP_SYMBOL: Final = "PERP"  # symbol of tax events that belong to the perp book as a whole
 
 
 def fiscal_year(ts: datetime) -> int:

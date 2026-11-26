@@ -1,0 +1,36 @@
+{
+  "fetched_at": "2024-02-01T00:00:00+00:00",
+  "instruments": [
+    {
+      "base": "BTC",
+      "kind": "spot",
+      "maint_margin_rate": 0.0,
+      "maker_fee": 0.0,
+      "max_leverage": 1.0,
+      "min_notional": 5.0,
+      "min_qty": 0.001,
+      "price_tick": 0.01,
+      "qty_step": 0.001,
+      "quote": "USDT",
+      "symbol": "BTCUSDT",
+      "taker_fee": 0.0,
+      "venue_symbol": "BTCUSDT"
+    },
+    {
+      "base": "BTC",
+      "kind": "perp",
+      "maint_margin_rate": 0.05,
+      "maker_fee": 0.0,
+      "max_leverage": 20.0,
+      "min_notional": 5.0,
+      "min_qty": 0.001,
+      "price_tick": 0.01,
+      "qty_step": 0.001,
+      "quote": "USDT",
+      "symbol": "BTCUSDT-PERP",
+      "taker_fee": 0.0,
+      "venue_symbol": "BTCUSDT"
+    }
+  ],
+  "version": 1
+}

@@ -14,11 +14,11 @@ from bt.analytics.benchmark import (
     buy_hold_curve,
 )
 from bt.analytics.metrics import RampFractions, compute_metrics, tax_by_fiscal_year
-from bt.analytics.report import delist_note, render_report
+from bt.analytics.report import delist_note, render_report, transfer_note
 from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
-from bt.core.types import Instrument
+from bt.core.types import Instrument, InstrumentKind
 from bt.costs.tax import (
     IndiaSpecBusiness,
     IndiaVDA,
@@ -35,9 +35,10 @@ from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps, SlippageModel
 from bt.portfolio.lots import FifoLotBook
+from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import Splits, check_window
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, resolve_config, universe_symbols
 from bt.runs.fingerprint import (
     DataFingerprint,
     canonical_json,
@@ -78,15 +79,25 @@ def _utcnow() -> datetime:
 
 
 def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
+    """The instruments of `universe_symbols(cfg)`, sorted by instrument symbol."""
     all_insts, _ = catalog.read_instruments()
-    wanted = set(cfg.universe.symbols)
-    selected = [
-        i for i in all_insts if i.kind.value == cfg.universe.kind and i.venue_symbol in wanted
-    ]
-    missing = sorted(wanted - {i.venue_symbol for i in selected})
+    wanted = universe_symbols(cfg)
+    have = {(i.kind.value, i.venue_symbol): i for i in all_insts}
+    mixed = len({m for m, _ in wanted}) > 1
+    missing = sorted(
+        f"{s} (perp)" if mixed and m == "perp" else s for m, s in wanted if (m, s) not in have
+    )
     if missing:
         raise DataError(f"symbols not in the instrument snapshot: {missing}")
-    return tuple(sorted(selected, key=lambda i: i.symbol))
+    return tuple(sorted((have[key] for key in wanted), key=lambda i: i.symbol))
+
+
+def _has_perp(cfg: RunConfig) -> bool:
+    return any(m == "perp" for m, _ in universe_symbols(cfg))
+
+
+def _is_mixed(cfg: RunConfig) -> bool:
+    return len({m for m, _ in universe_symbols(cfg)}) > 1
 
 
 def _select_signals(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
@@ -173,7 +184,7 @@ def _tax_model(cfg: RunConfig) -> TaxModel:
         return NoTax()
     if tax.model == "plugin":
         model = load_tax_plugin(tax.target, tax.params)
-        if cfg.universe.kind == "perp":
+        if _has_perp(cfg):
             _check_perp_plugin(model)
         return model
     if tax.model == "india_spec_business":
@@ -238,6 +249,18 @@ def _meta_files(cfg: RunConfig) -> tuple[tuple[str, str, str], ...]:
     return files
 
 
+def _book_metrics(result: EngineResult) -> dict[str, float]:
+    """End-of-run balances of each book (USDT); empty unless the run is mixed."""
+    b = result.books_end
+    if b is None:
+        return {}
+    return {
+        "spot_cash_end_usdt": b.spot_cash,
+        "perp_wallet_end_usdt": b.perp_wallet,
+        "perp_margin_end_usdt": b.perp_margin,
+    }
+
+
 def _fy_metrics(result: EngineResult) -> dict[str, float]:
     """Per-tax-period keys the report reads, in USDT."""
     out: dict[str, float] = {}
@@ -253,6 +276,20 @@ def _fy_metrics(result: EngineResult) -> dict[str, float]:
     for fy, amount in funding.items():
         out[f"funding_tax_period_{'none' if fy is None else fy}_usdt"] = float(amount)
     return out
+
+
+def _new_portfolio(
+    cfg: RunConfig, insts: Sequence[Instrument], initial: float
+) -> Portfolio | MixedPortfolio:
+    """The run's account: a MixedPortfolio when the universe has both markets, else a Portfolio
+    (perp margin leverage only when the universe is perp)."""
+    lev = cfg.engine.perp_leverage
+    if _is_mixed(cfg):
+        wallet = cfg.engine.perp_wallet
+        spot = [i for i in insts if i.kind == InstrumentKind.SPOT]
+        perp = [i for i in insts if i.kind == InstrumentKind.PERP]
+        return MixedPortfolio(initial - wallet, wallet, spot, perp, margin_leverage=lev)
+    return Portfolio(initial, insts, margin_leverage=lev if _has_perp(cfg) else 1.0)
 
 
 def _engine_pass(
@@ -274,9 +311,8 @@ def _engine_pass(
     if delay > 0:
         strategy = DelayedStrategy(strategy, delay)
     _check_same_tax(broker_tax, engine_tax)
-    perp = cfg.universe.kind == "perp"
     log = EventLog()
-    pf = Portfolio(initial, insts, margin_leverage=cfg.engine.perp_leverage if perp else 1.0)
+    pf = _new_portfolio(cfg, insts, initial)
     broker = BrokerSim(
         insts,
         VenueFees(),
@@ -319,10 +355,12 @@ def run_backtest(
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
     signals = _select_signals(catalog, cfg)
-    perp = cfg.universe.kind == "perp"
+    perp = _has_perp(cfg)
     if perp:
-        _check_perp_margin(insts, cfg.engine.perp_leverage)
-    market, tf = cfg.universe.kind, cfg.run.timeframe
+        _check_perp_margin(
+            [i for i in insts if i.kind == InstrumentKind.PERP], cfg.engine.perp_leverage
+        )
+    market, tf = universe_symbols(cfg)[0][0], cfg.run.timeframe
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
@@ -401,7 +439,10 @@ def run_backtest(
         metrics["missing_funding"] = float(
             sum(n for _, n in funding_gaps(catalog, insts, start, end))
         )
-        metrics["maint_margin_rate"] = max(i.maint_margin_rate for i in insts)
+        metrics["maint_margin_rate"] = max(
+            i.maint_margin_rate for i in insts if i.kind == InstrumentKind.PERP
+        )
+    metrics.update(_book_metrics(result))
 
     finished_at = _utcnow()
     # The repo root is the current directory; git state is provenance only, not part of the hash.
@@ -424,6 +465,7 @@ def run_backtest(
         data_notes=(
             *_derived_volume_note(catalog, fp),
             *(delist_note(d) for d in result.delistings),
+            *(transfer_note(t) for t in result.transfers),
             *_open_interest_notes(feeds[-1]),
         ),
         splits=Splits.from_config(cfg),

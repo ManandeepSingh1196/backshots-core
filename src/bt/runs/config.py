@@ -734,8 +734,6 @@ def _describe_errors(exc: ValidationError) -> str:
     return "invalid run config: " + "; ".join(parts)
 
 
-_ALLOW_MIXED = False  # temporary guard until the engine runs mixed books (T104 removes it)
-
 _PARAMS_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 
@@ -750,8 +748,6 @@ def resolve_config(config: RunConfig) -> RunConfig:
     except ValidationError as exc:
         raise ConfigError(f"resolved params are not JSON values: {exc}") from exc
     u = config.universe
-    if u.spot and u.perp and not _ALLOW_MIXED:
-        raise ConfigError("mixed spot+perp runs are not wired into the engine yet")
     if u.spot and u.perp:  # mixed: stays in list form, sorted
         universe = u.model_copy(
             update={"spot": tuple(sorted(u.spot)), "perp": tuple(sorted(u.perp))}

@@ -33,7 +33,7 @@ from bt.research.simulate import (
 )
 from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.research.store import write_research
-from bt.runs.config import RunConfig, resolve_config
+from bt.runs.config import RunConfig, resolve_config, universe_symbols
 from bt.runs.fingerprint import data_fingerprint
 
 _KIND = "stress"
@@ -179,7 +179,7 @@ def run_stress(
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
     fp_insts = (*insts, *_select_signals(catalog, base))
-    fp = data_fingerprint(catalog, fp_insts, base.universe.kind, base.run.timeframe)
+    fp = data_fingerprint(catalog, fp_insts, universe_symbols(base)[0][0], base.run.timeframe)
 
     jobs = [SimJob(base, s, access) for s in (BASELINE, *scenarios)]
     results = tuple(run_jobs(jobs, data_dir=data_dir, workers=workers))
