@@ -17,6 +17,7 @@ from bt.data.fetch_binance import (
     kline_archive_files,
     parse_funding_csv,
     parse_klines_csv,
+    prefetch_archives,
 )
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 from tests.support.binance_archive import (
@@ -501,3 +502,76 @@ def test_listing_today_on_first_of_month() -> None:
     )
     assert [f.period for f in files] == ["2024-01", "2024-02"]
     assert not any("/daily/" in f.url for f in files)
+
+
+@pytest.mark.parametrize("tf", ["1h", "30m", "15m", "5m", "1m"])
+def test_intraday_archive_urls(tf: str) -> None:
+    files = kline_archive_files(
+        "spot",
+        tf,  # pyright: ignore[reportArgumentType]
+        "BTCUSDT",
+        date(2024, 1, 1),
+        date(2024, 1, 31),
+        today=TODAY,
+    )
+    assert [f.url for f in files] == [
+        f"{BASE}/data/spot/monthly/klines/BTCUSDT/{tf}/BTCUSDT-{tf}-2024-01.zip"
+    ]
+
+
+def _many(n: int) -> tuple[ArchiveServer, list[fetch_binance.ArchiveFile]]:
+    files = kline_archive_files(
+        "spot", "1h", "BTCUSDT", date(2023, 1, 1), date(2024, 1, 31), today=TODAY
+    )[:n]
+    responses: dict[str, tuple[int, bytes]] = {}
+    for f in files[:-1]:  # the last one is unpublished (404)
+        z = build_csv_zip(f"{f.period}\n".encode(), "x.csv")
+        responses[f.url] = (200, z)
+        responses[f.checksum_url] = (200, build_checksum(z, f.url.rsplit("/", 1)[1]))
+    return ArchiveServer(responses), files
+
+
+def test_prefetch_fills_cache_then_downloads_make_no_requests(tmp_path: Path) -> None:
+    server, files = _many(6)
+    with server.client() as c:
+        prefetch_archives(c, files, tmp_path, concurrency=4)
+    for f in files[:-1]:
+        assert (tmp_path / f.url.removeprefix(BASE).lstrip("/")).is_file()
+    with ArchiveServer.failing().client() as c:
+        got = [download_archive(c, f, tmp_path) for f in files[:-1]]
+    assert [g.csv for g in got if g is not None] == [f"{f.period}\n".encode() for f in files[:-1]]
+
+
+def test_prefetch_concurrency_one_is_a_no_op_and_zero_rejected(tmp_path: Path) -> None:
+    _, files = _many(3)
+    with ArchiveServer.failing().client() as c:
+        prefetch_archives(c, files, tmp_path, concurrency=1)
+        with pytest.raises(ValueError, match="concurrency"):
+            prefetch_archives(c, files, tmp_path, concurrency=0)
+
+
+def test_prefetch_swallows_archive_errors_for_the_sequential_pass(tmp_path: Path) -> None:
+    files = kline_archive_files(
+        "spot", "1h", "BTCUSDT", date(2023, 1, 1), date(2023, 3, 31), today=TODAY
+    )
+    bad = ArchiveServer({f.checksum_url: (200, b"garbage") for f in files})
+    with bad.client() as c:
+        prefetch_archives(c, files, tmp_path, concurrency=3)  # does not raise
+        with pytest.raises(ArchiveError):
+            download_archive(c, files[0], tmp_path)
+
+
+def test_prefetch_swallows_checksum_mismatch_and_download_raises_it_later(tmp_path: Path) -> None:
+    files = kline_archive_files(
+        "spot", "1h", "BTCUSDT", date(2023, 1, 1), date(2023, 3, 31), today=TODAY
+    )
+    responses: dict[str, tuple[int, bytes]] = {}
+    for f in files:
+        z = build_csv_zip(b"1\n", "x.csv")
+        responses[f.url] = (200, z)
+        responses[f.checksum_url] = (200, build_checksum(build_csv_zip(b"2\n", "x.csv"), "n"))
+    server = ArchiveServer(responses)
+    with server.client() as c:
+        prefetch_archives(c, files, tmp_path, concurrency=3)  # does not raise
+        with pytest.raises(ChecksumMismatchError):
+            download_archive(c, files[0], tmp_path)

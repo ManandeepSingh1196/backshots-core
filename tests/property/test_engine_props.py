@@ -5,22 +5,31 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
+from bt.core.errors import LookAheadError
 from bt.core.events import EventLog
-from bt.core.types import Bar, Fill, Order, OrderStatus, OrderType, Side
+from bt.core.types import Bar, Fill, Instrument, Order, OrderStatus, OrderType, Side
+from bt.data.catalog import Catalog
+from bt.data.feed import DataFeed, ParquetFeed
+from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA, TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.portfolio import Portfolio
+from bt.strategy.base import Intent, NoAction, Orders, Strategy
+from bt.strategy.context import Context
+from tests.support.canary import OracleCanary, SneakyStrategy, TrendCanary
 from tests.support.make_golden_fixture import AAA, BBB, day
+from tests.support.make_perp_fixture import INSTRUMENTS as PERP_FIXTURE_INSTRUMENTS
 from tests.support.memory_feed import MemoryFeed
 from tests.support.scripted import ScriptedStrategy
 
@@ -301,3 +310,207 @@ def test_zero_costs_empty_script_is_flat(seed: int, n: int, vol: float, kill: fl
     sc = Scenario(seed, n, 0.0, 0.0, 0.0, kill, vol, (), ())
     res = execute(sc, make_bars(sc), {})
     assert [e.equity for e in res.equity] == [1000.0] * n
+
+
+# ---- Look-ahead properties at every timeframe (ticket T097) -----------------------------------
+
+TFS: tuple[Timeframe, ...] = tuple(TIMEFRAME_DELTA)
+N_TF_BARS = 12
+PERP_INST = replace(
+    PERP_FIXTURE_INSTRUMENTS[0], symbol="AAAUSDT-PERP", venue_symbol="AAAUSDT", maker_fee=0.0
+)
+INGESTED = datetime(2024, 3, 1, tzinfo=UTC)
+
+
+def tf_grid(tf: Timeframe) -> list[datetime]:
+    """12 consecutive bars on the grid whose window straddles the 2024-01-10 08:00 funding."""
+    delta = TIMEFRAME_DELTA[tf]
+    anchor = datetime(2024, 1, 10, 8, tzinfo=UTC)
+    first = (
+        datetime(2024, 1, 1, tzinfo=UTC)
+        + ((anchor - 6 * delta) - datetime(2024, 1, 1, tzinfo=UTC)) // delta * delta
+    )
+    return [first + i * delta for i in range(N_TF_BARS)]
+
+
+def tf_catalog(root: Path, tf: Timeframe, seed: int) -> tuple[Catalog, list[datetime]]:
+    rng = np.random.default_rng(seed)
+    grid = tf_grid(tf)
+    opens = [100.0 * float(np.exp(rng.normal(0, 0.01))) for _ in grid]
+    closes = [o * float(np.exp(rng.normal(0, 0.01))) for o in opens]
+    bars = pl.DataFrame(
+        {
+            "ts": grid,
+            "open": opens,
+            "high": [max(o, c) * 1.001 for o, c in zip(opens, closes, strict=True)],
+            "low": [min(o, c) * 0.999 for o, c in zip(opens, closes, strict=True)],
+            "close": closes,
+            "volume": [10.0] * len(grid),
+            "quote_volume": [10.0 * c for c in closes],
+            "trades": [1] * len(grid),
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    t = datetime(2024, 1, 1, tzinfo=UTC)
+    events: list[datetime] = []
+    while t <= grid[-1] + timedelta(days=2):
+        events.append(t)
+        t += timedelta(hours=8)
+    funding = pl.DataFrame(
+        {
+            "ts": events,
+            "rate": [0.0001 * (i + 1) for i in range(len(events))],
+            "mark_price": [100.0] * len(events),
+        },
+        schema=dict(FUNDING_SCHEMA),
+    )
+    cat = Catalog(root)
+    cat.write_klines("perp", tf, "AAAUSDT", bars, (), {}, INGESTED)
+    cat.write_funding("AAAUSDT", funding, (), {}, INGESTED)
+    return cat, grid
+
+
+class TfProbe(Strategy):
+    """Records every history/funding read and trades on a fixed bar schedule."""
+
+    def __init__(self, params: object, instruments: list[Instrument]) -> None:
+        super().__init__(Strategy.Params(), instruments)
+        self.reads: list[tuple[datetime, datetime, list[datetime]]] = []
+        self.n = 0
+
+    def on_bar(self, ctx: Context) -> Intent:
+        sym = PERP_INST.symbol
+        hist_ts = [
+            t.astype("datetime64[us]").item().replace(tzinfo=UTC) for t in ctx.history(sym, 1000).ts
+        ]
+        funding = [e.ts for e in ctx.funding_history(sym, 1000)]
+        self.reads.append((ctx.now, hist_ts[-1], funding))
+        self.n += 1
+        if self.n in (2, 5):
+            return Orders([Order(f"p{self.n}", sym, Side.BUY, 0.1)])
+        return NoAction()
+
+
+class TfSneak(Strategy):
+    """Bypasses Context and asks the feed for data one bar after `now`."""
+
+    def __init__(
+        self,
+        params: object,
+        instruments: list[Instrument],
+        feed: DataFeed,
+        delta: timedelta,
+        funding: bool,
+    ) -> None:
+        super().__init__(Strategy.Params(), instruments)
+        self.feed, self.delta, self.funding = feed, delta, funding
+
+    def on_bar(self, ctx: Context) -> Intent:
+        later = ctx.now + self.delta
+        if self.funding:
+            self.feed.funding_history(PERP_INST.symbol, later, 1)
+        else:
+            self.feed.history(PERP_INST.symbol, later, 1)
+        return NoAction()
+
+
+def run_perp(strategy: Strategy, feed: DataFeed) -> EngineResult:
+    log = EventLog()
+    pf = Portfolio(1000.0, [PERP_INST], margin_leverage=2.0)
+    broker = BrokerSim([PERP_INST], VenueFees(), FixedBps(0), pf.view(), log)
+    return run_engine(strategy, feed, broker, pf, log, EngineConfig(max_drawdown_kill=None))
+
+
+def tf_feed(cat: Catalog, tf: Timeframe, grid: list[datetime]) -> ParquetFeed:
+    return ParquetFeed(cat, [PERP_INST], tf, grid[0], grid[-1] + TIMEFRAME_DELTA[tf])
+
+
+@pytest.mark.parametrize("tf", TFS)
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_history_and_funding_never_after_now_at_every_timeframe(
+    tmp_path: Path, tf: Timeframe, seed: int
+) -> None:
+    cat, grid = tf_catalog(tmp_path, tf, seed)
+    probe = TfProbe(Strategy.Params(), [PERP_INST])
+    res = run_perp(probe, tf_feed(cat, tf, grid))
+    assert [r[0] for r in probe.reads] == grid
+    for now, last_hist, funding in probe.reads:
+        assert last_hist == now
+        assert all(t <= now for t in funding)
+    # the 08:00 funding on 2024-01-10 is invisible before its bar and visible at it
+    event = datetime(2024, 1, 10, 8, tzinfo=UTC)
+    for now, _, funding in probe.reads:
+        assert (event in funding) == (now >= event)
+    # orders decided on bar t fill at bar t+1's open
+    opens = dict(zip(grid, cat.read_klines("perp", tf, "AAAUSDT")["open"].to_list(), strict=True))
+    assert [f.order_id for f in res.fills if f.order_id.startswith("p")] == ["p2", "p5"]
+    for f in res.fills:
+        if f.order_id.startswith("p"):
+            decided = grid[int(f.order_id[1:]) - 1]
+            assert f.ts == decided + TIMEFRAME_DELTA[tf]
+            assert f.price == pytest.approx(opens[f.ts], abs=1e-9)
+
+
+@pytest.mark.parametrize("tf", TFS)
+@pytest.mark.parametrize("funding", [False, True])
+def test_sneaky_read_one_bar_ahead_raises_at_every_timeframe(
+    tmp_path: Path, tf: Timeframe, funding: bool
+) -> None:
+    cat, grid = tf_catalog(tmp_path, tf, 1)
+    feed = tf_feed(cat, tf, grid)
+    sneak = TfSneak(Strategy.Params(), [PERP_INST], feed, TIMEFRAME_DELTA[tf], funding)
+    with pytest.raises(LookAheadError):
+        run_perp(sneak, feed)
+
+
+CANARY_OC = [
+    (100.0, 110.0),
+    (110.0, 99.0),
+    (99.0, 108.9),
+    (108.9, 98.01),
+    (98.01, 107.811),
+    (107.811, 97.0299),
+]
+
+
+@pytest.mark.parametrize("tf", ["1h", "5m"])
+def test_lookahead_canary_at_intraday_timeframes(tmp_path: Path, tf: Timeframe) -> None:
+    inst = replace(AAA, maker_fee=0.0, taker_fee=0.0)
+    delta = TIMEFRAME_DELTA[tf]
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    bars = [
+        Bar("AAAUSDT", t0 + i * delta, o, max(o, c), min(o, c), c, 10.0, 10.0 * c)
+        for i, (o, c) in enumerate(CANARY_OC)
+    ]
+    frame_ = pl.DataFrame(
+        {
+            "ts": [b.ts for b in bars],
+            "open": [b.open for b in bars],
+            "high": [b.high for b in bars],
+            "low": [b.low for b in bars],
+            "close": [b.close for b in bars],
+            "volume": [10.0] * len(bars),
+            "quote_volume": [b.quote_volume for b in bars],
+            "trades": [1] * len(bars),
+        },
+        schema=dict(KLINE_SCHEMA),
+    )
+    cat = Catalog(tmp_path)
+    cat.write_klines("spot", tf, "AAAUSDT", frame_, (), {}, INGESTED)
+
+    def execute_spot(strategy: Strategy, feed: DataFeed) -> EngineResult:
+        log = EventLog()
+        pf = Portfolio(1000.0, [inst])
+        broker = BrokerSim([inst], VenueFees(), FixedBps(0), pf.view(), log)
+        return run_engine(strategy, feed, broker, pf, log, EngineConfig())
+
+    def pq() -> ParquetFeed:
+        return ParquetFeed(cat, [inst], tf, t0, t0 + len(bars) * delta)
+
+    honest = execute_spot(TrendCanary(Strategy.Params(), [inst]), pq())
+    assert honest.equity[-1].equity == pytest.approx(836.6445, abs=1e-6)
+    oracle = execute_spot(OracleCanary(Strategy.Params(), [inst], bars), pq())
+    assert oracle.equity[-1].equity == pytest.approx(1098.505, abs=1e-6)
+    feed = pq()
+    with pytest.raises(LookAheadError):
+        execute_spot(SneakyStrategy(Strategy.Params(), [inst], feed), feed)

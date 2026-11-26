@@ -252,7 +252,7 @@ def test_bad_arguments(cat: Catalog) -> None:
     with pytest.raises(DataError):
         make(cat, warmup=-1)
     with pytest.raises(DataError):
-        ParquetFeed(cat, [AAA], "1h", D(2), D(6))  # pyright: ignore[reportArgumentType]
+        ParquetFeed(cat, [AAA], "2h", D(2), D(6))  # pyright: ignore[reportArgumentType]
     with pytest.raises(DataError):
         ParquetFeed(cat, [AAA, AAA], "1d", D(2), D(6))
     with pytest.raises(DataError):

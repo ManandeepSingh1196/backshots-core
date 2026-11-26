@@ -19,6 +19,7 @@ import httpx
 import polars as pl
 
 from bt.core.clock import ensure_utc
+from bt.core.errors import DataError
 from bt.core.types import Instrument
 from bt.data.catalog import SOURCE_PATTERN, Catalog, ManifestEntry
 from bt.data.fetch_binance import (
@@ -30,6 +31,7 @@ from bt.data.fetch_binance import (
     kline_archive_files,
     parse_funding_csv,
     parse_klines_csv,
+    prefetch_archives,
 )
 from bt.data.fetch_ccxt import (
     CcxtExchange,
@@ -45,6 +47,7 @@ from bt.data.validate import (
     Timeframe,
     ValidationReport,
     check_symbol,
+    parse_timeframe,
     validate_funding,
     validate_klines,
 )
@@ -169,6 +172,8 @@ def ingest_klines(
     start: date,
     end: date | None,
     now: datetime,
+    *,
+    concurrency: int = 8,
 ) -> IngestResult:
     """Rebuild one klines dataset from archives plus a ccxt tail; store it only if valid."""
     now = ensure_utc(now, "now")
@@ -185,6 +190,7 @@ def ingest_klines(
         return [f for f in days if first_day <= date.fromisoformat(f.period) <= last_day]
 
     files = kline_archive_files(market, timeframe, symbol, start, end_d, today)
+    prefetch_archives(client, files, catalog.cache_dir(), concurrency=concurrency)
     archives = _collect(client, catalog.cache_dir(), files, today, fallback)
     frames = [parse_klines_csv(a.csv) for a in archives.used]
 
@@ -294,8 +300,11 @@ def _dataset_name(rel: str) -> str:
 def _validate_stored(rel: str, df: pl.DataFrame) -> ValidationReport:
     dataset = _dataset_name(rel)
     parts = dataset.split("/")
-    if len(parts) == 4 and parts[1] == "klines" and parts[2] in TIMEFRAME_DELTA:
-        timeframe: Timeframe = "1d" if parts[2] == "1d" else "4h"
+    if len(parts) == 4 and parts[1] == "klines":
+        try:
+            timeframe = parse_timeframe(parts[2])
+        except DataError:
+            return _failed(dataset, f"unknown timeframe {parts[2]!r}")
         return validate_klines(df, timeframe, dataset)
     if len(parts) == 3 and parts[1] == "funding":
         return validate_funding(df, dataset)

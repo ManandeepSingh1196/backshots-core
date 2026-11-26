@@ -23,7 +23,7 @@ from bt.core.errors import InvariantError
 from bt.core.events import EquitySnapshot, LiquidationRecord, OrderRecord, SkippedOrder
 from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Order, OrderStatus, Side
-from bt.data.validate import Timeframe
+from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
 
 D1 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -34,7 +34,27 @@ def days(n: int, step: timedelta = timedelta(days=1)) -> list[datetime]:
 
 
 def test_periods_per_year() -> None:
-    assert dict(PERIODS_PER_YEAR) == {"1d": 365, "4h": 2190}
+    assert dict(PERIODS_PER_YEAR) == {
+        "1d": 365,
+        "4h": 2190,
+        "1h": 8760,
+        "30m": 17520,
+        "15m": 35040,
+        "5m": 105120,
+        "1m": 525600,
+    }
+
+
+@pytest.mark.parametrize("tf", list(PERIODS_PER_YEAR))
+def test_annualisation_per_timeframe(tf: Timeframe) -> None:
+    n = PERIODS_PER_YEAR[tf] + 1
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    ts = [t0 + i * TIMEFRAME_DELTA[tf] for i in range(n)]
+    equity = [100.0 + 100.0 * i / (n - 1) for i in range(n)]
+    assert curve_stats(ts, equity, tf).cagr == pytest.approx(1.0, rel=1e-9)
+    m = compute_metrics(_result(equity, ts), tf, 100.0, 1.0)
+    assert m["years"] == pytest.approx(1.0, rel=1e-9)
+    assert m["cagr_after_tax"] == pytest.approx(1.0, rel=1e-9)
 
 
 def test_curve_a() -> None:

@@ -79,7 +79,7 @@ def test_bad_market_and_timeframe_rejected(tmp_path: Path) -> None:
     with pytest.raises(DataError):
         cat.klines_path(cast(Any, "futures"), "1d", "BTCUSDT")
     with pytest.raises(DataError):
-        cat.klines_path("perp", cast(Any, "1h"), "BTCUSDT")
+        cat.klines_path("perp", cast(Any, "2h"), "BTCUSDT")
 
 
 def test_klines_round_trip(tmp_path: Path) -> None:

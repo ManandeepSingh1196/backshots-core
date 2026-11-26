@@ -16,10 +16,18 @@ from bt.core.margin import split_close
 from bt.core.rounding import QTY_REL_TOL
 from bt.core.tax import TaxEvent
 from bt.core.types import OrderStatus, Side
-from bt.data.validate import Timeframe
+from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
 
-PERIODS_PER_YEAR: Final[Mapping[Timeframe, int]] = {"1d": 365, "4h": 2190}
+PERIODS_PER_YEAR: Final[Mapping[Timeframe, int]] = {
+    "1d": 365,
+    "4h": 2190,
+    "1h": 8760,
+    "30m": 17520,
+    "15m": 35040,
+    "5m": 105120,
+    "1m": 525600,
+}
 EXPOSURE_ABS_TOL: Final = 1e-6
 BENCHMARK_KEYS: Final[tuple[str, ...]] = (
     "benchmark_total_return",
@@ -34,7 +42,9 @@ _ZERO_SPREAD_REL_TOL: Final = 1e-12
 _NAN: Final = float("nan")
 _DAY: Final = timedelta(days=1)
 _DAYS_PER_YEAR: Final = 365.0
-_TIMEFRAME_DAYS: Final[Mapping[Timeframe, float]] = {"1d": 1.0, "4h": 1.0 / 6.0}
+_TIMEFRAME_DAYS: Final[Mapping[Timeframe, float]] = {
+    tf: delta / timedelta(days=1) for tf, delta in TIMEFRAME_DELTA.items()
+}
 
 
 @dataclass(frozen=True, slots=True)

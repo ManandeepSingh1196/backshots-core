@@ -19,6 +19,7 @@ from bt.data.fetch_binance import (
 )
 from bt.data.ingest import (
     IngestResult,
+    _validate_stored,  # pyright: ignore[reportPrivateUsage]
     check_catalog,
     ingest_funding,
     ingest_instruments,
@@ -600,3 +601,18 @@ def test_ingest_instruments_deduplicates_symbols(catalog: Catalog) -> None:
     out = ingest_instruments(catalog, fake, ["BTCUSDT", "BTCUSDT"], ["spot", "perp"], NOW)
     assert [i.symbol for i in out] == ["BTCUSDT", "BTCUSDT-PERP"]
     assert len(catalog.read_instruments()[0]) == 2
+
+
+def test_validate_stored_unknown_timeframe_fails_naming_it() -> None:
+    report = _validate_stored("binance/spot/klines/2h/ETHUSDT.parquet", small_klines(3))
+    assert not report.ok
+    assert report.dataset == "spot/klines/2h/ETHUSDT"
+    assert report.errors == ("unknown timeframe '2h'",)
+
+
+def test_check_catalog_validates_intraday_dataset_on_its_grid(catalog: Catalog) -> None:
+    ts = [at(date(2024, 1, 1)) + timedelta(minutes=5 * i) for i in range(4)]
+    df = small_klines(4).with_columns(pl.Series("ts", ts, dtype=pl.Datetime("us", "UTC")))
+    catalog.write_klines("spot", "5m", "ETHUSDT", df, [], {}, NOW)
+    (report,) = check_catalog(catalog)
+    assert report.ok, report.errors

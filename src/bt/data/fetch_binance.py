@@ -6,6 +6,7 @@ Functions are pure or take an injected `httpx.Client`; nothing here builds its o
 from __future__ import annotations
 
 import calendar
+import contextlib
 import csv
 import hashlib
 import io
@@ -14,6 +15,8 @@ import os
 import re
 import tempfile
 import zipfile
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -31,7 +34,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from bt.core.errors import ArchiveError, ChecksumMismatchError
+from bt.core.errors import ArchiveError, ChecksumMismatchError, DataError
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA, Market, Timeframe, check_symbol
 
 ARCHIVE_BASE: Final = "https://data.binance.vision"
@@ -276,6 +279,29 @@ def download_archive(
     _atomic_write(zip_path, zip_bytes)
     _atomic_write(sum_path, sum_resp.content)
     return ArchiveData(file=file, sha256=actual, csv=csv)
+
+
+def prefetch_archives(
+    client: httpx.Client, files: Sequence[ArchiveFile], cache_dir: Path, *, concurrency: int = 8
+) -> None:
+    """Fill the on-disk cache for `files` using up to `concurrency` threads.
+
+    Results are unchanged: a failure here is swallowed and shows up again, in order, when the
+    caller later runs `download_archive` over the same files (cache hits make no request).
+    404s are not cached, so a missing file is requested again by that pass.
+    `concurrency` 1 does nothing, since the sequential pass downloads anyway.
+    """
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+    if concurrency == 1 or len(files) < 2:
+        return
+
+    def one(file: ArchiveFile) -> None:
+        with contextlib.suppress(DataError):  # incl. ArchiveError, ChecksumMismatchError
+            download_archive(client, file, cache_dir)
+
+    with ThreadPoolExecutor(max_workers=min(concurrency, len(files))) as pool:
+        list(pool.map(one, files))
 
 
 _KLINE_COLUMNS: Final = 12

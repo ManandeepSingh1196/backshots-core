@@ -17,6 +17,7 @@ from bt.data.validate import (
     BarFlag,
     Gap,
     check_symbol,
+    parse_timeframe,
     validate_funding,
     validate_klines,
 )
@@ -385,3 +386,18 @@ def test_null_trades_allowed_but_null_quote_volume_is_not() -> None:
     assert validate_klines(base, "1d", "x").errors == ()
     bad = base.with_columns(quote_volume=pl.Series([None, 100.0], dtype=pl.Float64))
     assert any("nulls in quote_volume" in e for e in validate_klines(bad, "1d", "x").errors)
+
+
+def test_parse_timeframe() -> None:
+    for tf in ("1d", "4h", "1h", "30m", "15m", "5m", "1m"):
+        assert parse_timeframe(tf) == tf
+    with pytest.raises(DataError, match="1d"):
+        parse_timeframe("2h")
+
+
+def test_timeframe_deltas() -> None:
+    assert TIMEFRAME_DELTA["1h"] == timedelta(hours=1)
+    assert TIMEFRAME_DELTA["30m"] == timedelta(minutes=30)
+    assert TIMEFRAME_DELTA["15m"] == timedelta(minutes=15)
+    assert TIMEFRAME_DELTA["5m"] == timedelta(minutes=5)
+    assert TIMEFRAME_DELTA["1m"] == timedelta(minutes=1)

@@ -22,8 +22,11 @@ A source is just a name for where the data came from. `bt data fetch` stores und
 ```sh
 uv run bt data fetch                                    # default symbols, spot + perp, 1d + 4h, from 2019
 uv run bt data fetch --symbols BTCUSDT,ETHUSDT --markets spot --timeframes 1d --start 2021-01-01
+uv run bt data fetch --symbols BTCUSDT --markets spot --timeframes 1h,15m,1m --concurrency 8
 uv run bt data instruments                              # fees, lot sizes, leverage limits
 ```
+
+The timeframes are `1d`, `4h`, `1h`, `30m`, `15m`, `5m` and `1m`. The default stays `1d,4h`. Finer timeframes mean many more files and rows (a year of `1m` is about 525,000 bars per symbol), so the monthly archives are downloaded in parallel. `--concurrency N` sets how many at once (default 8, and 1 downloads one at a time). The stored result is the same either way.
 
 Most of the history comes from Binance's public archives. The last few days come from ccxt, since the archives lag a bit. No API key is needed. Perp funding rates are fetched too, unless you pass `--no-funding`.
 
@@ -59,7 +62,7 @@ Timestamps are where most imports go wrong, so the rules are strict.
 - Numeric timestamps need `--ts-unit s`, `ms` or `us`. If the unit is wrong, the dates end up outside 2009 to next year, and the import is refused instead of quietly landing in 1970.
 - ISO strings with an offset, like `2024-03-01T00:00:00Z` or `+05:30`, get converted to UTC.
 - Timestamps without an offset are refused unless you give the timezone with `--tz Asia/Kolkata`. Times that don't exist, or happen twice, around a daylight-saving change are refused as well.
-- Every bar has to line up with the timeframe. That means midnight UTC for 1d, and every 4 hours from midnight for 4h.
+- Every bar has to line up with the timeframe: `--timeframe` takes `1d`, `4h`, `1h`, `30m`, `15m`, `5m` or `1m`, and each bar's `ts` must be a whole multiple of that step counted from midnight UTC (for 15m: `:00`, `:15`, `:30`, `:45`).
 
 ### Funding rates for perps
 

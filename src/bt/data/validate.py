@@ -19,14 +19,32 @@ import polars as pl
 from bt.core.errors import DataError
 
 Market = Literal["spot", "perp"]
-Timeframe = Literal["1d", "4h"]
+Timeframe = Literal["1d", "4h", "1h", "30m", "15m", "5m", "1m"]
 FlagReason = Literal["zero_volume", "jump", "wide_range", "extreme_rate"]
 
 SYMBOL_PATTERN: Final = r"^[A-Z0-9]{2,20}$"
 
 TIMEFRAME_DELTA: Final[Mapping[Timeframe, timedelta]] = MappingProxyType(
-    {"1d": timedelta(days=1), "4h": timedelta(hours=4)}
+    {
+        "1d": timedelta(days=1),
+        "4h": timedelta(hours=4),
+        "1h": timedelta(hours=1),
+        "30m": timedelta(minutes=30),
+        "15m": timedelta(minutes=15),
+        "5m": timedelta(minutes=5),
+        "1m": timedelta(minutes=1),
+    }
 )
+
+
+def parse_timeframe(raw: str) -> Timeframe:
+    """Return `raw` as a Timeframe, or raise DataError listing the valid values."""
+    for tf in TIMEFRAME_DELTA:
+        if tf == raw:
+            return tf
+    raise DataError(f"unknown timeframe {raw!r}: expected one of {list(TIMEFRAME_DELTA)}")
+
+
 _TS = pl.Datetime("us", "UTC")
 # Schemas map column name -> dtype instance (e.g. pl.Float64(), not the class).
 KLINE_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(

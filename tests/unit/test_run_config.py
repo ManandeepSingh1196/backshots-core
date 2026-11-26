@@ -213,7 +213,7 @@ def _bad(tmp_path: Path, text: str, overrides: list[str] | None = None) -> None:
     "ov",
     [
         ["run.start=2024-02-01"],
-        ['run.timeframe="1h"'],
+        ['run.timeframe="2h"'],
         ["run.initial_equity=0"],
         ["run.report_fx=true"],
         ["run.report_fx=nan"],

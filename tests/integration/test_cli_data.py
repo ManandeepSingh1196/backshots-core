@@ -15,6 +15,7 @@ from bt.cli import data as cli_data
 from bt.cli.main import app
 from bt.data.catalog import Catalog
 from bt.data.fetch_binance import ArchiveFile, funding_archive_files, kline_archive_files
+from bt.data.validate import Timeframe
 from tests.support.binance_archive import (
     ArchiveServer,
     Response,
@@ -266,7 +267,7 @@ def test_fetch_lists_missing_archives_and_gaps_without_failing(make_env: MakeEnv
     "bad",
     [
         ["--markets", "futures"],
-        ["--timeframes", "1h"],
+        ["--timeframes", "2h"],
         ["--start", "2024-13-01"],
         ["--end", "soon"],
         ["--symbols", "../x"],
@@ -560,3 +561,72 @@ def test_instruments_import_corrupt_snapshot_exit_1_unchanged(
     snap.write_text("{not json", encoding="utf-8")
     assert _instruments_import(tmp_path, monkeypatch, _INST_A)[0] == 1
     assert snap.read_text(encoding="utf-8") == "{not json"
+
+
+# ----------------------------------------------------------------- intraday timeframes
+
+INTRADAY: dict[Timeframe, int] = {"1h": 60, "30m": 30, "15m": 15, "5m": 5}
+
+
+def intraday_csv(minutes: int, first: date, last: date) -> bytes:
+    lines: list[str] = []
+    start = epoch_ms(at(first))
+    step = minutes * 60_000
+    n_days = (last - first).days + 1
+    for i in range(n_days * 1440 // minutes):
+        p = 100.0 + (i % 50)
+        open_ms = start + i * step
+        ohlc = f"{p:.2f},{p + 1:.2f},{p - 1:.2f},{p:.2f}"
+        lines.append(f"{open_ms},{ohlc},10.0,{open_ms + step - 1},1000.0,42,5.0,500.0,0")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def intraday_responses() -> dict[str, Response]:
+    """2023-11 is not listed (leading 404), 2023-12 and 2024-02 are, 2024-01 is missing."""
+    responses: dict[str, Response] = {}
+    for tf, minutes in INTRADAY.items():
+        files = {
+            f.period: f
+            for f in kline_archive_files(
+                "spot", tf, "BTCUSDT", date(2023, 11, 1), date(2024, 2, 29), TODAY
+            )
+        }
+        publish(
+            responses,
+            files["2023-12"],
+            intraday_csv(minutes, date(2023, 12, 1), date(2023, 12, 31)),
+        )
+        publish(
+            responses, files["2024-02"], intraday_csv(minutes, date(2024, 2, 1), date(2024, 2, 29))
+        )
+    return responses
+
+
+def intraday_fetch(env: Env, concurrency: int) -> tuple[int, str]:
+    return env.invoke(
+        "fetch", "--symbols", "BTCUSDT", "--markets", "spot", "--timeframes", "1h,30m,15m,5m",
+        "--start", "2023-11-01", "--end", "2024-02-29", "--concurrency", str(concurrency),
+    )  # fmt: skip
+
+
+def test_fetch_intraday_timeframes_concurrency_is_byte_identical(
+    make_env: MakeEnv, tmp_path: Path
+) -> None:
+    stored: dict[int, dict[str, bytes]] = {}
+    outputs: dict[int, str] = {}
+    for concurrency in (1, 8):
+        env = make_env(intraday_responses())
+        env.data_dir = tmp_path / f"data{concurrency}"
+        code, out = intraday_fetch(env, concurrency)
+        assert code == 0, out
+        assert len(Catalog(env.data_dir).manifest()) == 4
+        outputs[concurrency] = out
+        stored[concurrency] = {
+            tf: (env.data_dir / f"binance/spot/klines/{tf}/BTCUSDT.parquet").read_bytes()
+            for tf in INTRADAY
+        }
+        urls = " ".join(env.server.requested_urls)
+        assert all(f"/{tf}/BTCUSDT-{tf}-2023-12.zip" in urls for tf in INTRADAY)
+        assert "missing archive" in out  # the January hole is reported
+    assert stored[1] == stored[8]
+    assert outputs[1] == outputs[8]

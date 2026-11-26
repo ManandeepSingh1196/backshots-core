@@ -207,7 +207,7 @@ def fetch(
     symbols: _SymbolsOpt = _DEFAULT_SYMBOLS_ARG,
     markets: _MarketsOpt = "spot,perp",
     timeframes: Annotated[
-        str, typer.Option("--timeframes", help="Comma-separated: 1d,4h.")
+        str, typer.Option("--timeframes", help="Comma-separated: 1d,4h,1h,30m,15m,5m,1m.")
     ] = "1d,4h",
     start: Annotated[
         str, typer.Option("--start", help="First day, YYYY-MM-DD.")
@@ -216,6 +216,10 @@ def fetch(
         str | None, typer.Option("--end", help="Last day, YYYY-MM-DD (default today).")
     ] = None,
     no_funding: Annotated[bool, typer.Option("--no-funding", help="Skip funding rates.")] = False,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, help="Parallel archive downloads (1 = sequential)."),
+    ] = 8,
     data_dir: _DataDirOpt = Path("data"),
 ) -> None:
     """Download and validate candles and funding for the chosen symbols and timeframes."""
@@ -241,7 +245,16 @@ def fetch(
                             console,
                             f"{market}/klines/{tf}/{symbol}",
                             lambda m=market, t=tf, s=symbol: ingest_klines(
-                                catalog, client, exchange, m, t, s, start_d, end_d, now
+                                catalog,
+                                client,
+                                exchange,
+                                m,
+                                t,
+                                s,
+                                start_d,
+                                end_d,
+                                now,
+                                concurrency=concurrency,
                             ),
                         )
                     )
@@ -327,7 +340,7 @@ def import_(
     path: _PathArg,
     symbol: Annotated[str, typer.Option("--symbol", help="Symbol, e.g. BTCUSDT.")],
     market: Annotated[str, typer.Option("--market", help="spot or perp.")],
-    timeframe: Annotated[str, typer.Option("--timeframe", help="1d or 4h.")],
+    timeframe: Annotated[str, typer.Option("--timeframe", help="1d, 4h, 1h, 30m, 15m, 5m or 1m.")],
     source: _SourceOpt,
     columns: Annotated[
         str | None,
