@@ -253,9 +253,9 @@ class Portfolio:
         self._marks.setdefault(fill.symbol, fill.price)
 
     def apply_tax(self, event: TaxEvent) -> None:
-        """Apply one tax event atomically; PortfolioError (nothing changes) on violation."""
-        if self._perp:
-            raise PortfolioError("apply_tax: perp tax is not modelled")
+        """Apply one tax event atomically; PortfolioError (nothing changes) on violation.
+
+        Cash is the wallet on perps too; posted margin is never touched."""
         tax = event.tax
         if not math.isfinite(tax):
             raise PortfolioError(f"apply_tax: non-finite tax {tax!r}")

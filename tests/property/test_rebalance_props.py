@@ -8,6 +8,7 @@ from hypothesis import strategies as st
 
 from bt.core.margin import close_credit
 from bt.core.types import (
+    Book,
     FundingEvent,
     Instrument,
     InstrumentKind,
@@ -52,6 +53,9 @@ class Ctx:
 
     def history(self, symbol: str, n: int) -> HistoryView:
         return _Hist(np.array([self.refs[symbol]]))  # pyright: ignore[reportReturnType]
+
+    def book_cash(self, book: Book) -> float:
+        return self.cash
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()
@@ -206,6 +210,9 @@ class PCtx:
 
     def history(self, symbol: str, n: int) -> HistoryView:
         return _Hist(np.array([self.refs[symbol]]))  # pyright: ignore[reportReturnType]
+
+    def book_cash(self, book: Book) -> float:
+        return self.cash
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, runtime_checkable
 
 from bt.core.clock import ensure_utc
 from bt.core.types import (
@@ -76,3 +76,16 @@ class TaxModel(Protocol):
         lots: LotBook,
         skip_qty: float = 0.0,
     ) -> float: ...
+
+
+@runtime_checkable
+class PerpTaxModel(TaxModel, Protocol):
+    """A tax model that can run on perps: it is also told about liquidations.
+
+    `on_liquidation(symbol, ts, qty, price)`: qty is the signed position before the close,
+    price the bankruptcy price (>= 0).
+    """
+
+    def on_liquidation(
+        self, symbol: str, ts: datetime, qty: float, price: float
+    ) -> list[TaxEvent]: ...

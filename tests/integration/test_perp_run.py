@@ -174,21 +174,61 @@ def test_equal_weight_runs_on_synthetic_perps(tmp_path: Path) -> None:
     assert run.trades.filter(pl.col("event") == "funding").height > 0
 
 
-def test_perp_needs_explicit_tax_none(tmp_path: Path) -> None:
-    # Old premise (the India VDA default made a perp run without tax=none fail) is gone: the
-    # default is now no tax, so only an explicit tax model is refused on perps.
+def test_perp_india_vda_run_taxes_the_close_and_splits_the_report(tmp_path: Path) -> None:
     base = cli_args(FIXTURE_DIR, tmp_path / "runs")
     i = base.index("costs.tax.model=none")
-    taxed = [*base[:i], "costs.tax.model=india_vda", *base[i + 1 :]]
+    taxed = [*base[: i - 1], "--set", "costs.tax.model=india_vda", *base[i + 1 :]]
     res = runner.invoke(app, taxed)
+    assert res.exit_code == 0, res.output
+    (d,) = visible(tmp_path / "runs")
+    run = read_run(d)
+    tax_rows = run.trades.filter(pl.col("event") == "tax")
+    assert tax_rows.height >= 1
+    assert "disposal" in tax_rows["tag"].to_list()
+    assert run.metrics["cost_tax_usdt"] > 0.0
+    after, pre = run.equity["equity_after_tax"][-1], run.equity["equity_pre_tax"][-1]
+    assert after < pre
+    assert "funding tax" in run.report
+    assert "disposal tax" in run.report
+    assert "tax: india_vda" in run.report.splitlines()
+
+
+def test_perp_not_taxed_as_vda_is_refused(tmp_path: Path) -> None:
+    base = cli_args(FIXTURE_DIR, tmp_path / "runs")
+    i = base.index("costs.tax.model=none")
+    sets = ["costs.tax.model=india_vda", "--set", "costs.tax.perp_taxed_as_vda=false"]
+    refused = [*base[:i], *sets, *base[i + 1 :]]
+    res = runner.invoke(app, refused)
     assert res.exit_code != 0
-    assert "perp tax is not modelled" in res.output
+    assert "perp_taxed_as_vda = false is not modelled" in res.output
     assert visible(tmp_path / "runs") == []
     default = base[: i - 1] + base[i + 1 :]
     ok = runner.invoke(app, default)
     assert ok.exit_code == 0, ok.output
     (d,) = visible(tmp_path / "runs")
     assert "tax: none" in read_run(d).report.splitlines()
+
+
+def test_perp_plugin_without_on_liquidation_is_refused(tmp_path: Path) -> None:
+    base = cli_args(FIXTURE_DIR, tmp_path / "runs")
+    i = base.index("costs.tax.model=none")
+    target = "tests.support.tax_plugin:flat_tax_no_liquidation"
+    sets = [
+        "costs.tax.model=plugin",
+        "--set",
+        f'costs.tax.target="{target}"',
+        "--set",
+        "costs.tax.params={rate=0.1}",
+    ]
+    res = runner.invoke(app, [*base[:i], *sets, *base[i + 1 :]])
+    assert res.exit_code != 0
+    assert target in res.output
+    assert "on_liquidation" in res.output
+    assert visible(tmp_path / "runs") == []
+    good = target.replace("_no_liquidation", "")
+    sets[2] = f'costs.tax.target="{good}"'
+    ok = runner.invoke(app, [*base[:i], *sets, *base[i + 1 :]])
+    assert ok.exit_code == 0, ok.output
 
 
 def test_equal_weight_short_perps(tmp_path: Path) -> None:

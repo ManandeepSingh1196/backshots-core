@@ -31,6 +31,9 @@ class FlatTax:
     def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
         return []
 
+    def on_liquidation(self, symbol: str, ts: datetime, qty: float, price: float) -> list[TaxEvent]:
+        return []
+
     def on_period_end(self, ts: datetime) -> list[TaxEvent]:
         return []
 
@@ -49,6 +52,16 @@ class FlatTax:
 
 def flat_tax(rate: float) -> FlatTax:
     return FlatTax(rate)
+
+
+class FlatTaxNoLiquidation(FlatTax):
+    """FlatTax without on_liquidation: fine on spot, refused on a perp run."""
+
+    on_liquidation = None  # pyright: ignore[reportAssignmentType]
+
+
+def flat_tax_no_liquidation(rate: float) -> FlatTaxNoLiquidation:
+    return FlatTaxNoLiquidation(rate)
 
 
 def untagged_flat_tax(rate: float) -> FlatTax:
@@ -89,6 +102,13 @@ class BadTax(FlatTax):
         if self._mode == "str_fy":
             return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, 1.0, "x")]  # pyright: ignore[reportArgumentType]
         return super().on_fill(fill, lots, inst)
+
+    def on_liquidation(self, symbol: str, ts: datetime, qty: float, price: float) -> list[TaxEvent]:
+        if self._mode == "not_list":
+            return ()  # pyright: ignore[reportReturnType]
+        if self._mode == "neg_disposal":
+            return [TaxEvent(ts, symbol, "disposal", 1.0, -1.0, 1)]
+        return []
 
     def sale_withholding(
         self,

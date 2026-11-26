@@ -422,3 +422,56 @@ def test_buy_buffer_is_exposed_read_only_and_validated() -> None:
         ctx.buy_buffer = 0.1  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(EngineError):
         StepContext(NOW, FakeSource(), FakePortfolio(), [_inst()], EventLog(), 1.0)  # pyright: ignore[reportArgumentType]
+
+
+def _perp_inst(symbol: str = "AAAUSDT-PERP") -> Instrument:
+    return Instrument(
+        symbol,
+        "AAAUSDT",
+        InstrumentKind.PERP,
+        "AAA",
+        "USDT",
+        0.001,
+        0.001,
+        5.0,
+        0.01,
+        0.001,
+        0.001,
+        20.0,
+        0.025,
+    )
+
+
+def test_book_cash_pure_spot_run_equals_cash() -> None:
+    ctx = _ctx()
+    assert ctx.book_cash("spot") == pytest.approx(ctx.cash, abs=1e-12)
+    with pytest.raises(StrategyError):
+        ctx.book_cash("perp")
+
+
+def test_book_cash_pure_perp_run() -> None:
+    ctx = StepContext(NOW, FakeSource(), FakePortfolio(), [_perp_inst()], EventLog())
+    assert ctx.book_cash("perp") == pytest.approx(1000.0, abs=1e-12)
+    with pytest.raises(StrategyError):
+        ctx.book_cash("spot")
+
+
+def test_book_cash_rejects_unknown_book() -> None:
+    with pytest.raises(StrategyError):
+        _ctx().book_cash("margin")  # pyright: ignore[reportArgumentType]
+
+
+def test_book_cash_mixed_run_reads_each_book() -> None:
+    from datetime import UTC as _UTC
+
+    from bt.core.types import Fill, Side
+    from bt.portfolio.mixed import MixedPortfolio
+
+    spot = _inst("AAAUSDT")
+    perp = _perp_inst()
+    mp = MixedPortfolio(1000.0, 500.0, [spot], [perp], margin_leverage=2.0)
+    mp.apply_fill(Fill("o", "AAAUSDT", NOW.astimezone(_UTC), Side.BUY, 1.0, 100.0, 0.0, 0.0, False))
+    ctx = StepContext(NOW, FakeSource(), mp.view(), [spot, perp], EventLog())
+    assert ctx.book_cash("spot") == pytest.approx(900.0, abs=1e-9)
+    assert ctx.book_cash("perp") == pytest.approx(500.0, abs=1e-9)
+    assert ctx.cash == pytest.approx(1400.0, abs=1e-9)

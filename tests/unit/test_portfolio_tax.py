@@ -99,11 +99,20 @@ def test_zero_disposal_noop() -> None:
     assert p.snapshot().tax_paid == 0.0
 
 
-def test_perp_apply_tax_raises() -> None:
+def test_perp_apply_tax_reduces_wallet_cash_not_margin() -> None:
     p = Portfolio(1000.0, [_inst(InstrumentKind.PERP)], margin_leverage=2.0)
-    with pytest.raises(PortfolioError):
-        p.apply_tax(_ev("disposal", 1.0))
-    assert _state(p) == (1000.0, 0.0)
+    p.apply_fill(Fill("o1", "AAAUSDT", T, Side.BUY, 1.0, 100.0, 0.0, 0.0, False))
+    margin = p.position("AAAUSDT").posted_margin
+    p.apply_tax(_ev("disposal", 2.0))
+    p.apply_tax(_ev("funding", 0.5))
+    p.apply_tax(_ev("tds_withheld", 1.0))
+    assert p.cash == pytest.approx(1000.0 - 3.5, abs=1e-9)
+    assert p.position("AAAUSDT").posted_margin == pytest.approx(margin, abs=1e-12)
+    assert p.tds_held == pytest.approx(1.0, abs=1e-12)
+    p.mark(T, {"AAAUSDT": 100.0})
+    assert p.snapshot().tax_paid == pytest.approx(2.5, abs=1e-12)
+    p.apply_tax(_ev("tds_released", -1.0))
+    assert p.tds_held == pytest.approx(0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])

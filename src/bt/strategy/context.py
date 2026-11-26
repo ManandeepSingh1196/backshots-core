@@ -5,14 +5,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
-from typing import Protocol, cast
+from typing import Protocol, cast, get_args, runtime_checkable
 
 import numpy as np
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import EngineError, InvariantError, LookAheadError, StrategyError
 from bt.core.events import EventLog, LogRecord, LogValue
-from bt.core.types import FundingEvent, Instrument, PortfolioView, PositionView
+from bt.core.types import (
+    Book,
+    FundingEvent,
+    Instrument,
+    InstrumentKind,
+    PortfolioView,
+    PositionView,
+)
 
 
 class HistoryView(Protocol):
@@ -46,6 +53,10 @@ class Context(Protocol):
 
     @property
     def cash(self) -> float: ...
+
+    def book_cash(self, book: Book) -> float:
+        """Available cash of one book; StrategyError if the run has no such book."""
+        ...
 
     def history(self, symbol: str, n: int) -> HistoryView:
         """Last n closed bars, ending at now."""
@@ -125,6 +136,13 @@ class HistorySource(Protocol):
     def funding_history(self, symbol: str, end: datetime, n: int) -> Sequence[FundingEvent]: ...
 
 
+@runtime_checkable
+class BookedView(Protocol):
+    """A PortfolioView of a mixed run: it knows its books' cash separately."""
+
+    def book_cash(self, book: Book) -> float: ...
+
+
 class StepContext:
     """The engine's Context implementation; one instance per step.
 
@@ -175,6 +193,17 @@ class StepContext:
     @property
     def cash(self) -> float:
         return self._portfolio.cash
+
+    def book_cash(self, book: Book) -> float:
+        if book not in get_args(Book):
+            raise StrategyError(f"unknown book {book!r}")
+        if isinstance(self._portfolio, BookedView):
+            return self._portfolio.book_cash(book)
+        kinds = {i.kind for i in self._instruments.values()}
+        have = InstrumentKind.SPOT if book == "spot" else InstrumentKind.PERP
+        if kinds != {have}:
+            raise StrategyError(f"this run has no {book} book")
+        return self._portfolio.available_cash
 
     def _known(self, symbol: str) -> None:
         try:

@@ -1,0 +1,29 @@
+{
+  "files": {
+    "binance/perp/funding/AAAUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-15T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-03-16T00:00:00+00:00",
+      "path": "binance/perp/funding/AAAUSDT.parquet",
+      "rows": 2,
+      "sha256": "34278c68107682e1619e0618f653111d0f3e42e3119ee205196fd2791a689cdd",
+      "sources": [
+        "golden"
+      ]
+    },
+    "binance/perp/klines/1d/AAAUSDT.parquet": {
+      "checksums": {},
+      "first_ts": "2024-03-01T00:00:00+00:00",
+      "ingested_at": "2024-04-10T00:00:00+00:00",
+      "last_ts": "2024-04-03T00:00:00+00:00",
+      "path": "binance/perp/klines/1d/AAAUSDT.parquet",
+      "rows": 34,
+      "sha256": "4e042ed1fe1aecd3aa59207aadfbcccbf68a7b41d6cd48f2e8075461cdfe9d00",
+      "sources": [
+        "golden"
+      ]
+    }
+  },
+  "version": 1
+}

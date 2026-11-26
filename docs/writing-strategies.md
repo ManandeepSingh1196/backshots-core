@@ -132,7 +132,7 @@ With several coins, not every symbol has a bar on every step. A coin might list 
 
 ## Perps
 
-Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`.
+Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`. With `india_vda` on, each close is taxed on its own gain and funding you receive is taxed too, so a strategy that flips often pays tax on every winning leg while its losing legs offset nothing.
 
 ## Delays
 

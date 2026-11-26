@@ -12,6 +12,7 @@ from bt.core.tax import TaxEvent
 
 # Same-package helpers deliberately shared with types.py.
 from bt.core.types import (
+    Book,
     Fill,
     Order,
     OrderStatus,
@@ -255,6 +256,41 @@ class LiquidationRecord:
         _require(self.phase in get_args(LiquidationPass), f"{owner}: bad phase {self.phase!r}")
 
 
+TransferStatus = Literal["done", "rejected"]
+_TRANSFER_REASONS: Final = ("bad_amount", "insufficient_funds")
+
+
+@dataclass(frozen=True, slots=True)
+class TransferRecord:
+    """One transfer between the spot and perp books of a mixed run.
+
+    Invariants: ts is UTC; amount is a float (finite when done; any value when rejected for
+    bad_amount); to is a Book; a done record has no reason; a rejected one has a known reason.
+    """
+
+    ts: datetime
+    amount: float
+    to: Book
+    status: TransferStatus
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "TransferRecord.ts"))
+        _require(self.to in get_args(Book), f"TransferRecord: bad book {self.to!r}")
+        _require(
+            self.status in get_args(TransferStatus), f"TransferRecord: bad status {self.status!r}"
+        )
+        if self.status == "done":
+            _require(self.reason == "", "TransferRecord: a done transfer has no reason")
+            _finite("TransferRecord", amount=self.amount)
+            _require(self.amount > 0, "TransferRecord: a done transfer must have amount > 0")
+        else:
+            _require(
+                self.reason in _TRANSFER_REASONS,
+                f"TransferRecord: bad reason {self.reason!r}",
+            )
+
+
 class EventLog:
     """Append-only in-memory record of one run (append order is event order; nothing is removed).
 
@@ -271,6 +307,7 @@ class EventLog:
         self._funding: list[FundingRecord] = []
         self._liquidations: list[LiquidationRecord] = []
         self._taxes: list[TaxEvent] = []
+        self._transfers: list[TransferRecord] = []
 
     def record_order(self, record: OrderRecord) -> None:
         self._orders.append(record)
@@ -296,6 +333,9 @@ class EventLog:
     def record_tax(self, event: TaxEvent) -> None:
         self._taxes.append(event)
 
+    def record_transfer(self, rec: TransferRecord) -> None:
+        self._transfers.append(rec)
+
     def orders(self) -> tuple[OrderRecord, ...]:
         return tuple(self._orders)
 
@@ -319,3 +359,6 @@ class EventLog:
 
     def taxes(self) -> tuple[TaxEvent, ...]:
         return tuple(self._taxes)
+
+    def transfers(self) -> tuple[TransferRecord, ...]:
+        return tuple(self._transfers)

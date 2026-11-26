@@ -8,6 +8,7 @@ import pytest
 from bt.core.errors import EngineError, InvariantError, StrategyError
 from bt.core.events import SkippedOrder
 from bt.core.types import (
+    Book,
     FundingEvent,
     Instrument,
     InstrumentKind,
@@ -56,6 +57,9 @@ class FakeCtx:
         r = self.refs.get(symbol)
         arr = np.array([] if r is None else [r], dtype=np.float64)
         return _Hist(arr)  # pyright: ignore[reportReturnType]
+
+    def book_cash(self, book: Book) -> float:
+        return self.cash
 
     def funding_history(self, symbol: str, n: int) -> Sequence[FundingEvent]:
         return ()

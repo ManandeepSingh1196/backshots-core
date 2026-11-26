@@ -21,6 +21,7 @@ from bt.runs.config import (
     load_config,
     parse_override,
     resolve_config,
+    universe_symbols,
 )
 from bt.strategy import registry
 from bt.strategy.base import Intent, NoAction, Strategy
@@ -527,9 +528,33 @@ def test_fees_deductible(tmp_path: Path) -> None:
     assert c.costs.tax.fees_deductible is True
 
 
-def test_perp_india_vda_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="perp tax is not modelled"):
-        _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
+def test_perp_india_vda_accepted_unless_not_taxed_as_vda(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
+    assert c.costs.tax == IndiaVdaConfig()
+    assert IndiaVdaConfig().perp_tds_rate == 0.0
+    c = _load(
+        tmp_path,
+        MINIMAL,
+        ["universe.kind=perp", "costs.tax.model=india_vda", "costs.tax.perp_tds_rate=0.01"],
+    )
+    assert isinstance(c.costs.tax, IndiaVdaConfig)
+    assert c.costs.tax.perp_tds_rate == pytest.approx(0.01, abs=1e-12)
+    with pytest.raises(ConfigError, match="perp_taxed_as_vda = false is not modelled"):
+        _load(
+            tmp_path,
+            MINIMAL,
+            [
+                "universe.kind=perp",
+                "costs.tax.model=india_vda",
+                "costs.tax.perp_taxed_as_vda=false",
+            ],
+        )
+    spot = _load(
+        tmp_path, MINIMAL, ["costs.tax.model=india_vda", "costs.tax.perp_taxed_as_vda=false"]
+    )
+    assert isinstance(spot.costs.tax, IndiaVdaConfig)
+    with pytest.raises(ConfigError):
+        _load(tmp_path, MINIMAL, ["costs.tax.model=india_vda", "costs.tax.perp_tds_rate=1.0"])
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp"])
     assert c.costs.tax.model == "none"
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=none"])
@@ -579,9 +604,9 @@ def test_plugin_target_syntax_rejected(tmp_path: Path, target: str) -> None:
         _load(tmp_path, MINIMAL, [f'costs.tax={{model="plugin",target="{target}"}}'])
 
 
-def test_plugin_on_perp_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="perp tax is not modelled"):
-        _load(tmp_path, MINIMAL, ["universe.kind=perp", PLUGIN_SET])
+def test_plugin_on_perp_accepted(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp", PLUGIN_SET])
+    assert c.costs.tax.model == "plugin"
 
 
 def test_data_source_defaults_to_none_and_is_omitted(tmp_path: Path) -> None:
@@ -759,3 +784,114 @@ def test_usdt_report_currency_needs_unit_fx(tmp_path: Path) -> None:
     _bad(tmp_path, MINIMAL, ["run.report_fx=85"])
     c = _load(tmp_path, MINIMAL, ['run.report_currency="INR"', "run.report_fx=85"])
     assert c.run.report_fx == pytest.approx(85.0, abs=1e-12)
+
+
+MIXED = [
+    *BASE,
+    "run.initial_equity=2000",
+    'universe.spot=["BTCUSDT"]',
+    'universe.perp=["BTCUSDT"]',
+    "engine.perp_wallet=1000",
+]
+
+
+@pytest.fixture
+def _mixed_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bt.runs.config._ALLOW_MIXED", True)
+
+
+def test_mixed_resolve_is_guarded_until_engine_support() -> None:
+    with pytest.raises(ConfigError, match="not wired into the engine"):
+        resolve_config(load_config(None, MIXED))
+
+
+def _hash(c: RunConfig) -> str:
+    import hashlib
+
+    from bt.runs.fingerprint import canonical_json
+
+    return hashlib.sha256(canonical_json(c.model_dump(mode="json")).encode()).hexdigest()
+
+
+@pytest.mark.usefixtures("_mixed_allowed")
+def test_mixed_config_loads() -> None:
+    c = load_config(None, MIXED)
+    assert c.universe.spot == ("BTCUSDT",)
+    assert c.universe.perp == ("BTCUSDT",)
+    assert c.engine.perp_wallet == pytest.approx(1000.0, abs=1e-12)
+    assert universe_symbols(c) == (("perp", "BTCUSDT"), ("spot", "BTCUSDT"))
+    assert universe_symbols(resolve_config(c)) == universe_symbols(c)
+
+
+@pytest.mark.usefixtures("_mixed_allowed")
+def test_mixed_round_trips_through_toml_and_json() -> None:
+    c = resolve_config(load_config(None, MIXED))
+    again = RunConfig.model_validate(tomllib.loads(config_to_toml(c)))
+    assert again == c
+    assert RunConfig.model_validate(c.model_dump(mode="json")) == c
+    assert "symbols" not in c.model_dump(mode="json")["universe"]
+
+
+@pytest.mark.parametrize("explicit", ['universe.kind="spot"', 'universe.symbols=["ETHUSDT"]'])
+def test_mixed_with_explicit_classic_form_rejected(explicit: str) -> None:
+    with pytest.raises(ConfigError, match=r"universe\.spot"):
+        load_config(None, [*BASE, 'universe.spot=["BTCUSDT"]', explicit])
+    with pytest.raises(ConfigError, match=r"universe\.symbols"):
+        load_config(None, [*BASE, 'universe.perp=["BTCUSDT"]', explicit])
+
+
+def test_empty_lists_do_not_conflict_with_classic_form() -> None:
+    c = load_config(None, [*BASE, "universe.spot=[]", 'universe.kind="perp"'])
+    assert universe_symbols(c)[0][0] == "perp"
+
+
+def test_one_list_resolves_to_classic_form_with_equal_hash() -> None:
+    a = resolve_config(load_config(None, [*BASE, 'universe.perp=["BTCUSDT"]']))
+    b = resolve_config(
+        load_config(None, [*BASE, 'universe.kind="perp"', 'universe.symbols=["BTCUSDT"]'])
+    )
+    assert a == b
+    assert _hash(a) == _hash(b)
+    assert a.universe.kind == "perp"
+    assert a.universe.symbols == ("BTCUSDT",)
+    assert universe_symbols(a) == (("perp", "BTCUSDT"),)
+    s = resolve_config(load_config(None, [*BASE, 'universe.spot=["ETHUSDT", "BTCUSDT"]']))
+    assert s.universe.kind == "spot"
+    assert s.universe.symbols == ("BTCUSDT", "ETHUSDT")
+
+
+def test_classic_config_dump_has_no_new_keys() -> None:
+    dumped = load_config(None, BASE).model_dump(mode="json")
+    assert set(dumped["universe"]) == {"symbols", "kind"}
+    assert "perp_wallet" not in dumped["engine"]
+
+
+def test_universe_symbols_classic_sorted() -> None:
+    c = load_config(None, [*BASE, 'universe.symbols=["ETHUSDT", "BTCUSDT"]'])
+    assert universe_symbols(c) == (("spot", "BTCUSDT"), ("spot", "ETHUSDT"))
+
+
+def test_perp_wallet_zero_in_mixed_run_rejected() -> None:
+    with pytest.raises(ConfigError, match="perp_wallet"):
+        load_config(None, [*MIXED[:-1], "engine.perp_wallet=0"])
+
+
+@pytest.mark.parametrize("wallet", ["2000", "2500", "-1"])
+def test_perp_wallet_out_of_range_in_mixed_run_rejected(wallet: str) -> None:
+    with pytest.raises(ConfigError, match="perp_wallet"):
+        load_config(None, [*MIXED[:-1], f"engine.perp_wallet={wallet}"])
+
+
+def test_perp_wallet_outside_mixed_run_rejected() -> None:
+    with pytest.raises(ConfigError, match="perp_wallet"):
+        load_config(None, [*BASE, "engine.perp_wallet=5"])
+    with pytest.raises(ConfigError, match="perp_wallet"):
+        load_config(None, [*BASE, 'universe.perp=["BTCUSDT"]', "engine.perp_wallet=5"])
+
+
+@pytest.mark.parametrize("field", ["spot", "perp"])
+def test_venue_symbols_validated(field: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(None, [*BASE, f'universe.{field}=["BTCUSDT-PERP"]'])
+    with pytest.raises(ConfigError, match="unique"):
+        load_config(None, [*BASE, f'universe.{field}=["BTCUSDT", "BTCUSDT"]'])

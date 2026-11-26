@@ -39,7 +39,7 @@ _AXIS_DATE: Final = "%Y-%m-%d"
 _DATE_LABEL: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
-_FY_KEY: Final = re.compile(r"^(tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
+_FY_KEY: Final = re.compile(r"^(tax|funding_tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
 _ANSI: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DAY: Final = timedelta(days=1)
 
@@ -288,8 +288,16 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         out.append("India FY" if india else "tax period")
     for fy in sorted(by_fy, key=lambda k: (k is None, k or 0)):
         row = by_fy[fy]
+        total = row.get("tax", math.nan)
+        funding_tax = row.get("funding_tax", 0.0)
+        tax_cells = f"tax {_money(total * fx, cur)}"
+        if config.universe.kind == "perp":  # disposal and funding tax on separate cells
+            tax_cells = (
+                f"disposal tax {_money((total - funding_tax) * fx, cur)}"
+                f"  funding tax {_money(funding_tax * fx, cur)}"
+            )
         out.append(
-            f"{_fy_label(fy, india)}  tax {_money(row.get('tax', math.nan) * fx, cur)}"
+            f"{_fy_label(fy, india)}  {tax_cells}"
             f"  TDS withheld {_money(row.get('tds_withheld', math.nan) * fx, cur)}"
             f"  TDS released (for this FY) {_money(row.get('tds_released', math.nan) * fx, cur)}"
         )

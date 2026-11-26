@@ -185,22 +185,26 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
                 | {"cash_flow": flow, "tag": tags.get(f.order_id, "")},
             )
         )
-    # Each disposal takes the next SELL fill of its (ts, symbol); its tds_withheld follows it.
-    sells: dict[tuple[datetime, str], list[int]] = {}
-    for i, f in enumerate(fills):
-        if f.side == Side.SELL:
-            sells.setdefault((f.ts, f.symbol), []).append(i)
+    # Each disposal takes the next closing source of its (ts, symbol): a SELL fill on spot; on
+    # perps a fill against the held side or a liquidation, in event order. Its tds_withheld
+    # follows it; a funding tax row sits with its funding row.
+    sources = _disposal_sources(result)
     used: dict[tuple[datetime, str], int] = {}
-    current: dict[tuple[datetime, str], int] = {}
+    current: dict[tuple[datetime, str], tuple[int, int]] = {}
+    end = (2, len(fills))
     for e in result.taxes:
-        released = e.kind == "tds_released"
         key = (e.ts, e.symbol)
         if e.kind == "disposal":
-            queue = sells.get(key, [])
+            queue = sources.get(key, [])
             n = used.get(key, 0)
             used[key] = n + 1
-            current[key] = queue[n] if n < len(queue) else len(fills)
-        rank, sub = (-1, 0) if released else (2, current.get(key, len(fills)))
+            current[key] = queue[n] if n < len(queue) else end
+        if e.kind == "tds_released":
+            rank, sub = -1, 0
+        elif e.kind == "funding":
+            rank, sub = 0, 0
+        else:
+            rank, sub = current.get(key, end)
         rows.append(
             (
                 e.ts,
@@ -214,6 +218,33 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     cols: Mapping[str, Sequence[object]] = {k: [r[3][k] for r in rows] for k in TRADES_SCHEMA}
     return _frame(cols, TRADES_SCHEMA)
+
+
+def _disposal_sources(result: EngineResult) -> dict[tuple[datetime, str], list[tuple[int, int]]]:
+    """Per (ts, symbol), the (rank, sub) of each event that can carry a disposal, in order."""
+    events: list[tuple[datetime, int, int, str, float]] = []  # ts, rank, index, symbol, signed qty
+    for i, f in enumerate(result.fills):
+        events.append((f.ts, 2, i, f.symbol, f.qty if f.side == Side.BUY else -f.qty))
+    if result.perp:
+        for liq in result.liquidations:
+            events.append((liq.ts, _liq_rank(liq.phase), 0, liq.symbol, 0.0))
+    events.sort(key=lambda x: (x[0], x[1], x[2]))
+    held: dict[str, float] = {}
+    out: dict[tuple[datetime, str], list[tuple[int, int]]] = {}
+    for ts, rank, idx, sym, signed in events:
+        if signed == 0.0:  # liquidation: flattens the symbol and disposes of it
+            held[sym] = 0.0
+            out.setdefault((ts, sym), []).append((rank, idx))
+            continue
+        before = held.get(sym, 0.0)
+        if result.perp:
+            if before * signed < 0.0:
+                out.setdefault((ts, sym), []).append((rank, idx))
+            now = before + signed
+            held[sym] = 0.0 if abs(now) <= 1e-9 * max(1.0, abs(before)) else now
+        elif signed < 0.0:
+            out.setdefault((ts, sym), []).append((rank, idx))
+    return out
 
 
 def _row(

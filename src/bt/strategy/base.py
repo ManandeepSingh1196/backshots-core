@@ -6,32 +6,66 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import ClassVar
+from typing import ClassVar, get_args
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
 from bt.core.errors import StrategyError
-from bt.core.types import Fill, Instrument, Order
+from bt.core.types import Book, Fill, Instrument, Order
 from bt.strategy.context import Context
 
 
 @dataclass(frozen=True, slots=True)
+class Transfer:
+    """Move `amount` of available cash into the `to` book of a mixed run.
+
+    Invariants: amount is a finite real number > 0 (bools rejected); `to` is "spot" or "perp".
+    """
+
+    amount: float
+    to: Book
+
+    def __post_init__(self) -> None:
+        a = self.amount
+        if isinstance(a, bool | np.bool_) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+            a, numbers.Real | np.integer | np.floating
+        ):
+            raise StrategyError(f"Transfer: amount must be a real number, got {a!r}")
+        try:
+            f = float(a)
+        except OverflowError as e:
+            raise StrategyError(f"Transfer: amount overflows float, got {a!r}") from e
+        if not math.isfinite(f) or f <= 0:
+            raise StrategyError(f"Transfer: amount must be finite and > 0, got {a!r}")
+        if self.to not in get_args(Book):
+            raise StrategyError(f"Transfer: to must be 'spot' or 'perp', got {self.to!r}")
+        object.__setattr__(self, "amount", f)
+
+
+@dataclass(frozen=True, slots=True)
 class Orders:
-    """Explicit orders to place at the next bar's open.
+    """Explicit orders to place at the next bar's open, plus optional book transfers.
 
     Invariants: `orders` is a private list copy; every element is an Order. An empty list
-    means nothing to do. Not hashable, because it holds a list.
+    means nothing to do. `transfers` is a tuple of Transfer (only meaningful in a mixed run).
+    Not hashable, because it holds a list.
     """
 
     orders: list[Order]
+    transfers: tuple[Transfer, ...] = ()
 
     def __post_init__(self) -> None:
         items = list(self.orders)
         for o in items:
             if not isinstance(o, Order):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise StrategyError(f"Orders: expected Order, got {type(o).__name__}")
+        moves = tuple(self.transfers)
+        for t in moves:
+            if not isinstance(t, Transfer):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise StrategyError(f"Orders: expected Transfer, got {type(t).__name__}")
         object.__setattr__(self, "orders", items)
+        object.__setattr__(self, "transfers", moves)
 
 
 def _to_float(key: str, v: object) -> float:

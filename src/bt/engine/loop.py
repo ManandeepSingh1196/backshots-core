@@ -3,7 +3,7 @@ the max-drawdown kill switch and the close at end of data."""
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, cast
 
@@ -19,7 +19,7 @@ from bt.core.events import (
     SkippedOrder,
 )
 from bt.core.margin import close_credit, split_close
-from bt.core.tax import LotBook, TaxEvent, TaxModel
+from bt.core.tax import LotBook, PerpTaxModel, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
@@ -33,7 +33,6 @@ from bt.core.types import (
     PositionView,
     Side,
 )
-from bt.costs.tax import NoTax
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
@@ -138,8 +137,9 @@ class _ReservingView:
     """PortfolioView that holds back cash and holdings already promised to pending orders.
 
     Invariants: available_cash == base.available_cash - reserved cash + credited sale proceeds
-    (credits happen only on the target-weights path; with a tax model a spot credit is net of
-    the sale's withholding, FIFO-consistent across the credited sells of a symbol);
+    (credits happen only on the target-weights path; with a tax model a credit is net of the
+    sale's withholding, FIFO-consistent across the credited sells of a symbol; on perps the
+    withholding covers the closing quantity only);
     position(sym).qty == base qty - reserved sells (never below zero); everything else
     delegates to the base view.
     On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
@@ -225,7 +225,14 @@ class _ReservingView:
                 return
             rate = max(inst.maker_fee, inst.taker_fee, 0.0)
             ref = self._last_close[order.symbol]
-            self._cash -= close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
+            net = close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
+            base_qty = self._base.position(order.symbol).qty
+            if self._withholding is not None and base_qty * held > 0:  # held lots only
+                skip = self._credited.get(order.symbol, 0.0)
+                w = self._withholding(order.symbol, closing, ref, skip)
+                net -= min(w, max(net, 0.0))  # capped at the credit, like the broker
+                self._credited[order.symbol] = skip + closing
+            self._cash -= net
             return
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         ref = self._last_close[order.symbol]
@@ -304,21 +311,68 @@ def _guard[**P, T](
 
 @dataclass(frozen=True, slots=True)
 class _Taxing:
-    """A run's tax model, lot book and instruments (spot only)."""
+    """A run's tax model, lot book and instruments."""
 
     model: TaxModel
     lots: LotBook
     insts: Mapping[str, Instrument]
+    # perp TDS not withheld for lack of cash, per (fiscal year, symbol); never released
+    shortfall: dict[tuple[int | None, str], float] = field(
+        default_factory=dict[tuple[int | None, str], float]
+    )
+
+    def perp_model(self) -> PerpTaxModel:
+        if not isinstance(self.model, PerpTaxModel):
+            raise EngineError("a perp run needs a tax model with on_liquidation")
+        return self.model
 
     def withholding(self, symbol: str, qty: float, price: float, skip_qty: float) -> float:
         fee = qty * price * self.insts[symbol].taker_fee
         return self.model.sale_withholding(symbol, qty, price, fee, self.lots, skip_qty)
 
 
-def _apply_tax(events: Sequence[TaxEvent], portfolio: Portfolio, log: EventLog) -> None:
-    for event in events:
+def _fit(event: TaxEvent, taxing: _Taxing, portfolio: Portfolio, log: EventLog) -> TaxEvent | None:
+    """Perp TDS is capped at the wallet cash there is (so it can never make cash negative);
+    the shortfall is logged and later subtracted from that (fy, symbol)'s release. Everything
+    else passes through."""
+    inst = taxing.insts.get(event.symbol)  # e.g. a model-level symbol like "PERP"
+    perp = inst is not None and inst.kind == InstrumentKind.PERP
+    key = (event.fy, event.symbol)
+    if event.kind == "tds_withheld" and perp:
+        paid = min(event.tax, max(portfolio.cash, 0.0))
+        if paid < event.tax:
+            taxing.shortfall[key] = taxing.shortfall.get(key, 0.0) + event.tax - paid
+            fields = (("due", event.tax), ("symbol", event.symbol), ("withheld", paid))
+            log.record_message(LogRecord(event.ts, "tds_shortfall", fields))
+            return replace(event, tax=paid)
+    elif event.kind == "tds_released" and perp:
+        missed = min(taxing.shortfall.get(key, 0.0), -event.tax)
+        if missed > 0.0:
+            taxing.shortfall[key] -= missed
+            if -event.tax - missed <= 0.0:
+                return None
+            return replace(
+                event, taxable_amount=event.taxable_amount - missed, tax=event.tax + missed
+            )
+    return event
+
+
+def _apply_tax(
+    events: Sequence[TaxEvent], portfolio: Portfolio, log: EventLog, taxing: _Taxing
+) -> None:
+    for raw in events:
+        event = _fit(raw, taxing, portfolio, log)
+        if event is None:
+            continue
         portfolio.apply_tax(event)
         log.record_tax(event)
+
+
+def _tax_funding(
+    rec: FundingRecord, taxing: _Taxing | None, portfolio: Portfolio, log: EventLog
+) -> None:
+    if taxing is not None:
+        _apply_tax(taxing.model.on_funding(rec.symbol, rec.ts, rec.amount), portfolio, log, taxing)
 
 
 def _apply(
@@ -329,7 +383,7 @@ def _apply(
         log.record_fill(fill)
         if taxing is not None:
             events = taxing.model.on_fill(fill, taxing.lots, taxing.insts[fill.symbol])
-            _apply_tax(events, portfolio, log)
+            _apply_tax(events, portfolio, log, taxing)
 
 
 def _check_wiring(strategy: Strategy, feed: DataFeed) -> tuple[tuple[Instrument, ...], int, bool]:
@@ -427,6 +481,7 @@ def _liquidation_pass(
     portfolio: Portfolio,
     broker: BacktestBroker,
     log: EventLog,
+    taxing: _Taxing | None = None,
 ) -> None:
     """Liquidate every position whose liquidation price this bar's open (phase "open") or
     worst price (phase "range") reaches; cancel that symbol's orders."""
@@ -442,6 +497,9 @@ def _liquidation_pass(
         rec = portfolio.liquidate(sym, ts, trigger, phase)
         broker.cancel_symbol(sym, ts, "liquidation")
         log.record_liquidation(rec)
+        if taxing is not None:
+            events = taxing.perp_model().on_liquidation(sym, ts, rec.qty, rec.fill_price)
+            _apply_tax(events, portfolio, log, taxing)
         log.record_message(
             LogRecord(
                 ts,
@@ -473,16 +531,18 @@ def run_engine(
 
     `tax` and `lots` come together (the same objects the broker holds): each sale fill is then
     taxed at once, TDS is released at the first step after fiscal year-end, and the drawdown
-    kill counts held TDS. Without them nothing tax-related runs. Spot only.
+    kill counts held TDS. On perps the model must also have on_liquidation; it is called after
+    every liquidation, and on_funding for every applied funding record. Without `tax` and
+    `lots` nothing tax-related runs.
     """
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
     instruments, warmup, perp = _check_wiring(strategy, feed)
-    if perp and tax is not None and not isinstance(tax, NoTax):
-        raise EngineError('perp tax is not modelled; use tax = { model = "none" }')
     inst_by_sym = {i.symbol: i for i in instruments}
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
     withholding = None if taxing is None else taxing.withholding
+    if perp and taxing is not None:
+        taxing.perp_model()  # fail before the first step, not at the first liquidation
     peak = portfolio.equity + portfolio.tds_held
     killed_at: datetime | None = None
     kill_ids: dict[str, str] = {}
@@ -499,14 +559,14 @@ def run_engine(
         ts = step.ts
         last_ts = ts
         if taxing is not None:
-            _apply_tax(taxing.model.on_period_end(ts), portfolio, log)
-        _apply_funding(step.funding, ts, portfolio, log)
+            _apply_tax(taxing.model.on_period_end(ts), portfolio, log, taxing)
+        _apply_funding(step.funding, ts, portfolio, log, taxing)
         if perp:
-            _liquidation_pass(step.bars, ts, "open", portfolio, broker, log)
+            _liquidation_pass(step.bars, ts, "open", portfolio, broker, log, taxing)
         fills = broker.process(step)
         _apply(fills, portfolio, log, taxing)
         if perp:
-            _liquidation_pass(step.bars, ts, "range", portfolio, broker, log)
+            _liquidation_pass(step.bars, ts, "range", portfolio, broker, log, taxing)
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})
@@ -567,7 +627,7 @@ def run_engine(
         raise EngineError("feed yielded no steps")
     broker.cancel_all("end_of_data")
     if perp:
-        _apply_funding(feed.trailing_funding(), last_ts, portfolio, log)
+        _apply_funding(feed.trailing_funding(), last_ts, portfolio, log, taxing)
     if config.close_at_end:
         orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", perp=perp)
         _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
@@ -589,12 +649,17 @@ def run_engine(
 
 
 def _apply_funding(
-    events: Sequence[FundingEvent], applied_ts: datetime, portfolio: Portfolio, log: EventLog
+    events: Sequence[FundingEvent],
+    applied_ts: datetime,
+    portfolio: Portfolio,
+    log: EventLog,
+    taxing: _Taxing | None = None,
 ) -> None:
     for ev in sorted(events, key=lambda e: (e.ts, e.symbol)):
         rec = portfolio.apply_funding(ev, applied_ts)
         if rec is not None:
             log.record_funding(rec)
+            _tax_funding(rec, taxing, portfolio, log)
 
 
 def _submit_intent(

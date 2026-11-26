@@ -7,27 +7,31 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import polars as pl
 import pytest
 
 from bt.core.errors import EngineError
-from bt.core.events import EventLog
+from bt.core.events import EventLog, OrderRecord
 from bt.core.tax import LotBook, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
+    FundingEvent,
     Instrument,
     InstrumentKind,
     Order,
     OrderStatus,
+    OrderType,
     Side,
 )
-from bt.costs.tax import IndiaVDA, NoTax
-from bt.engine.loop import EngineConfig, EngineResult, run_engine
+from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
+from bt.engine.loop import EngineConfig, EngineResult, _ReservingView, run_engine  # pyright: ignore[reportPrivateUsage]
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
+from bt.runs.frames import trades_frame
 from bt.strategy.base import Strategy
 from tests.support.memory_feed import MemoryFeed
 from tests.support.scripted import ScriptedStrategy
@@ -55,6 +59,12 @@ def spot(name: str, fee: float = 0.0) -> Instrument:
 
 
 INSTS = (spot("BTC"), spot("ETH"))
+
+
+class SpotOnlyTax(NoTax):
+    """A tax model that satisfies TaxModel but has no on_liquidation (so it cannot run on perps)."""
+
+    on_liquidation = None  # pyright: ignore[reportAssignmentType]
 
 
 def day(i: int, start: datetime) -> datetime:
@@ -286,15 +296,16 @@ def test_tax_and_lots_must_come_together() -> None:
         go(bars, scripted({}), cash=100.0, tax=None, lots=FifoLotBook())
 
 
-def test_perp_run_refuses_a_real_tax_model() -> None:
+def test_perp_run_needs_a_perp_tax_model() -> None:
     perp = Instrument(
         "PUSDT", "PUSDT", InstrumentKind.PERP, "P", "USDT", 0.0, 0.001, 0.0, 0.01, 0.0002, 0.0005,
         20.0, 0.025,
     )  # fmt: skip
     bars = [flat("PUSDT", day(i, T0), 100) for i in range(2)]
     strat = ScriptedStrategy(ScriptedStrategy.Params(), (perp,), {})
-    with pytest.raises(EngineError):
-        go(bars, strat, cash=100.0, tax=IndiaVDA(), lots=FifoLotBook(), insts=(perp,))
+    with pytest.raises(EngineError, match="on_liquidation"):
+        go(bars, strat, cash=100.0, tax=SpotOnlyTax(), lots=FifoLotBook(), insts=(perp,))
+    go(bars, strat, cash=100.0, tax=IndiaVDA(), lots=FifoLotBook(), insts=(perp,))
     go(bars, strat, cash=100.0, tax=NoTax(), lots=FifoLotBook(), insts=(perp,))
 
 
@@ -349,3 +360,327 @@ def test_drawdown_kill_counts_held_tds() -> None:
     assert eq[day(3, t0)].tds_held == pytest.approx(1.30, abs=1e-9)
     assert eq[day(4, t0)].equity + eq[day(4, t0)].tds_held == pytest.approx(1015.31, abs=1e-9)
     assert res.killed_at == day(4, t0)
+
+
+# --- perps (T095) -------------------------------------------------------------------------
+PP = Instrument(
+    "PUSDT", "PUSDT", InstrumentKind.PERP, "P", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0, 0.0,
+    20.0, 0.05,
+)  # fmt: skip
+
+
+def dd(i: int) -> datetime:
+    """Bar i, 1-based: dd(1) is 2024-01-01."""
+    return day(i - 1, T0)
+
+
+PERP_CFG = EngineConfig(
+    max_drawdown_kill=None, rebalance_band=0.0, buy_buffer=0.0, close_at_end=True
+)
+
+
+def pbar(
+    i: int, o: float, h: float | None = None, lo: float | None = None, c: float | None = None
+) -> Bar:
+    close = o if c is None else c
+    return Bar("PUSDT", dd(i), o, o if h is None else h, o if lo is None else lo, close, 1.0, 1.0)
+
+
+def perp_run(
+    bars: Sequence[Bar],
+    script: Mapping[datetime, Sequence[Order]],
+    tax: TaxModel,
+    *,
+    cash: float = 1000.0,
+    leverage: float = 2.0,
+    funding: Sequence[FundingEvent] = (),
+    strategy: Strategy | None = None,
+) -> Out:
+    log = SeqLog()
+    pf = Portfolio(cash, (PP,), margin_leverage=leverage)
+    lots = FifoLotBook()
+    broker = BrokerSim((PP,), VenueFees(), FixedBps(0), pf.view(), log, tax=tax, lots=lots)
+    strat = strategy or ScriptedStrategy(ScriptedStrategy.Params(), (PP,), script)
+    feed = MemoryFeed((PP,), bars, funding)
+    return Out(run_engine(strat, feed, broker, pf, log, PERP_CFG, tax=tax, lots=lots), log)
+
+
+def mkt(oid: str, side: Side, qty: float) -> Order:
+    return Order(oid, "PUSDT", side, qty, OrderType.MARKET)
+
+
+def test_perp_close_is_taxed_at_the_next_open_and_after_the_fill() -> None:
+    # Buy 1 @100 (fills d2), sell 1 @120 (fills d4): gain 20, tax 6.24; cash 1000 + 20 - 6.24.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 110), pbar(4, 120), pbar(5, 120)]
+    script = {dd(1): [mkt("b", Side.BUY, 1.0)], dd(3): [mkt("s", Side.SELL, 1.0)]}
+    out = perp_run(bars, script, IndiaVDA())
+    (disposal,) = out.result.taxes
+    assert disposal.taxable_amount == pytest.approx(20.0, abs=TOL)
+    assert disposal.tax == pytest.approx(6.24, abs=TOL)
+    assert out.log.seq[-2:] == [("fill", "s"), ("disposal", "PUSDT")]
+    assert out.result.equity[-1].cash == pytest.approx(1013.76, abs=TOL)
+    assert out.result.equity[-1].tax_paid == pytest.approx(6.24, abs=TOL)
+
+
+def test_perp_close_at_end_is_taxed_too() -> None:
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 90)]
+    out = perp_run(bars, {dd(1): [mkt("b", Side.BUY, 1.0)]}, IndiaVDA(perp_tds_rate=0.01))
+    d1, w = out.result.taxes
+    assert (d1.kind, d1.taxable_amount, d1.tax) == ("disposal", pytest.approx(-10.0), 0.0)
+    assert w.kind == "tds_withheld"
+    assert w.tax == pytest.approx(0.9, abs=TOL)
+    assert out.result.equity[-1].tds_held == pytest.approx(0.9, abs=TOL)
+
+
+def test_perp_funding_received_is_taxed_and_paid_is_not_through_the_engine() -> None:
+    # Long 1 from d2 (open 100, closes at 100). d2 mark 100: events at d3 00:00 (rate +0.001
+    # pays 0.1) and d4 00:00 (rate -0.002 receives 0.2). Tax only on the received 0.2.
+    bars = [pbar(i, 100) for i in range(1, 6)]
+    fund = [FundingEvent("PUSDT", dd(3), 0.001), FundingEvent("PUSDT", dd(4), -0.002)]
+    script = {dd(1): [mkt("b", Side.BUY, 1.0)]}
+    out = perp_run(bars, script, IndiaVDA(), funding=fund)
+    kinds = [(e.kind, e.tax) for e in out.result.taxes]
+    assert kinds[0] == ("funding", pytest.approx(0.312 * 0.2, abs=TOL))
+    assert [k for k, _ in kinds] == ["funding", "disposal"]
+    assert out.result.taxes[0].ts == dd(4)
+    assert out.result.taxes[0].taxable_amount == pytest.approx(0.2, abs=TOL)
+    off = perp_run(bars, script, IndiaVDA(funding_taxable=False), funding=fund)
+    assert [e.kind for e in off.result.taxes] == ["disposal"]
+    none = perp_run(bars, script, NoTax(), funding=fund)
+    assert none.result.taxes == ()
+
+
+def test_perp_liquidation_calls_on_liquidation() -> None:
+    # Buy 1 @100 (leverage 2, posted 50): liq price 52.6316; d3 low 50 liquidates at 50.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 100, 100, 50, 60), pbar(4, 60)]
+    script = {dd(1): [mkt("b", Side.BUY, 1.0)]}
+    out = perp_run(bars, script, IndiaVDA(perp_tds_rate=0.01))
+    res = out.result
+    assert res.liquidated
+    disposal, withheld = res.taxes
+    assert disposal.taxable_amount == pytest.approx(-50.0, abs=TOL)
+    assert disposal.tax == 0.0
+    assert withheld.taxable_amount == pytest.approx(50.0, abs=TOL)
+    assert withheld.tax == pytest.approx(0.5, abs=TOL)
+    assert out.log.seq.index(("disposal", "PUSDT")) > out.log.seq.index(("fill", "b"))
+    assert res.equity[-1].cash == pytest.approx(950.0 - 0.5, abs=TOL)
+
+
+def test_perp_run_with_a_plugin_calls_on_liquidation() -> None:
+    plugin = load_tax_plugin("tests.support.tax_plugin:flat_tax", {"rate": 0.1})
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 100, 100, 50, 60), pbar(4, 60)]
+    out = perp_run(bars, {dd(1): [mkt("b", Side.BUY, 1.0)]}, plugin)
+    assert out.result.liquidated
+    assert out.result.taxes == ()
+
+
+def _flip(cash: float, rate: float) -> tuple[list[Fill], list[OrderRecord], Portfolio]:
+    """Hold long 1 @100 (leverage 1); one SELL 2 @130 closes it and opens a short 1."""
+    log = SeqLog()
+    pf = Portfolio(cash, (PP,), margin_leverage=1.0)
+    tax, lots = IndiaVDA(perp_tds_rate=rate), FifoLotBook()
+    broker = BrokerSim((PP,), VenueFees(), FixedBps(0), pf.view(), log, tax=tax, lots=lots)
+    feed = MemoryFeed((PP,), [pbar(1, 100), pbar(2, 100), pbar(3, 130), pbar(4, 130)])
+    fills: list[Fill] = []
+    for i, step in enumerate(feed.steps()):
+        for f in broker.process(step):
+            pf.apply_fill(f)
+            for e in tax.on_fill(f, lots, PP):
+                pf.apply_tax(e)
+            fills.append(f)
+        pf.mark(step.ts, {"PUSDT": step.bars["PUSDT"].close})
+        if i == 0:
+            broker.submit([mkt("b", Side.BUY, 1.0)])
+        if i == 1:
+            broker.submit([mkt("flip", Side.SELL, 2.0)])
+    return fills, list(log.orders()), pf
+
+
+def test_perp_flip_open_half_cannot_spend_the_close_halfs_tax() -> None:
+    # Close 1 @130: gain 30, tax 9.36. Cash 100 leaves 130 free after the close, exactly the
+    # short's margin, so the tax is unaffordable and the flip is rejected; 109.36 affords it.
+    fills, orders, _ = _flip(100.0, 0.0)
+    assert [f.order_id for f in fills] == ["b"]
+    assert [r.reason for r in orders if r.status == OrderStatus.REJECTED] == [
+        "insufficient_margin_at_fill"
+    ]
+    fills, orders, pf = _flip(109.36, 0.0)
+    assert [f.order_id for f in fills] == ["b", "flip"]
+    assert pf.available_cash == pytest.approx(0.0, abs=TOL)
+    # TDS counts too: 1% of the closed 130 is 1.30 more
+    fills, _, _ = _flip(109.36, 0.01)
+    assert [f.order_id for f in fills] == ["b"]
+    fills, _, pf = _flip(110.66, 0.01)
+    assert [f.order_id for f in fills] == ["b", "flip"]
+    assert pf.available_cash == pytest.approx(0.0, abs=TOL)
+
+
+def _same_step(cash: float, qty: float) -> tuple[list[Fill], list[OrderRecord], Portfolio]:
+    """Hold long 1 @100 (leverage 1); next step both close it @130 and open `qty` @130."""
+    log = SeqLog()
+    pf = Portfolio(cash, (PP,), margin_leverage=1.0)
+    tax, lots = IndiaVDA(), FifoLotBook()
+    broker = BrokerSim((PP,), VenueFees(), FixedBps(0), pf.view(), log, tax=tax, lots=lots)
+    feed = MemoryFeed((PP,), [pbar(1, 100), pbar(2, 100), pbar(3, 130), pbar(4, 130)])
+    fills: list[Fill] = []
+    for i, step in enumerate(feed.steps()):
+        for f in broker.process(step):
+            pf.apply_fill(f)  # never raises: the broker withheld the tax first
+            for e in tax.on_fill(f, lots, PP):
+                pf.apply_tax(e)
+            fills.append(f)
+        pf.mark(step.ts, {"PUSDT": step.bars["PUSDT"].close})
+        if i == 0:
+            broker.submit([mkt("b", Side.BUY, 1.0)])
+        if i == 1:
+            broker.submit([mkt("close", Side.SELL, 1.0), mkt("open", Side.BUY, qty)])
+    return fills, list(log.orders()), pf
+
+
+def test_perp_same_step_close_then_open_cannot_spend_the_withheld_tax() -> None:
+    # Close 1 @130 releases 100 margin and 30 gain, tax 9.36: wallet after = cash + 20.64.
+    # Opening 1 @130 at leverage 1 needs 130, so cash must be >= 109.36 to afford it.
+    fills, orders, pf = _same_step(100.0, 1.0)
+    assert [f.order_id for f in fills] == ["b", "close"]
+    rejected = [r.reason for r in orders if r.status == OrderStatus.REJECTED]
+    assert rejected == ["insufficient_margin_at_fill"]
+    assert pf.cash == pytest.approx(100.0 + 30.0 - 9.36, abs=TOL)
+
+    fills, orders, pf = _same_step(109.35, 1.0)  # a cent short of exact
+    assert [r.reason for r in orders if r.status == OrderStatus.REJECTED] == [
+        "insufficient_margin_at_fill"
+    ]
+    fills, orders, pf = _same_step(109.36, 1.0)  # exact: accepted, wallet keeps exactly 0 free
+    assert [f.order_id for f in fills] == ["b", "close", "open"]
+    assert [r for r in orders if r.status == OrderStatus.REJECTED] == []
+    assert pf.available_cash == pytest.approx(0.0, abs=TOL)
+    fills, orders, pf = _same_step(110.36, 1.0)  # one unit of slack
+    assert [f.order_id for f in fills] == ["b", "close", "open"]
+    assert pf.available_cash == pytest.approx(1.0, abs=TOL)
+
+
+def test_perp_reserving_view_credits_a_close_net_of_withholding_on_the_closing_qty() -> None:
+    pf = Portfolio(1000.0, (PP,), margin_leverage=1.0)
+    pf.apply_fill(Fill("b", "PUSDT", dd(1), Side.BUY, 10.0, 100.0, 0.0, 0.0, False))
+    pf.mark(dd(2), {"PUSDT": 130.0})
+    calls: list[tuple[str, float, float, float]] = []
+
+    def withholding(sym: str, qty: float, price: float, skip: float) -> float:
+        calls.append((sym, qty, price, skip))
+        return 50.0
+
+    view = _ReservingView(pf.view(), {"PUSDT": PP}, {"PUSDT": 130.0}, withholding)
+    close = mkt("c1", Side.SELL, 4.0)
+    view.reserve(close)
+    view.credit_sale(close, 0.0)
+    # closing 4 of 10: margin 400 released + gain 4 * 30 = 120, less the 50 withheld
+    assert view.available_cash == pytest.approx(0.0 + 400.0 + 120.0 - 50.0, abs=TOL)
+    flip = mkt("c2", Side.SELL, 8.0)  # closes the remaining 6, opens 2 short: closing qty only
+    view.reserve(flip)
+    view.credit_sale(flip, 0.0)
+    assert calls == [("PUSDT", 4.0, 130.0, 0.0), ("PUSDT", 6.0, 130.0, 4.0)]
+
+
+def test_perp_target_weights_run_with_tax_has_no_rejected_orders() -> None:
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 130), pbar(4, 130), pbar(5, 130)]
+    targets = [{"PUSDT": 1.0}, {"PUSDT": 1.0}, {"PUSDT": 0.0}]
+    strat = TestWeights(WeightsParams(targets=targets), (PP,))
+    out = perp_run(bars, {}, IndiaVDA(perp_tds_rate=0.01), leverage=1.0, strategy=strat)
+    res = out.result
+    assert [r.reason for r in res.orders if r.status == OrderStatus.REJECTED] == []
+    assert [e.kind for e in res.taxes] == ["disposal", "tds_withheld"]
+    assert res.taxes[0].tax == pytest.approx(0.312 * 300.0, abs=TOL)
+    assert res.taxes[1].tax == pytest.approx(0.01 * 1300.0, abs=TOL)
+    assert res.equity[-1].cash == pytest.approx(1300.0 - 93.6 - 13.0, abs=TOL)
+
+
+def _tds_run(
+    cash: float, bars: Sequence[Bar], rate: float, script: Mapping[datetime, Sequence[Order]]
+) -> Out:
+    return perp_run(bars, script, IndiaVDA(perp_tds_rate=rate), cash=cash)
+
+
+def test_perp_liquidation_tds_is_capped_at_the_cash_left() -> None:
+    # cash 100, leverage 2, BUY 2 @100 posts 100; liquidation at 50 loses it all: cash 0.
+    # TDS due 0.01 * 2 * 50 = 1.0 cannot be withheld: it is capped at 0 and logged, no crash.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 100, 100, 50, 60), pbar(4, 60)]
+    out = _tds_run(100.0, bars, 0.01, {dd(1): [mkt("b", Side.BUY, 2.0)]})
+    res = out.result
+    assert res.liquidated
+    disposal, withheld = res.taxes
+    assert disposal.taxable_amount == pytest.approx(-100.0, abs=TOL)
+    assert withheld.taxable_amount == pytest.approx(100.0, abs=TOL)
+    assert withheld.tax == pytest.approx(0.0, abs=TOL)
+    assert res.equity[-1].cash == pytest.approx(0.0, abs=TOL)
+    assert res.equity[-1].tds_held == pytest.approx(0.0, abs=TOL)
+    (msg,) = [m for m in res.messages if m.message == "tds_shortfall"]
+    assert dict(msg.fields)["due"] == pytest.approx(1.0, abs=TOL)
+
+
+def test_perp_close_near_liquidation_with_tds_is_accepted_and_capped() -> None:
+    # BUY 2 @100 (cash 100, leverage 2, liq price 52.63), SELL 2 @53: realised -94, wallet 6.
+    # TDS due 0.1 * 106 = 10.6 > 6: the close is accepted, the TDS is capped at 6.
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 53), pbar(4, 53)]
+    script = {dd(1): [mkt("b", Side.BUY, 2.0)], dd(3): [mkt("s", Side.SELL, 2.0)]}
+    out = _tds_run(100.0, bars, 0.1, script)
+    res = out.result
+    assert [r for r in res.orders if r.status == OrderStatus.REJECTED] == []
+    assert [f.order_id for f in res.fills] == ["b", "s"]
+    withheld = [e for e in res.taxes if e.kind == "tds_withheld"]
+    assert [e.tax for e in withheld] == [pytest.approx(6.0, abs=TOL)]
+    assert res.equity[-1].cash == pytest.approx(0.0, abs=TOL)
+    # at 0.01 nothing is capped
+    ok = _tds_run(100.0, bars, 0.01, script)
+    assert ok.result.equity[-1].tds_held == pytest.approx(1.06, abs=TOL)
+
+
+def test_perp_tds_shortfall_is_not_released_at_fy_end() -> None:
+    # Liquidated on 2024-03-31 (FY 2023) with TDS 1.0 due and 0 cash: nothing is held, so the
+    # model's release at the 2024-04-01 step (1.0) is netted to nothing and does not raise.
+    d0 = datetime(2024, 3, 29, tzinfo=UTC)
+    ohlc = [(100, 100, 100, 100), (100, 100, 100, 100), (100, 100, 50, 60), (60,) * 4, (60,) * 4]
+    bars = [
+        Bar("PUSDT", d0 + timedelta(days=i), o, h, lo, c, 1.0, 1.0)
+        for i, (o, h, lo, c) in enumerate(ohlc)
+    ]
+    out = perp_run(bars, {d0: [mkt("b", Side.BUY, 2.0)]}, IndiaVDA(perp_tds_rate=0.01), cash=100.0)
+    res = out.result
+    assert res.liquidated
+    assert [e.kind for e in res.taxes] == ["disposal", "tds_withheld"]  # no release event
+    assert res.equity[-1].tds_held == pytest.approx(0.0, abs=TOL)
+    assert res.equity[-1].cash == pytest.approx(0.0, abs=TOL)
+
+
+def _seq(out: Out, day_ts: datetime) -> list[tuple[str, str]]:
+    t = trades_frame(out.result).filter(pl.col("ts") == day_ts)
+    return [(e, tag) for e, tag in zip(t["event"].to_list(), t["tag"].to_list(), strict=True)]
+
+
+def test_perp_trades_frame_puts_a_buy_close_disposal_behind_its_own_fill() -> None:
+    bars = [pbar(i, 100 if i < 4 else 90) for i in range(1, 6)]
+    script = {
+        dd(1): [mkt("s", Side.SELL, 1.0)],
+        dd(3): [mkt("c", Side.BUY, 1.0), mkt("o", Side.BUY, 1.0)],
+    }
+    out = perp_run(bars, script, IndiaVDA(perp_tds_rate=0.01))
+    assert [f.order_id for f in out.result.fills[:3]] == ["s", "c", "o"]
+    assert _seq(out, dd(4)) == [
+        ("fill", ""),
+        ("tax", "disposal"),
+        ("tax", "tds_withheld"),
+        ("fill", ""),
+    ]
+
+
+def test_perp_trades_frame_orders_liquidation_and_funding_tax_rows_with_their_source() -> None:
+    bars = [pbar(1, 100), pbar(2, 100), pbar(3, 100, 100, 50, 60), pbar(4, 60)]
+    out = perp_run(bars, {dd(1): [mkt("b", Side.BUY, 1.0)]}, IndiaVDA(perp_tds_rate=0.01))
+    assert _seq(out, dd(3)) == [
+        ("liquidation", "liquidation"),
+        ("tax", "disposal"),
+        ("tax", "tds_withheld"),
+    ]
+    bars = [pbar(i, 100) for i in range(1, 5)]
+    fund = [FundingEvent("PUSDT", dd(3), -0.002)]
+    out = perp_run(bars, {dd(1): [mkt("b", Side.BUY, 1.0)]}, IndiaVDA(), funding=fund)
+    assert _seq(out, dd(3)) == [("funding", "funding"), ("tax", "funding")]

@@ -1,11 +1,13 @@
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from bt.core import tax as core_tax
-from bt.core.errors import ConfigError, InvariantError
+from bt.core.errors import ConfigError, InvariantError, PortfolioError
+from bt.core.tax import PerpTaxModel
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
 from bt.costs.tax import IndiaVDA, LotBook, NoTax, TaxEvent, load_tax_plugin
@@ -241,14 +243,11 @@ def test_on_fill_rejects_negative_fee() -> None:
     assert lots.qty("BTCUSDT") == 0.0
 
 
-def test_perp_and_funding_refused() -> None:
+def test_perp_fill_never_touches_the_spot_lot_book() -> None:
     m, lots = IndiaVDA(), FifoLotBook()
     perp = _inst(kind=InstrumentKind.PERP)
-    with pytest.raises(ConfigError, match="perp tax is not modelled"):
-        m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1)), lots, perp)
+    assert m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1)), lots, perp) == []
     assert lots.qty("BTCUSDT") == 0.0
-    with pytest.raises(ConfigError, match="perp tax is not modelled"):
-        m.on_funding("BTCUSDT", _d(2024, 5, 1), 1.0)
 
 
 @pytest.mark.parametrize(
@@ -322,3 +321,231 @@ def test_plugin_bad_withholding_names_the_target(mode: str) -> None:
     model = load_tax_plugin(target, {"mode": mode})
     with pytest.raises(ConfigError, match=target):
         model.sale_withholding("BTCUSDT", 1.0, 100.0, 0.0, FifoLotBook())
+
+
+# --- perp (T095) --------------------------------------------------------------------------
+PERP = "AAAUSDT-PERP"
+
+
+def _pinst() -> Instrument:
+    return Instrument(
+        PERP,
+        "AAAUSDT",
+        InstrumentKind.PERP,
+        "AAA",
+        "USDT",
+        0.0,
+        0.001,
+        0.0,
+        0.01,
+        0.0,
+        0.0,
+        20.0,
+        0.05,
+    )
+
+
+def _pf(side: Side, qty: float, price: float, day: int = 1, fee: float = 0.0) -> Fill:
+    return Fill("o", PERP, _d(2024, 3, day), side, qty, price, fee, 0.0, False)
+
+
+def _fills(m: IndiaVDA, *fills: Fill) -> list[TaxEvent]:
+    out: list[TaxEvent] = []
+    lots = FifoLotBook()
+    for f in fills:
+        out += m.on_fill(f, lots, _pinst())
+    return out
+
+
+def test_perp_open_and_add_make_no_event_and_close_is_one_disposal() -> None:
+    m = IndiaVDA(tds_rate=0.0)
+    assert _fills(m, _pf(Side.BUY, 1.0, 100.0), _pf(Side.BUY, 1.0, 110.0)) == []
+    (e,) = m.on_fill(_pf(Side.SELL, 2.0, 120.0, 2), FifoLotBook(), _pinst())
+    assert e.kind == "disposal"
+    assert e.taxable_amount == pytest.approx(20.0 + 10.0, abs=TOL)  # FIFO: lots 100 and 110
+    assert e.tax == pytest.approx(0.312 * 30.0, abs=TOL)
+    assert e.fy == 2023
+
+
+def test_perp_short_gain_sign_and_loss_pays_nothing() -> None:
+    m = IndiaVDA()
+    _fills(m, _pf(Side.SELL, 2.0, 110.0))
+    (e,) = m.on_fill(_pf(Side.BUY, 2.0, 100.0, 2), FifoLotBook(), _pinst())
+    assert e.taxable_amount == pytest.approx(20.0, abs=TOL)
+    assert e.tax == pytest.approx(6.24, abs=TOL)
+    _fills(m, _pf(Side.SELL, 1.0, 100.0, 3))
+    (loss,) = m.on_fill(_pf(Side.BUY, 1.0, 130.0, 4), FifoLotBook(), _pinst())
+    assert loss.taxable_amount == pytest.approx(-30.0, abs=TOL)
+    assert loss.tax == 0.0
+    _fills(m, _pf(Side.SELL, 1.0, 100.0, 5))
+    (nxt,) = m.on_fill(_pf(Side.BUY, 1.0, 90.0, 6), FifoLotBook(), _pinst())
+    assert nxt.tax == pytest.approx(0.312 * 10.0, abs=TOL)  # the loss was not carried
+
+
+def test_perp_flip_is_one_disposal_on_the_closing_part_then_opens_the_rest() -> None:
+    m = IndiaVDA()
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    (e,) = m.on_fill(_pf(Side.SELL, 3.0, 105.0, 2), FifoLotBook(), _pinst())
+    assert e.taxable_amount == pytest.approx(5.0, abs=TOL)
+    (close,) = m.on_fill(_pf(Side.BUY, 2.0, 100.0, 3), FifoLotBook(), _pinst())
+    assert close.taxable_amount == pytest.approx(10.0, abs=TOL)  # the short 2 @105
+    assert close.tax == pytest.approx(3.12, abs=TOL)
+
+
+def test_perp_fees_deductible_flip_deducts_only_the_closing_share() -> None:
+    m = IndiaVDA(fees_deductible=True)
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    (e,) = m.on_fill(_pf(Side.SELL, 3.0, 105.0, 2, fee=0.315), FifoLotBook(), _pinst())
+    assert e.taxable_amount == pytest.approx(5.0 - 0.105, abs=TOL)
+    assert e.tax == pytest.approx(0.312 * (5.0 - 0.105), abs=TOL)
+
+
+def test_perp_tds_on_closing_notional_held_and_released_at_fy_end() -> None:
+    m = IndiaVDA(tds_rate=0.5, perp_tds_rate=0.01)  # tds_rate never applies to perps
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    ev = m.on_fill(_pf(Side.SELL, 3.0, 105.0, 2), FifoLotBook(), _pinst())
+    assert [e.kind for e in ev] == ["disposal", "tds_withheld"]
+    assert ev[1].taxable_amount == pytest.approx(105.0, abs=TOL)  # the closing 1 unit only
+    assert ev[1].tax == pytest.approx(1.05, abs=TOL)
+    assert m.tds_held() == pytest.approx(1.05, abs=TOL)
+    assert m.on_period_end(_d(2024, 3, 31)) == []
+    (rel,) = m.on_period_end(_d(2024, 4, 1))
+    assert (rel.kind, rel.fy) == ("tds_released", 2023)
+    assert rel.tax == pytest.approx(-1.05, abs=TOL)
+
+
+def test_perp_default_has_no_tds() -> None:
+    m = IndiaVDA()
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    ev = m.on_fill(_pf(Side.SELL, 1.0, 110.0, 2), FifoLotBook(), _pinst())
+    assert [e.kind for e in ev] == ["disposal"]
+    assert m.tds_held() == 0.0
+
+
+def test_perp_funding_received_is_taxed_paid_is_not() -> None:
+    m = IndiaVDA()
+    assert m.on_funding(PERP, _d(2024, 3, 15), -0.01) == []
+    assert m.on_funding(PERP, _d(2024, 3, 15), 0.0) == []
+    (e,) = m.on_funding(PERP, _d(2024, 3, 16), 0.02)
+    assert (e.kind, e.symbol, e.fy) == ("funding", PERP, 2023)
+    assert e.taxable_amount == pytest.approx(0.02, abs=TOL)
+    assert e.tax == pytest.approx(0.00624, abs=TOL)
+
+
+def test_perp_funding_not_taxable_gives_no_events() -> None:
+    m = IndiaVDA(funding_taxable=False)
+    assert m.on_funding(PERP, _d(2024, 3, 16), 0.02) == []
+    assert m.on_funding(PERP, _d(2024, 3, 16), -0.02) == []
+
+
+def test_perp_liquidation_is_a_loss_disposal_and_clears_the_lots() -> None:
+    m = IndiaVDA(perp_tds_rate=0.01)
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    ev = m.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0)
+    assert [e.kind for e in ev] == ["disposal", "tds_withheld"]
+    assert ev[0].taxable_amount == pytest.approx(-50.0, abs=TOL)
+    assert ev[0].tax == 0.0
+    assert ev[1].tax == pytest.approx(0.5, abs=TOL)
+    assert m.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0) == []  # nothing left
+    # the book is empty, so an opposite fill opens a fresh lot instead of closing
+    assert _fills(m, _pf(Side.SELL, 1.0, 60.0, 19)) == []
+    e = m.on_fill(_pf(Side.BUY, 1.0, 55.0, 20), FifoLotBook(), _pinst())[0]
+    assert e.taxable_amount == pytest.approx(5.0, abs=TOL)
+
+
+def test_perp_liquidation_of_a_short_that_gained_can_be_taxed_only_when_positive() -> None:
+    m = IndiaVDA()
+    _fills(m, _pf(Side.SELL, 1.0, 100.0))
+    (e,) = m.on_liquidation(PERP, _d(2024, 3, 18), -1.0, 150.0)
+    assert e.taxable_amount == pytest.approx(-50.0, abs=TOL)
+    assert e.tax == 0.0
+
+
+def test_perp_liquidation_rejects_a_bad_price() -> None:
+    with pytest.raises(InvariantError):
+        IndiaVDA().on_liquidation(PERP, _d(2024, 3, 18), 1.0, float("nan"))
+    with pytest.raises(InvariantError):
+        IndiaVDA().on_liquidation(PERP, _d(2024, 3, 18), 1.0, -1.0)
+
+
+def test_perp_withholding_is_on_the_closing_quantity_only() -> None:
+    m = IndiaVDA(perp_tds_rate=0.01)
+    lots = FifoLotBook()
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    # SELL 3 @105 against a long 1: the broker asks about the closing 1 unit
+    w = m.sale_withholding(PERP, 1.0, 105.0, 0.0, lots)
+    assert w == pytest.approx(0.312 * 5.0 + 0.01 * 105.0, abs=TOL)
+
+
+def test_perp_withholding_skips_closed_lots_and_beyond_the_book_has_zero_gain() -> None:
+    m = IndiaVDA(perp_tds_rate=0.01)
+    lots = FifoLotBook()
+    _fills(m, _pf(Side.BUY, 1.0, 100.0), _pf(Side.BUY, 1.0, 80.0))
+    # skip the first lot (already being closed this step): second lot 80 -> gain 20
+    assert m.sale_withholding(PERP, 1.0, 100.0, 0.0, lots, 1.0) == pytest.approx(
+        0.312 * 20.0 + 1.0, abs=TOL
+    )
+    # 3 units against a book of 2: the third contributes no gain
+    assert m.sale_withholding(PERP, 3.0, 110.0, 0.0, lots) == pytest.approx(
+        0.312 * (10.0 + 30.0) + 0.01 * 330.0, abs=TOL
+    )
+    # a loss withholds only the TDS
+    assert m.sale_withholding(PERP, 1.0, 50.0, 0.0, lots) == pytest.approx(0.5, abs=TOL)
+
+
+def test_perp_withholding_deducts_fees_and_a_short_book_gains_on_a_fall() -> None:
+    m = IndiaVDA(fees_deductible=True)
+    lots = FifoLotBook()
+    _fills(m, _pf(Side.SELL, 2.0, 110.0))
+    assert m.sale_withholding(PERP, 2.0, 100.0, 1.0, lots) == pytest.approx(
+        0.312 * (20.0 - 1.0), abs=TOL
+    )
+
+
+def test_withholding_on_a_symbol_with_no_lots_still_raises_for_spot() -> None:
+    m = IndiaVDA(perp_tds_rate=0.01)
+    with pytest.raises(PortfolioError):
+        m.sale_withholding("BTCUSDT", 1.0, 100.0, 0.0, FifoLotBook())
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))  # a perp symbol is known from its fills' instrument
+    assert m.sale_withholding(PERP, 1.0, 100.0, 0.0, FifoLotBook()) == pytest.approx(1.0, abs=TOL)
+
+
+def test_spot_withholding_and_events_unchanged_by_the_perp_book() -> None:
+    m, lots = _setup()
+    _fills(m, _pf(Side.BUY, 1.0, 100.0))
+    assert m.sale_withholding("BTCUSDT", 1.5, 140.0, 0.0, lots) == pytest.approx(13.02, abs=TOL)
+
+
+def test_no_tax_on_liquidation_is_empty() -> None:
+    assert NoTax().on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0) == []
+
+
+def test_perp_tax_model_protocol() -> None:
+    assert isinstance(IndiaVDA(), core_tax.PerpTaxModel)
+    assert isinstance(NoTax(), core_tax.PerpTaxModel)
+
+
+@pytest.mark.parametrize("bad", [-0.1, 1.0, float("nan")])
+def test_bad_perp_tds_rate(bad: float) -> None:
+    with pytest.raises(ConfigError):
+        IndiaVDA(perp_tds_rate=bad)
+
+
+def test_plugin_on_liquidation_is_validated_like_on_fill() -> None:
+    ok = cast("PerpTaxModel", load_tax_plugin(f"{_MOD}:flat_tax", {"rate": 0.1}))
+    assert ok.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0) == []
+    for mode in ("neg_disposal", "not_list"):
+        bad = cast("PerpTaxModel", load_tax_plugin(f"{_MOD}:bad_tax", {"mode": mode}))
+        with pytest.raises(ConfigError, match=f"{_MOD}:bad_tax"):
+            bad.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0)
+
+
+def test_plugin_without_on_liquidation_is_refused_for_perps_only() -> None:
+    target = f"{_MOD}:flat_tax_no_liquidation"
+    model = load_tax_plugin(target, {"rate": 0.1})  # fine on spot
+    with pytest.raises(ConfigError, match=target):
+        costs_tax._check_perp_plugin(model)  # pyright: ignore[reportPrivateUsage]
+    ok = load_tax_plugin(f"{_MOD}:flat_tax", {"rate": 0.1})
+    costs_tax._check_perp_plugin(ok)  # pyright: ignore[reportPrivateUsage]
+    costs_tax._check_perp_plugin(IndiaVDA())  # pyright: ignore[reportPrivateUsage]
+    costs_tax._check_perp_plugin(NoTax())  # pyright: ignore[reportPrivateUsage]

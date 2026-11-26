@@ -1,4 +1,6 @@
+import math
 import pickle
+from dataclasses import FrozenInstanceError
 from decimal import Decimal
 
 import numpy as np
@@ -7,7 +9,7 @@ from pydantic import BaseModel
 
 from bt.core.errors import StrategyError
 from bt.core.types import Fill, Instrument, InstrumentKind, Order, Side
-from bt.strategy.base import Intent, NoAction, Orders, Strategy, TargetWeights
+from bt.strategy.base import Intent, NoAction, Orders, Strategy, TargetWeights, Transfer
 from bt.strategy.context import Context
 
 
@@ -156,3 +158,30 @@ class TestTargetWeightsNormalise:
     def test_pickle_round_trip(self) -> None:
         tw = pickle.loads(pickle.dumps(TargetWeights({"A": 0.5})))
         assert dict(tw.weights) == {"A": 0.5}
+
+
+def test_orders_carry_transfers() -> None:
+    o = Orders([], transfers=(Transfer(10.0, "perp"),))
+    assert o.transfers == (Transfer(10.0, "perp"),)
+    assert Orders([]).transfers == ()
+
+
+def test_orders_transfers_must_be_transfers() -> None:
+    with pytest.raises(StrategyError):
+        Orders([], transfers=(10.0,))  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize("amount", [-1, 0, math.nan, math.inf, True])
+def test_transfer_rejects_bad_amount(amount: float) -> None:
+    with pytest.raises(StrategyError):
+        Transfer(amount, "perp")
+
+
+def test_transfer_rejects_bad_book_and_is_frozen() -> None:
+    with pytest.raises(StrategyError):
+        Transfer(1.0, "margin")  # pyright: ignore[reportArgumentType]
+    t = Transfer(5, "spot")
+    assert t.amount == 5.0
+    assert isinstance(t.amount, float)
+    with pytest.raises(FrozenInstanceError):
+        t.amount = 1.0  # pyright: ignore[reportAttributeAccessIssue]

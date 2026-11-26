@@ -6,10 +6,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError
+
+Book = Literal["spot", "perp"]  # the two accounts of a mixed run
 
 
 class InstrumentKind(StrEnum):

@@ -36,7 +36,7 @@ from bt.execution.broker import BacktestBroker
 from bt.execution.broker_sim import BrokerSim
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
-from bt.runs.config import DataSection, IndiaVdaConfig, RunConfig
+from bt.runs.config import DataSection, IndiaVdaConfig, PluginTaxConfig, RunConfig
 from bt.runs.writer import DETERMINISTIC_FILES
 from bt.strategy.base import Strategy
 from bt.strategy.registry import get_strategy
@@ -578,13 +578,18 @@ def test_india_vda_config_reaches_the_model(tmp_path: Path) -> None:
     assert isinstance(bt_backtest._tax_model(cfg()), NoTax)  # pyright: ignore[reportPrivateUsage]
 
 
-def test_perp_india_vda_refused_before_any_data_read(tmp_path: Path) -> None:
+def test_perp_plugin_without_on_liquidation_refused_before_any_data_read(tmp_path: Path) -> None:
+    target = "tests.support.tax_plugin:flat_tax_no_liquidation"
     c = perp_cfg()
-    c = c.model_copy(update={"costs": c.costs.model_copy(update={"tax": IndiaVdaConfig()})})
+    plugin = PluginTaxConfig(target=target, params={"rate": 0.1})
+    c = c.model_copy(update={"costs": c.costs.model_copy(update={"tax": plugin})})
     runs = tmp_path / "runs"
-    with pytest.raises(ConfigError, match="perp tax"):
+    with pytest.raises(ConfigError, match=target):
         run_backtest(c, data_dir=tmp_path / "missing", runs_dir=runs)
     assert not runs.exists()
+    vda = c.model_copy(update={"costs": c.costs.model_copy(update={"tax": IndiaVdaConfig()})})
+    tax_model = bt_backtest._tax_model  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(tax_model(vda), IndiaVDA)
 
 
 def test_broker_and_engine_must_share_tax_parts() -> None:

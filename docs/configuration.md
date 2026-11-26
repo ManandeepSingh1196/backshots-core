@@ -73,14 +73,16 @@ model = "none"                 # "none" or "assumed"
 
 Tax is off by default. When it's off, after-tax results equal pre-tax ones, and the report says tax wasn't modelled.
 
-`india_vda` applies India's rules for crypto (VDA) on spot:
+`india_vda` applies India's rules for crypto (VDA) on spot and on perps:
 
 ```toml
 [costs.tax]
 model = "india_vda"
 rate = 0.30                    # flat tax on gains
 cess = 0.04                    # on top of the tax
-tds_rate = 0.01                # withheld on each sale
+tds_rate = 0.01                # withheld on each spot sale
+perp_tds_rate = 0.0            # withheld on the notional of each perp close
+funding_taxable = true         # perps: funding received is a taxable gain
 fees_deductible = false
 ```
 
@@ -93,9 +95,11 @@ target = "my_tax.uk:make_model"    # module:function
 params = { rate = 0.2 }            # passed to the function as keyword arguments
 ```
 
-The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods. See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
+The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods (plus `on_liquidation` for perp runs). See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
 
-Tax on perps isn't modelled. A perp run with any tax model other than `none` fails with an error, so you never get a silent zero.
+On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_tds_rate` defaults to 0 because an exchange that margins in rupees often withholds nothing; set it if yours does. `tds_rate` only ever applies to spot. `perp_taxed_as_vda = false` on a perp run is refused, because `india_vda` only models the strict reading; use a plugin for anything else.
+
+A plugin used on a perp run also needs an `on_liquidation(symbol, ts, qty, price)` method (see `PerpTaxModel` in `bt.core.tax`); a run without one fails before it starts.
 
 ### Ramp
 

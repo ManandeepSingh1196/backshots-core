@@ -225,8 +225,9 @@ def test_perp_and_tax_refused() -> None:
     perp = load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=none"])
     with pytest.raises(ResearchError, match="T048"):
         simulate(perp, data_dir=CROSSCHECK_DIR)
-    with pytest.raises(ConfigError, match="perp tax"):  # config refuses it before any data read
-        load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=india_vda"])
+    taxed = load_config(None, [*MA_CROSS, "universe.kind=perp", "costs.tax.model=india_vda"])
+    with pytest.raises(ResearchError, match="T048"):  # config loads; simulate is still spot only
+        simulate(taxed, data_dir=CROSSCHECK_DIR)
 
 
 def run_golden(scenario: StressScenario, **params: object) -> SimResult:

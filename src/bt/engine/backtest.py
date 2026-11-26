@@ -19,7 +19,12 @@ from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument
-from bt.costs.tax import IndiaVDA, NoTax, load_tax_plugin
+from bt.costs.tax import (
+    IndiaVDA,
+    NoTax,
+    _check_perp_plugin,  # pyright: ignore[reportPrivateUsage]
+    load_tax_plugin,
+)
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
 from bt.data.validate import Timeframe
@@ -145,11 +150,19 @@ def _tax_model(cfg: RunConfig) -> TaxModel:
     tax = cfg.costs.tax
     if tax.model == "none":
         return NoTax()
-    if cfg.universe.kind == "perp":
-        raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
     if tax.model == "plugin":
-        return load_tax_plugin(tax.target, tax.params)
-    return IndiaVDA(tax.rate, tax.cess, tax.tds_rate, fees_deductible=tax.fees_deductible)
+        model = load_tax_plugin(tax.target, tax.params)
+        if cfg.universe.kind == "perp":
+            _check_perp_plugin(model)
+        return model
+    return IndiaVDA(
+        tax.rate,
+        tax.cess,
+        tax.tds_rate,
+        fees_deductible=tax.fees_deductible,
+        perp_tds_rate=tax.perp_tds_rate,
+        funding_taxable=tax.funding_taxable,
+    )
 
 
 def _fresh_tax_parts(cfg: RunConfig) -> _TaxParts | None:
@@ -205,9 +218,15 @@ def _fy_metrics(result: EngineResult) -> dict[str, float]:
     out: dict[str, float] = {}
     for fy, tax, withheld, released in tax_by_fiscal_year(result.taxes):
         label = "none" if fy is None else str(fy)  # fy None: events outside any period
-        out[f"tax_period_{label}_usdt"] = float(tax)
+        out[f"tax_period_{label}_usdt"] = float(tax)  # disposal + funding tax
         out[f"tds_withheld_period_{label}_usdt"] = float(withheld)
         out[f"tds_released_period_{label}_usdt"] = float(released)
+    funding: dict[int | None, float] = {}
+    for e in result.taxes:
+        if e.kind == "funding":
+            funding[e.fy] = funding.get(e.fy, 0.0) + e.tax
+    for fy, amount in funding.items():
+        out[f"funding_tax_period_{'none' if fy is None else fy}_usdt"] = float(amount)
     return out
 
 
@@ -268,8 +287,9 @@ def run_backtest(
         "holdout" if allow_holdout else "validation",
         splits=Splits.from_config(cfg),
     )
-    if cfg.costs.tax.model != "none" and cfg.universe.kind == "perp":
-        raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
+    # The tax model of the taxed pass: built here so a plugin without on_liquidation on a perp
+    # run is refused before any data is read.
+    parts = _fresh_tax_parts(cfg)
 
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
@@ -311,7 +331,6 @@ def run_backtest(
         feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup)
         return _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
 
-    parts = _fresh_tax_parts(cfg)
     # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
     pre_tax = None if parts is None else one_pass(None)
     result = one_pass(parts)

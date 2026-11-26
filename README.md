@@ -185,7 +185,6 @@ You can override any setting from the command line with `--set section.key=value
 - No paper or live trading yet.
 - Only 1d and 4h bars. There's no order book data, so slippage is estimated rather than simulated.
 - The universe is whatever symbols you give it. Coins that got delisted during your test window won't be in there, which makes results look better than they were. The report notes this.
-- Tax on perps isn't modelled. For spot there's India's VDA rules built in, or you can write your own tax plugin.
 
 ## Project layout
 

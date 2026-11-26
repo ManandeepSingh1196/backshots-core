@@ -50,7 +50,8 @@ class _Run:
     held: dict[str, float]
     posted: dict[str, float]
     avg: dict[str, float]
-    sold: dict[str, float] = field(default_factory=dict[str, float])  # spot qty sold this walk
+    sold: dict[str, float] = field(default_factory=dict[str, float])  # qty sold/closed this walk
+    start: dict[str, float] = field(default_factory=dict[str, float])  # start-of-step perp qty
 
 
 def _stops_first(orders: list[Order]) -> list[Order]:
@@ -84,8 +85,10 @@ class BrokerSim:
     fill chances; within a step orders that close a position are walked first, then
     sells, then buys, and fills are checked against running cash, holdings and margin
     budgets; no partial fills; deterministic. With a tax model, a spot SELL credits running
-    cash net of tax.sale_withholding (so a same-step buy cannot spend withheld tax); `tax` and
-    `lots` are both given or both absent.
+    cash net of tax.sale_withholding (so a same-step buy cannot spend withheld tax); on a perp
+    the same holds for the closing part of a fill against start-of-step lots (never its opening
+    part), capped at the free cash, and withholding never rejects a fill; `tax` and `lots` are
+    both given or both absent.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -243,6 +246,7 @@ class BrokerSim:
             {s: v.qty for s, v in views.items()},
             {s: v.posted_margin for s, v in views.items()},
             {s: v.avg_entry for s, v in views.items()},
+            start={s: v.qty for s, v in views.items()},
         )
 
     def _closes(self, order: Order, run: _Run) -> bool:
@@ -364,10 +368,21 @@ class BrokerSim:
         if order.reduce_only and opening > 0:
             return "reduce_only_increases"
         posted, avg, new_held = run.posted[sym], run.avg[sym], held
+        sold = run.sold.get(sym, 0.0)
+        withheld = 0.0
         avail = run.cash - fee
         if closing > 0:
             sgn = 1.0 if held > 0 else -1.0
             avail += posted * (closing / abs(held)) + closing * sgn * (price - avg)
+            # Withholding applies only to lots held at the start of the step (the tax model's
+            # book); it never rejects a fill, it is taken from the running cash afterwards.
+            if self._tax is not None and self._lots is not None and run.start[sym] * held > 0:
+                skip = run.sold.get(sym, 0.0)
+                part_fee = fee * closing / order.qty
+                withheld = self._tax.sale_withholding(
+                    sym, closing, price, part_fee, self._lots, skip
+                )
+                sold = skip + closing
             if abs(held) - closing <= tol:
                 new_held, avg, posted = 0.0, 0.0, 0.0
             else:
@@ -379,9 +394,10 @@ class BrokerSim:
             new_held += delta
             posted += opening * price / self._portfolio.margin_leverage
             avail -= opening * price / self._portfolio.margin_leverage
-            if avail < -CASH_ABS_TOL:
+            if avail - withheld < -CASH_ABS_TOL:  # the closing half's tax is not spendable
                 return "insufficient_margin_at_fill"
-        run.cash = avail
+        run.cash = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
+        run.sold[sym] = sold
         run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg
         return None
 

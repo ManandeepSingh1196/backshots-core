@@ -135,27 +135,67 @@ class RunSection(BaseModel):
         return self
 
 
+def _check_venue_symbols(v: tuple[str, ...], name: str) -> tuple[str, ...]:
+    if len(set(v)) != len(v):
+        raise ValueError(f"{name} must be unique")
+    for s in v:
+        try:
+            check_symbol(s)
+        except DataError as exc:
+            raise ConfigError(f"bad symbol {s!r}: {exc}") from exc
+    return v
+
+
 class UniverseSection(BaseModel):
-    """Venue symbols and market. Invariants: frozen; symbols non-empty, unique, valid."""
+    """Venue symbols and market.
+
+    Invariants: frozen; symbols non-empty, unique, valid. `spot` and `perp` (venue symbols,
+    unique, valid, perp ones without -PERP) are the mixed form: if either is non-empty,
+    `symbols` and `kind` must not be given. The mixed form serialises without symbols/kind, the
+    classic form without spot/perp, so classic configs keep their hash.
+    """
 
     model_config = _MODEL
 
     symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
     kind: Market = "spot"
+    spot: tuple[str, ...] = ()
+    perp: tuple[str, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_mixed_with_classic(cls, data: object) -> object:
+        keys = cast("dict[str, object]", data) if isinstance(data, dict) else {}
+        if (keys.get("spot") or keys.get("perp")) and ("symbols" in keys or "kind" in keys):
+            raise ConfigError(
+                "universe.spot / universe.perp cannot be combined with universe.symbols / "
+                "universe.kind: use one form or the other"
+            )
+        return cast("object", data)
 
     @field_validator("symbols")
     @classmethod
     def _check_symbols(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         if not v:
             raise ValueError("symbols must be non-empty")
-        if len(set(v)) != len(v):
-            raise ValueError("symbols must be unique")
-        for s in v:
-            try:
-                check_symbol(s)
-            except DataError as exc:
-                raise ConfigError(f"bad symbol {s!r}: {exc}") from exc
-        return v
+        return _check_venue_symbols(v, "symbols")
+
+    @field_validator("spot")
+    @classmethod
+    def _check_spot(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return _check_venue_symbols(v, "spot")
+
+    @field_validator("perp")
+    @classmethod
+    def _check_perp(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return _check_venue_symbols(v, "perp")
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        for key in ("symbols", "kind") if (self.spot or self.perp) else ("spot", "perp"):
+            out.pop(key, None)
+        return out
 
 
 class FixedBpsSlippage(BaseModel):
@@ -176,7 +216,9 @@ class NoTaxConfig(BaseModel):
 
 
 class IndiaVdaConfig(BaseModel):
-    """India VDA tax. Invariants: frozen; rate, cess, tds_rate in [0, 1)."""
+    """India VDA tax. Invariants: frozen; rate, cess, tds_rate, perp_tds_rate in [0, 1).
+
+    tds_rate is spot only; perp_tds_rate applies to the notional of each perp close."""
 
     model_config = _MODEL
 
@@ -186,6 +228,7 @@ class IndiaVdaConfig(BaseModel):
     perp_taxed_as_vda: _Bool = True
     funding_taxable: _Bool = True
     tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.01
+    perp_tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
     fees_deductible: _Bool = False
 
 
@@ -255,7 +298,8 @@ class CostsSection(BaseModel):
 
 class EngineSection(BaseModel):
     """Engine knobs. Invariants: frozen; max_drawdown_kill is in (0, 1] or the string "off";
-    perp_leverage is >= 1; signal_delay_bars is an int >= 0."""
+    perp_leverage is >= 1; signal_delay_bars is an int >= 0; perp_wallet >= 0 (RunConfig checks
+    it against the universe: in (0, initial_equity) for a mixed run, 0 otherwise)."""
 
     model_config = _MODEL
 
@@ -266,6 +310,14 @@ class EngineSection(BaseModel):
     gap_buffer: Annotated[_Num, Field(ge=0, lt=1)] = 0.005
     perp_leverage: Annotated[_Num, Field(ge=1)] = 2.0
     signal_delay_bars: Annotated[_Int, Field(ge=0)] = 0
+    perp_wallet: Annotated[_Num, Field(ge=0)] = 0.0
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        if self.perp_wallet == 0.0:
+            out.pop("perp_wallet", None)  # keeps hashes of runs without a wallet unchanged
+        return out
 
     @field_validator("max_drawdown_kill", mode="before")
     @classmethod
@@ -459,9 +511,39 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_perp_tax(self) -> "RunConfig":
-        if self.universe.kind == "perp" and self.costs.tax.model != "none":
-            raise ConfigError('perp tax is not modelled; use tax = { model = "none" }')
+        tax = self.costs.tax
+        has_perp = any(m == "perp" for m, _ in universe_symbols(self))
+        if has_perp and tax.model == "india_vda" and not tax.perp_taxed_as_vda:
+            raise ConfigError(
+                "perp_taxed_as_vda = false is not modelled by india_vda; use a tax plugin"
+            )
         return self
+
+    @model_validator(mode="after")
+    def _check_perp_wallet(self) -> "RunConfig":
+        wallet = self.engine.perp_wallet
+        mixed = bool(self.universe.spot) and bool(self.universe.perp)
+        if mixed:
+            if not 0.0 < wallet < self.run.initial_equity:
+                raise ConfigError(
+                    f"engine.perp_wallet must be in (0, run.initial_equity="
+                    f"{self.run.initial_equity}) for a mixed run, got {wallet}"
+                )
+        elif wallet != 0.0:
+            raise ConfigError(f"engine.perp_wallet must be 0 outside a mixed run, got {wallet}")
+        return self
+
+
+def universe_symbols(config: RunConfig) -> tuple[tuple[Market, str], ...]:
+    """Every (market, venue symbol) the run trades, sorted; use this, not kind/symbols."""
+    u = config.universe
+    pairs: list[tuple[Market, str]] = []
+    if u.spot or u.perp:
+        pairs.extend(("spot", s) for s in u.spot)
+        pairs.extend(("perp", s) for s in u.perp)
+    else:
+        pairs.extend((u.kind, s) for s in u.symbols)
+    return tuple(sorted(pairs))
 
 
 def gate_thresholds(config: RunConfig) -> GateThresholds:
@@ -602,11 +684,14 @@ def _describe_errors(exc: ValidationError) -> str:
     return "invalid run config: " + "; ".join(parts)
 
 
+_ALLOW_MIXED = False  # temporary guard until the engine runs mixed books (T104 removes it)
+
 _PARAMS_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 
 def resolve_config(config: RunConfig) -> RunConfig:
-    """Canonical form: params filled from the strategy's defaults, symbols sorted."""
+    """Canonical form: params filled from the strategy's defaults, symbols sorted; a universe with
+    only one of spot / perp becomes the classic kind + symbols form."""
     cls = get_strategy(config.run.strategy, config.run.strategies)
     dumped = build_params(cls, config.params).model_dump(mode="json")
     _check_json(dumped)
@@ -614,9 +699,25 @@ def resolve_config(config: RunConfig) -> RunConfig:
         params = _PARAMS_ADAPTER.validate_python(dumped)
     except ValidationError as exc:
         raise ConfigError(f"resolved params are not JSON values: {exc}") from exc
-    universe = config.universe.model_copy(
-        update={"symbols": tuple(sorted(config.universe.symbols))}
-    )
+    u = config.universe
+    if u.spot and u.perp and not _ALLOW_MIXED:
+        raise ConfigError("mixed spot+perp runs are not wired into the engine yet")
+    if u.spot and u.perp:  # mixed: stays in list form, sorted
+        universe = u.model_copy(
+            update={"spot": tuple(sorted(u.spot)), "perp": tuple(sorted(u.perp))}
+        )
+    elif u.spot or u.perp:  # one list: the classic form, so the hash equals the classic config's
+        kind: Market = "spot" if u.spot else "perp"
+        universe = u.model_copy(
+            update={
+                "symbols": tuple(sorted(u.spot or u.perp)),
+                "kind": kind,
+                "spot": (),
+                "perp": (),
+            }
+        )
+    else:
+        universe = u.model_copy(update={"symbols": tuple(sorted(u.symbols))})
     return config.model_copy(update={"params": params, "universe": universe})
 
 
