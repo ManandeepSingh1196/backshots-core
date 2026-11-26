@@ -53,6 +53,29 @@ class _Run:
     sold: dict[str, float] = field(default_factory=dict[str, float])  # spot qty sold this walk
 
 
+def _stops_first(orders: list[Order]) -> list[Order]:
+    """Move each (symbol, side)'s STOP orders in front of that pair's first LIMIT order.
+
+    Stops keep their relative order, and every other order keeps its relative order."""
+    stops: dict[tuple[str, Side], list[Order]] = {}
+    for o in orders:
+        if o.type == OrderType.STOP:
+            stops.setdefault((o.symbol, o.side), []).append(o)
+    out: list[Order] = []
+    placed: set[int] = set()
+    for o in orders:
+        key = (o.symbol, o.side)
+        if o.type == OrderType.LIMIT:
+            for st in stops.get(key, ()):
+                if id(st) not in placed:
+                    placed.add(id(st))
+                    out.append(st)
+        if id(o) not in placed:
+            placed.add(id(o))
+            out.append(o)
+    return out
+
+
 class BrokerSim:
     """Queues orders decided on bar t and fills them against bar t+1.
 
@@ -229,14 +252,17 @@ class BrokerSim:
         return split_close(run.held[order.symbol], order.side, order.qty)[0] > 0
 
     def _sorted(self, orders: list[Order], run: _Run) -> list[Order]:
-        """Orders that close against the start-of-step position first, then sells, then buys."""
+        """Orders that close against the start-of-step position first, then sells, then buys.
+
+        Inside each group, per (symbol, side), STOP orders go ahead of that pair's LIMIT orders,
+        so a bar that reaches both a protective stop and a take-profit fills the stop."""
         closing = [o for o in orders if self._closes(o, run)]
         ids = {id(o) for o in closing}
         rest = [o for o in orders if id(o) not in ids]
         return (
-            closing
-            + [o for o in rest if o.side == Side.SELL]
-            + [o for o in rest if o.side == Side.BUY]
+            _stops_first(closing)
+            + _stops_first([o for o in rest if o.side == Side.SELL])
+            + _stops_first([o for o in rest if o.side == Side.BUY])
         )
 
     def _walk_order(self, run: _Run) -> list[_Open]:

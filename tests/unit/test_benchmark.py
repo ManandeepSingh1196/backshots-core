@@ -140,3 +140,14 @@ def test_metrics_bad_input() -> None:
     naive = [t.replace(tzinfo=None) + timedelta(0) for t in TS]
     with pytest.raises(InvariantError):
         benchmark_metrics(naive, RUN, TS, CURVE, "1d")
+
+
+def test_correlation_on_daily_points_for_4h() -> None:
+    ts = [datetime(2024, 1, 1, tzinfo=UTC) + i * timedelta(hours=4) for i in range(18)]
+    run = [100.0 + (i * 7) % 5 for i in range(18)]
+    bench = [200.0 + (i * 3) % 4 for i in range(18)]
+    keep = [0, 5, 11, 17]
+    ra = [run[b] / run[a] - 1 for a, b in pairwise(keep)]
+    rb = [bench[b] / bench[a] - 1 for a, b in pairwise(keep)]
+    m = benchmark_metrics(ts, run, ts, bench, "4h")
+    assert m["benchmark_correlation"] == pytest.approx(statistics.correlation(ra, rb), abs=TOL)

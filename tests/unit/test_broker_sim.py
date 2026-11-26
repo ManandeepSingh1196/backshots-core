@@ -775,3 +775,32 @@ def test_tax_and_lots_must_come_together() -> None:
         BrokerSim(*args, tax=IndiaVDA())
     with pytest.raises(ExecutionError):
         BrokerSim(*args, lots=FifoLotBook())
+
+
+def test_stop_fills_before_limit_on_same_bar() -> None:
+    b, log = mk(held={"AAAUSDT": 1.0})
+    take = order("tp", Side.SELL, typ=OrderType.LIMIT, limit=105.0)
+    stop = order("sl", Side.SELL, typ=OrderType.STOP, stop=95.0)
+    b.submit([take, stop])  # the stop is submitted after the limit
+    fills = b.process(Step(_t(1), {"AAAUSDT": bar("AAAUSDT", 1, 100, 106, 94, 100)}, []))
+    assert [f.order_id for f in fills] == ["sl"]
+    assert fills[0].price == pytest.approx(94.905, abs=1e-9)  # 95 less 10 bps
+    assert _statuses(log)[-1] == (
+        "tp",
+        _t(1),
+        OrderStatus.REJECTED,
+        "insufficient_holdings_at_fill",
+    )
+
+
+def test_stops_first_keeps_other_order() -> None:
+    from bt.execution.broker_sim import _stops_first  # pyright: ignore[reportPrivateUsage]
+
+    lm = order("lm", Side.SELL, typ=OrderType.LIMIT, limit=105.0)
+    mk_ = order("mk", Side.SELL)
+    s1 = order("s1", Side.SELL, typ=OrderType.STOP, stop=95.0)
+    other = order("ob", Side.BUY, typ=OrderType.STOP, stop=95.0, sym="BBBUSDT")
+    s2 = order("s2", Side.SELL, typ=OrderType.STOP, stop=90.0)
+    got = [o.id for o in _stops_first([lm, mk_, other, s1, s2])]
+    assert got == ["s1", "s2", "lm", "mk", "ob"]
+    assert [o.id for o in _stops_first([s1, lm, s2])] == ["s1", "s2", "lm"]

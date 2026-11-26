@@ -76,6 +76,10 @@ def test_stress(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     bad = runner.invoke(app, ["stress", "latest", "--scenario", "nope", *common(tmp_path)])
     assert bad.exit_code == 2
+    # a wall-clock name is known but does not apply to 1d bars: a usage error, not "unknown"
+    wall = runner.invoke(app, ["stress", "latest", "--scenario", "delay_1h", *common(tmp_path)])
+    assert wall.exit_code == 2
+    assert "shorter than its delay" in wall.output
 
 
 def two_source_catalog(tmp: Path) -> Path:

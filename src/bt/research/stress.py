@@ -1,8 +1,9 @@
 """Named stress scenarios and their re-runs."""
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -12,6 +13,7 @@ from pydantic import JsonValue
 from bt.analytics.metrics import CurveStats, curve_stats
 from bt.core.errors import ConfigError, InvariantError
 from bt.data.catalog import Catalog, resolve_source
+from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.backtest import (
     _derived_volume_note,  # pyright: ignore[reportPrivateUsage]
 )
@@ -49,6 +51,8 @@ SCENARIOS: Final[tuple[StressScenario, ...]] = (
     StressScenario("volume_slippage", volume_slippage=True),
     StressScenario("taker_limit_fills", taker_only=True),
 )
+# Delays in wall-clock time; turned into extra_delay_bars for runs whose bars are shorter.
+WALL_CLOCK_SCENARIOS: Final[tuple[tuple[str, timedelta], ...]] = (("delay_1h", timedelta(hours=1)),)
 GATE_SCENARIO: Final = "fees_slippage_2x"
 GATE_SCENARIOS: Final[tuple[str, ...]] = tuple(
     s.name for s in SCENARIOS if s.name != "taker_limit_fills"
@@ -88,6 +92,31 @@ class StressedCurve:
     n_runs: int
     n_liquidated: int
     n_killed: int
+
+
+def wall_clock_scenarios(timeframe: Timeframe) -> tuple[StressScenario, ...]:
+    """Wall-clock delay scenarios for a timeframe, only where bar delta < duration.
+
+    extra_delay_bars = ceil(duration / delta): 12 at 5m, 60 at 1m, 2 at 30m. At 1h and above
+    the delay would equal delay_1bar or more, so nothing is added."""
+    delta = TIMEFRAME_DELTA[timeframe]
+    return tuple(
+        StressScenario(name, extra_delay_bars=math.ceil(duration / delta))
+        for name, duration in WALL_CLOCK_SCENARIOS
+        if delta < duration
+    )
+
+
+def resolve_scenario(name: str, timeframe: Timeframe) -> StressScenario:
+    """Like get_scenario, but also knows the wall-clock scenarios that apply at `timeframe`."""
+    for s in wall_clock_scenarios(timeframe):
+        if s.name == name:
+            return s
+    if name in {n for n, _ in WALL_CLOCK_SCENARIOS}:
+        raise ConfigError(
+            f"scenario {name!r} needs bars shorter than its delay; not at {timeframe}"
+        )
+    return get_scenario(name)
 
 
 def get_scenario(name: str) -> StressScenario:
@@ -136,6 +165,8 @@ def run_stress(
         config.run.start, config.run.end, access, splits=Splits.from_config(config)
     )
     check_slice_coverage(config, access, data_dir)
+    if tuple(scenarios) == SCENARIOS:  # the default set also gets the wall-clock delays
+        scenarios = (*SCENARIOS, *wall_clock_scenarios(config.run.timeframe))
     _check_names(scenarios)
     check_budget(len(scenarios) + 1, max_runs)
     base = resolve_config(config)

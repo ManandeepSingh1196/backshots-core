@@ -326,3 +326,13 @@ def test_regimes_after_validation_end_refused_before_data(tmp_path: Path) -> Non
             research_dir=tmp_path,
         )
     assert not any(tmp_path.iterdir())
+
+
+def test_daily_returns_one_per_utc_day_at_1h() -> None:
+    ts = [dt.datetime(2024, 1, 1, tzinfo=dt.UTC) + dt.timedelta(hours=i) for i in range(72)]
+    eq = [100.0 + (i % 5) for i in range(72)]
+    r = gr._daily_returns(ts, eq, "1h")  # pyright: ignore[reportPrivateUsage]
+    assert len(r) == 3
+    assert r[0] == pytest.approx(eq[23] / eq[0] - 1.0, abs=1e-12)
+    assert r[1] == pytest.approx(eq[47] / eq[23] - 1.0, abs=1e-12)
+    assert r[2] == pytest.approx(eq[71] / eq[47] - 1.0, abs=1e-12)

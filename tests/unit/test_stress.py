@@ -1,5 +1,6 @@
 """Stress scenario table and run_stress argument checks (ticket T060)."""
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -104,3 +105,49 @@ def test_stress_folds_rejects_late_window_before_any_job(
     with pytest.raises(DataSplitError):
         stress_folds([ok, late], [BASELINE], data_dir=tmp_path)
     assert calls == []
+
+
+def test_wall_clock_scenarios_by_timeframe() -> None:
+    from bt.research.stress import WALL_CLOCK_SCENARIOS, wall_clock_scenarios
+
+    assert (("delay_1h", timedelta(hours=1)),) == WALL_CLOCK_SCENARIOS
+    assert [(s.name, s.extra_delay_bars) for s in wall_clock_scenarios("5m")] == [("delay_1h", 12)]
+    assert [s.extra_delay_bars for s in wall_clock_scenarios("1m")] == [60]
+    assert [s.extra_delay_bars for s in wall_clock_scenarios("30m")] == [2]
+    for tf in ("1h", "4h", "1d"):
+        assert wall_clock_scenarios(tf) == ()
+
+
+def test_run_stress_budget_counts_wall_clock_scenario(tmp_path: Path) -> None:
+    n_default = len(SCENARIOS) + 1
+    # 7 runs fit on 1d (budget passes, then the empty data dir fails), but not on 5m (+ delay_1h)
+    with pytest.raises(ConfigError, match=r"budget|runs|max"):
+        run_stress(
+            cfg("run.timeframe=5m"),
+            data_dir=tmp_path / "x",
+            research_dir=tmp_path / "o",
+            max_runs=n_default,
+        )
+    assert not (tmp_path / "o").exists()
+
+
+def test_resolve_scenario_knows_wall_clock_names() -> None:
+    from bt.research.stress import resolve_scenario
+
+    assert resolve_scenario("delay_1h", "5m").extra_delay_bars == 12
+    assert resolve_scenario("fees_2x", "5m") == get_scenario("fees_2x")
+    with pytest.raises(ConfigError):
+        resolve_scenario("delay_1h", "1d")
+    with pytest.raises(ConfigError):
+        resolve_scenario("nope", "5m")
+
+
+def test_copy_of_default_set_still_gets_wall_clock(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"budget|runs|max"):
+        run_stress(
+            cfg("run.timeframe=5m"),
+            scenarios=list(SCENARIOS),
+            data_dir=tmp_path / "x",
+            research_dir=tmp_path / "o",
+            max_runs=len(SCENARIOS) + 1,
+        )

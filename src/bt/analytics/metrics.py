@@ -6,7 +6,7 @@ Everything here is pure: no clock, no I/O, no global state.
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from itertools import pairwise
 from typing import Final
 
@@ -41,6 +41,7 @@ BENCHMARK_KEYS: Final[tuple[str, ...]] = (
 _ZERO_SPREAD_REL_TOL: Final = 1e-12
 _NAN: Final = float("nan")
 _DAY: Final = timedelta(days=1)
+_MICROSECOND: Final = timedelta(microseconds=1)
 _DAYS_PER_YEAR: Final = 365.0
 _TIMEFRAME_DAYS: Final[Mapping[Timeframe, float]] = {
     tf: delta / timedelta(days=1) for tf, delta in TIMEFRAME_DELTA.items()
@@ -96,6 +97,18 @@ def _validate(
     return stamps, values
 
 
+def daily_points(ts: Sequence[datetime], timeframe: Timeframe) -> list[int]:
+    """Row indices of the daily sample: row 0 plus the last row of each UTC closing day.
+
+    A bar's day is the UTC date of its close (ts + delta - 1 microsecond). On 1d bars every
+    index is kept."""
+    delta = TIMEFRAME_DELTA[timeframe]
+    last: dict[date, int] = {}
+    for i, t in enumerate(ts):
+        last[(ensure_utc(t, "daily_points ts") + delta - _MICROSECOND).date()] = i
+    return sorted({0, *last.values()}) if len(ts) else []
+
+
 def _returns(e: Sequence[float]) -> list[float]:
     out: list[float] = []
     for prev, cur in pairwise(e):
@@ -138,7 +151,7 @@ def curve_stats(
 ) -> CurveStats:
     """Compute CurveStats for one curve; raises InvariantError on malformed input."""
     stamps, e = _validate(ts, equity)
-    p = float(PERIODS_PER_YEAR[timeframe])
+    p = float(PERIODS_PER_YEAR["1d"])  # Sharpe, vol and Sortino are on daily returns
     years = (len(e) - 1) * _TIMEFRAME_DAYS[timeframe] / _DAYS_PER_YEAR
     total_return = e[-1] / e[0] - 1.0
     if years == 0:
@@ -148,7 +161,7 @@ def curve_stats(
     else:
         cagr = (e[-1] / e[0]) ** (1.0 / years) - 1.0
 
-    r = _returns(e)
+    r = _returns([e[i] for i in daily_points(stamps, timeframe)])
     vol = sharpe = sortino = _NAN
     if len(r) >= 2:
         sd = _std(r)

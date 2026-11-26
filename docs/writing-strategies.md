@@ -138,6 +138,15 @@ Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSD
 
 `engine.signal_delay_bars = 1` sends each decision one bar late. It's a quick way to see how much your edge depends on reacting instantly. The `delay_1bar` stress scenario does the same thing to a run that's already finished.
 
+## Intraday bars
+
+On 1h and shorter timeframes a few things work differently from daily bars.
+
+- **Stop before take-profit.** If one bar reaches both a protective stop and a take-profit limit on the same holding, the stop fills and the take-profit is rejected with `insufficient_holdings_at_fill`. Inside a bar there's no way to know which was hit first, so the engine assumes the worse one.
+- **Order lifetime is counted in bars.** `engine.order_ttl_bars` is a number of bars, so the same value is five minutes of waiting at 5m and five days at 1d. Scale it when you change timeframe.
+- **Slippage.** A fixed bps number that is reasonable for daily bars is usually too kind on short bars. Use the `SqrtImpact` slippage model for 1h and below, and look at the `volume_slippage` stress scenario, which reruns the backtest with volume-based slippage.
+- **Wall-clock delay.** `delay_1bar` is only 5 minutes on 5m bars. For runs whose bars are shorter than an hour, stress also adds `delay_1h`, which delays decisions by `ceil(1h / bar length)` bars (12 at 5m, 60 at 1m). It is not added at 1h and above, where it would equal or be covered by `delay_1bar`.
+
 ## Logging
 
 `ctx.log("reason", symbol=sym, z=1.7)` adds a row to the run's `messages.parquet`, stamped with the bar's time. Values have to be numbers, strings, bools or None. Logging why you skipped something costs nothing and saves a lot of guesswork later.

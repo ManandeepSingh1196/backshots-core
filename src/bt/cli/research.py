@@ -31,7 +31,7 @@ from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import MAX_RUNS, ParamGrid, check_budget, load_grid
 from bt.research.report import render_gate, render_stress, render_sweep, render_walkforward
 from bt.research.splits import ResearchAccess
-from bt.research.stress import SCENARIOS, get_scenario, run_stress
+from bt.research.stress import SCENARIOS, resolve_scenario, run_stress
 from bt.research.sweep import run_sweep
 from bt.research.walkforward import run_walkforward
 from bt.runs.config import (
@@ -215,9 +215,10 @@ def stress_cmd(
 
     def command() -> tuple[str, Path | None]:
         _check_workers(workers)
-        chosen = tuple(get_scenario(n) for n in scenario) if scenario else SCENARIOS
         stored = read_run(resolve_run_ref(runs_dir, run)).config
         cfg = with_strategies(_override(stored, set_values), strategies)
+        tf = cfg.run.timeframe
+        chosen = tuple(resolve_scenario(n, tf) for n in scenario) if scenario else SCENARIOS
         try:
             result = run_stress(
                 cfg,

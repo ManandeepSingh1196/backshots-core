@@ -20,13 +20,15 @@ strategy = "ma_cross"          # required, the name a bot registered under
 start = 2022-01-01             # required, first day (inclusive)
 end = 2023-12-31               # required, last day (inclusive)
 strategies = []                # where to load bots from: folders, .py files or module names
-timeframe = "1d"               # "1d" or "4h"
+timeframe = "1d"               # "1d", "4h", "1h", "30m", "15m", "5m" or "1m"
 initial_equity = 10000         # starting cash, in the quote currency (USDT)
 report_currency = "USDT"       # currency used for amounts in the report
 report_fx = 1.0                # report currency per 1 USDT, fixed for the run
 close_at_end = true            # sell everything on the last bar so the results are realised
 seed = 7                       # seed for anything random
 ```
+
+Sharpe, volatility and Sortino are computed on daily returns whatever the timeframe (the equity curve is sampled once per UTC day, annualised with 365), so a 1h run and a 1d run compare directly. Total return, CAGR, drawdown and Calmar use every bar. The BTC benchmark is built from bars at the run's own timeframe and its correlation is also measured on daily returns.
 
 `report_currency` and `report_fx` only change how the report is shown. Internally everything stays in USDT. For a report in rupees, set `report_currency = "INR"` and `report_fx` to the rate you want to use.
 

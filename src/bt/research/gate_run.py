@@ -11,8 +11,9 @@ import polars as pl
 from pydantic import JsonValue
 
 from bt.analytics.benchmark import benchmark_metrics
-from bt.analytics.metrics import PERIODS_PER_YEAR
+from bt.analytics.metrics import PERIODS_PER_YEAR, daily_points
 from bt.core.errors import ConfigError, ResearchError
+from bt.data.validate import Timeframe
 from bt.research.curves import RegimeRow, regime_table
 from bt.research.deflated import DeflatedSharpe, deflated_sharpe
 from bt.research.gate import (
@@ -127,8 +128,10 @@ def _score(r: SimResult, key: str) -> float:
     return float(r.metrics.get(key, math.nan))
 
 
-def _returns(equity: Sequence[float]) -> list[float]:
-    return [b / a - 1.0 if a > 0.0 else 0.0 for a, b in itertools.pairwise(equity)]
+def _daily_returns(ts: Sequence[datetime], equity: Sequence[float], tf: Timeframe) -> list[float]:
+    """Simple returns between the daily points of the curve (one per UTC closing day)."""
+    daily = [equity[i] for i in daily_points(ts, tf)]
+    return [b / a - 1.0 if a > 0.0 else 0.0 for a, b in itertools.pairwise(daily)]
 
 
 def _json_float(v: float) -> JsonValue:
@@ -290,7 +293,10 @@ def run_gate(
     # step 8: deflated Sharpe of the fixed config, after-tax
     n_trials = prior_trials + grid.size
     dsr = deflated_sharpe(
-        _returns(fixed.equity_after_tax), post_scores, n_trials, PERIODS_PER_YEAR[tf]
+        _daily_returns(fixed.ts, fixed.equity_after_tax, tf),
+        post_scores,
+        n_trials,
+        PERIODS_PER_YEAR["1d"],
     )
 
     # step 9: evidence over every sim, evaluate, write

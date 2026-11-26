@@ -15,6 +15,7 @@ from bt.analytics.metrics import (
     _trade_stats,  # pyright: ignore[reportPrivateUsage]
     compute_metrics,
     curve_stats,
+    daily_points,
     drawdown_series,
     tax_by_fiscal_year,
     yearly_returns,
@@ -104,7 +105,27 @@ def test_cagr_years_value() -> None:
 def test_4h_sharpe() -> None:
     e = [100.0, 110.0, 99.0, 108.9, 119.79]
     s = curve_stats(days(5, timedelta(hours=4)), e, "4h")
-    assert s.sharpe == pytest.approx(0.5 * math.sqrt(2190), rel=1e-9)
+    # all 5 rows fall on one UTC day, so there is a single daily return: Sharpe is undefined
+    assert math.isnan(s.sharpe)
+
+
+def test_daily_points() -> None:
+    assert daily_points(days(18, timedelta(hours=4)), "4h") == [0, 5, 11, 17]
+    assert daily_points(days(5), "1d") == [0, 1, 2, 3, 4]
+
+
+def test_daily_points_close_day_not_open_day() -> None:
+    # a bar belongs to the UTC day it closes in: 20:00 closes at 23:59:59.999999, same day
+    ts = days(8, timedelta(hours=4))
+    assert daily_points(ts, "4h") == [0, 5, 7]
+
+
+def test_4h_sharpe_on_daily_returns() -> None:
+    e = [105.0] * 18
+    e[0], e[5], e[11], e[17] = 100.0, 110.0, 99.0, 108.9
+    s = curve_stats(days(18, timedelta(hours=4)), e, "4h")
+    assert s.sharpe == pytest.approx(math.sqrt(365 / 12), rel=1e-9)
+    assert s.vol_annual == pytest.approx(math.sqrt(365 / 75), rel=1e-9)
 
 
 def test_flat_curve() -> None:
