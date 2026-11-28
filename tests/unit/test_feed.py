@@ -855,3 +855,27 @@ def test_open_interest_on_spot_symbol_is_data_error_and_not_noted(tmp_path: Path
     with pytest.raises(DataError, match="not a perp"):
         feed.open_interest("AAAUSDT", D(3), 1)
     assert feed.missing_open_interest() == ()
+
+
+def _bad_row(df: pl.DataFrame, row: int, col: str, value: float) -> pl.DataFrame:
+    vals = df[col].to_list()
+    vals[row] = value
+    return df.with_columns(pl.Series(col, vals, dtype=pl.Float64))
+
+
+@pytest.mark.parametrize(
+    ("col", "value"), [("close", float("nan")), ("low", 1000.0), ("volume", -1.0)]
+)
+@pytest.mark.parametrize(("row", "day"), [(0, 1), (3, 4)])  # a warmup row and a window row
+def test_bad_bar_fails_at_construction(
+    tmp_path: Path, col: str, value: float, row: int, day: int
+) -> None:
+    c = Catalog(tmp_path)
+    put(c, "spot", "AAAUSDT", klines(100.0, range(1, 7)))
+    # write_klines validates, so corrupt the file behind the catalog's back
+    bad = _bad_row(klines(100.0, range(1, 7)), row, col, value)
+    bad.write_parquet(c.klines_path("spot", "1d", "AAAUSDT"))
+    with pytest.raises(
+        DataError, match=rf"bad bar for AAAUSDT at 2024-01-0{day}T00:00:00\+00:00: "
+    ):
+        ParquetFeed(c, [AAA], "1d", D(3), D(7), warmup_bars=2)

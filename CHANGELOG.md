@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Lower memory on large intraday runs. The feed built every `Bar` and `Step` of the window up front (about 9 million bar objects for 260 perps on 1h bars, 2020-02 to 2023-12); it now keeps only the columnar price arrays and builds each step as the engine reaches it. `scripts/bench_memory.py` (synthetic catalog, daily rebalance of 20 positions): peak RSS 3.52 GB to 1.18 GB, runtime 117 s to 94 s. With `costs.tax.model=india_vda` (two passes) it peaks at 1.10 GB. Run files are byte-identical, and a failing bar still fails when the feed is built. A finished run no longer keeps its feeds alive.
+
 ## 0.2.0
 
 This release adds intraday bars, tax on perps, mixed books and a few smaller additions.
