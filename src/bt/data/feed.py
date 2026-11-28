@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Protocol
 
@@ -15,6 +15,9 @@ from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
 from bt.data.catalog import Catalog
 from bt.data.validate import METRICS_INTERVAL, TIMEFRAME_DELTA, Timeframe
 from bt.strategy.context import HistoryView, OpenInterestView, ValidatedHistory
+
+_BAR_COLS = ("open", "high", "low", "close", "volume", "quote_volume")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class DataFeed(Protocol):
@@ -103,7 +106,7 @@ class _History(ValidatedHistory):
 class _Series:
     """One symbol's kept bars as read-only numpy columns (window plus warmup)."""
 
-    __slots__ = ("close", "high", "low", "open", "ts", "volume")
+    __slots__ = ("close", "high", "low", "open", "quote_volume", "ts", "volume")
 
     def __init__(self, df: pl.DataFrame) -> None:
         self.ts = df["ts"].dt.epoch("us").to_numpy().astype("datetime64[us]")
@@ -112,14 +115,16 @@ class _Series:
         self.low = df["low"].to_numpy().astype(np.float64)
         self.close = df["close"].to_numpy().astype(np.float64)
         self.volume = df["volume"].to_numpy().astype(np.float64)
+        self.quote_volume = df["quote_volume"].to_numpy().astype(np.float64)
         n = len(self.ts)
         if np.isnat(self.ts).any() or (
             n > 1 and not bool((np.diff(self.ts) > np.timedelta64(0, "us")).all())
         ):
             raise DataError("kline ts must be strictly increasing and free of NaT")
-        if not all(len(a) == n for a in (self.open, self.high, self.low, self.close, self.volume)):
+        cols = (self.open, self.high, self.low, self.close, self.volume, self.quote_volume)
+        if not all(len(a) == n for a in cols):
             raise DataError("kline columns have unequal lengths")
-        for a in (self.ts, self.open, self.high, self.low, self.close, self.volume):
+        for a in (self.ts, *cols):
             a.flags.writeable = False
 
 
@@ -175,7 +180,7 @@ class ParquetFeed:
         self._funding: dict[str, tuple[FundingEvent, ...]] = {}
         self._funding_ts: dict[str, np.ndarray] = {}
         raw_funding: dict[str, tuple[FundingEvent, ...]] = {}
-        window_bars: dict[str, dict[datetime, Bar]] = {}
+        n_warm: dict[str, int] = {}  # rows of the series before the window start
         for inst in self._instruments:
             df = catalog.read_klines(
                 inst.kind.value,
@@ -185,9 +190,10 @@ class ParquetFeed:
                 end=end,
                 warmup_bars=warmup_bars,
             )
-            kept, window = self._load_bars(inst, df, start, end, warmup_bars)
+            kept, n_warm[inst.symbol] = self._load_bars(inst, df, start, end, warmup_bars)
+            del df
             self._series[inst.symbol] = _Series(kept)
-            window_bars[inst.symbol] = window
+            del kept
             raw_funding[inst.symbol] = self._load_funding(catalog, inst, end)
 
         # Signals: loaded like traded symbols but kept out of window_bars, so they never make a
@@ -202,7 +208,9 @@ class ParquetFeed:
                 warmup_bars=warmup_bars,
             )
             kept, _ = self._load_bars(inst, df, start, end, warmup_bars)
+            del df
             self._series[inst.symbol] = _Series(kept)
+            del kept
             raw_funding[inst.symbol] = self._load_funding(catalog, inst, end)
         self._samples: dict[str, _Samples] = {}
         self._oi_missing: set[str] = set()
@@ -217,11 +225,16 @@ class ParquetFeed:
                     catalog.read_metrics(inst.venue_symbol), start, end
                 )
 
-        step_ts = sorted({ts for bars in window_bars.values() for ts in bars})
-        for sym, bars in window_bars.items():
-            if not bars:
+        # Step grid: the union of every traded symbol's window timestamps, as int64 microseconds.
+        window_us = {sym: self._window_us(sym, k) for sym, k in n_warm.items()}
+        for sym, us in window_us.items():
+            if us.shape[0] == 0:
                 raise DataError(f"{sym} has no bars in [{start.isoformat()}, {end.isoformat()})")
-        self._last_bar = {sym: max(bars) for sym, bars in window_bars.items()}
+        grid = np.unique(np.concatenate(list(window_us.values())))
+        step_ts = [_EPOCH + timedelta(microseconds=int(u)) for u in grid]
+        self._last_bar = {
+            sym: _EPOCH + timedelta(microseconds=int(us[-1])) for sym, us in window_us.items()
+        }
 
         # Events after the last step but within one bar are trailing: they never reach
         # funding_history() (L = last step ts); later ones are dropped.
@@ -230,7 +243,7 @@ class ParquetFeed:
         trailing: list[FundingEvent] = []
         for sym, events in raw_funding.items():
             kept = tuple(ev for ev in events if ev.ts <= last)
-            if sym in window_bars:  # a signal's funding is never settled
+            if sym in window_us:  # a signal's funding is never settled
                 trailing.extend(ev for ev in events if last < ev.ts <= horizon)
             self._funding[sym] = kept
             self._funding_ts[sym] = np.array(
@@ -238,7 +251,9 @@ class ParquetFeed:
             )
         self._trailing = tuple(sorted(trailing, key=lambda e: (e.ts, e.symbol)))
         self._delta = TIMEFRAME_DELTA[timeframe]
-        self._steps = self._build_steps(step_ts, window_bars, start)
+        self._step_ts = step_ts
+        self._chunks = self._funding_chunks(step_ts, window_us, start)
+        self._bar_rows = self._row_index(grid, window_us, n_warm)
         self._next_ts: datetime | None = step_ts[0]  # None means +infinity (exhausted)
         self._last_delivered: datetime | None = None
         self._consumed = False
@@ -253,32 +268,35 @@ class ParquetFeed:
     @staticmethod
     def _load_bars(
         inst: Instrument, df: pl.DataFrame, start: datetime, end: datetime, warmup: int
-    ) -> tuple[pl.DataFrame, dict[datetime, Bar]]:
+    ) -> tuple[pl.DataFrame, int]:
+        """The kept rows (warmup plus window, none at or after end) and the warmup row count.
+
+        Every kept row is checked as a Bar would be, here, so a bad row fails at construction;
+        Bars themselves are built lazily, one step at a time, by _step_at."""
         ts_list = [ensure_utc(t, "kline ts") for t in df["ts"].to_list()]
         hi = bisect_left(ts_list, end)  # rows at or after end are dropped here
         lo = bisect_left(ts_list, start)
         first = max(0, lo - warmup)
         kept = df.slice(first, hi - first)
-        window: dict[datetime, Bar] = {}
-        rows = zip(
-            ts_list[first:hi],
-            df["open"][first:hi].to_list(),
-            df["high"][first:hi].to_list(),
-            df["low"][first:hi].to_list(),
-            df["close"][first:hi].to_list(),
-            df["volume"][first:hi].to_list(),
-            df["quote_volume"][first:hi].to_list(),
-            strict=True,
-        )
-        symbol = inst.symbol
-        for ts, o, h, lo_, c, v, qv in rows:
-            try:
-                bar = Bar(symbol, ts, o, h, lo_, c, v, qv)
+        cols = [kept[c].to_numpy().astype(np.float64) for c in _BAR_COLS]
+        o, h, low, c, v, qv = cols
+        with np.errstate(invalid="ignore"):
+            ok = (
+                np.isfinite(o) & np.isfinite(h) & np.isfinite(low) & np.isfinite(c)
+                & np.isfinite(v) & np.isfinite(qv)
+                & (low > 0) & (low <= np.minimum(o, c)) & (h >= np.maximum(o, c))
+                & (v >= 0) & (qv >= 0)
+            )  # fmt: skip
+        bad = np.flatnonzero(~ok)
+        if bad.shape[0]:
+            k = int(bad[0])
+            ts = ts_list[first + k]
+            try:  # the Bar constructor words the error
+                Bar(inst.symbol, ts, *(float(col[k]) for col in cols))
             except (InvariantError, TimezoneError) as exc:
-                raise DataError(f"bad bar for {symbol} at {ts.isoformat()}: {exc}") from exc
-            if ts >= start:
-                window[ts] = bar
-        return kept, window
+                raise DataError(f"bad bar for {inst.symbol} at {ts.isoformat()}: {exc}") from exc
+            raise DataError(f"bad bar for {inst.symbol} at {ts.isoformat()}")
+        return kept, lo - first
 
     @staticmethod
     def _load_funding(
@@ -306,28 +324,64 @@ class ParquetFeed:
                 )
         return tuple(events)
 
-    def _build_steps(
-        self, step_ts: list[datetime], window_bars: dict[str, dict[datetime, Bar]], start: datetime
-    ) -> tuple[Step, ...]:
+    def _window_us(self, symbol: str, n_warm: int) -> np.ndarray:
+        """The symbol's window timestamps (rows after the warmup) as int64 microseconds."""
+        return self._series[symbol].ts[n_warm:].astype("int64")
+
+    def _funding_chunks(
+        self, step_ts: list[datetime], window_us: dict[str, np.ndarray], start: datetime
+    ) -> dict[int, tuple[FundingEvent, ...]]:
+        """The funding events each step delivers, by step index; steps with none are absent."""
         all_events = sorted(
-            (ev for sym, evs in self._funding.items() if sym in window_bars for ev in evs),
+            (ev for sym, evs in self._funding.items() if sym in window_us for ev in evs),
             key=lambda e: (e.ts, e.symbol),
         )
-        steps: list[Step] = []
-        symbols = sorted(window_bars)
+        chunks: dict[int, tuple[FundingEvent, ...]] = {}
         cursor = 0
         prev: datetime | None = None
-        for ts in step_ts:
+        for i, ts in enumerate(step_ts):
             chunk: list[FundingEvent] = []
             while cursor < len(all_events) and all_events[cursor].ts <= ts:
                 ev = all_events[cursor]
                 cursor += 1
                 if (ev.ts > prev) if prev is not None else (ev.ts >= start):
                     chunk.append(ev)
-            bars = {s: window_bars[s][ts] for s in symbols if ts in window_bars[s]}
-            steps.append(Step(ts, bars, chunk))
+            if chunk:
+                chunks[i] = tuple(chunk)
             prev = ts
-        return tuple(steps)
+        return chunks
+
+    def _row_index(
+        self, grid: np.ndarray, window_us: dict[str, np.ndarray], n_warm: dict[str, int]
+    ) -> list[tuple[str, np.ndarray]]:
+        """Per traded symbol (sorted): the series row of its bar at each grid step, -1 if none."""
+        out: list[tuple[str, np.ndarray]] = []
+        for sym in sorted(window_us):
+            us = window_us[sym]
+            pos = np.searchsorted(us, grid)
+            safe = np.minimum(pos, us.shape[0] - 1)
+            hit = (pos < us.shape[0]) & (us[safe] == grid)
+            out.append((sym, np.where(hit, safe + n_warm[sym], -1).astype(np.int32)))
+        return out
+
+    def _step_at(self, i: int, ts: datetime) -> Step:
+        """Build step i from the columnar series; only the symbols with a bar at ts appear."""
+        bars: dict[str, Bar] = {}
+        for sym, rows in self._bar_rows:
+            r = int(rows[i])
+            if r >= 0:
+                s = self._series[sym]
+                bars[sym] = Bar(
+                    sym,
+                    ts,
+                    float(s.open[r]),
+                    float(s.high[r]),
+                    float(s.low[r]),
+                    float(s.close[r]),
+                    float(s.volume[r]),
+                    float(s.quote_volume[r]),
+                )
+        return Step(ts, bars, self._chunks.get(i, ()))
 
     def instruments(self) -> Sequence[Instrument]:
         return self._instruments
@@ -354,10 +408,11 @@ class ParquetFeed:
         return self._iterate()
 
     def _iterate(self) -> Iterator[Step]:
-        for i, step in enumerate(self._steps):
-            self._next_ts = self._steps[i + 1].ts if i + 1 < len(self._steps) else None
-            self._last_delivered = step.ts
-            yield step
+        step_ts = self._step_ts
+        for i, ts in enumerate(step_ts):
+            self._next_ts = step_ts[i + 1] if i + 1 < len(step_ts) else None
+            self._last_delivered = ts
+            yield self._step_at(i, ts)
         self._consumed = True
 
     def trailing_funding(self) -> Sequence[FundingEvent]:
