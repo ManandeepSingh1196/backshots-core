@@ -295,6 +295,8 @@ class ParquetFeed:
                 Bar(inst.symbol, ts, *(float(col[k]) for col in cols))
             except (InvariantError, TimezoneError) as exc:
                 raise DataError(f"bad bar for {inst.symbol} at {ts.isoformat()}: {exc}") from exc
+            # Unreachable while the mask above mirrors every rule of Bar.__post_init__; if Bar
+            # gains or changes a rule, update the mask too.
             raise DataError(f"bad bar for {inst.symbol} at {ts.isoformat()}")
         return kept, lo - first
 
