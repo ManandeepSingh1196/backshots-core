@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+Faster, leaner runs. Results are byte-identical to 0.2.0, and run hashes are unchanged.
 
 ### Changed
 
