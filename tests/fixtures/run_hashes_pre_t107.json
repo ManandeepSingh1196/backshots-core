@@ -1,0 +1,18 @@
+{
+  "india_vda": {
+    "config.toml": "74c8ee8293761a0cf0a88a3e3277c1bd2ea666ab7f8d395ea17b75138df33789",
+    "equity.parquet": "b4a5114957be02347ba19c4ab4b29987e5700494597df7676bf0e919dae865f9",
+    "messages.parquet": "28bf57bd986e1b48dae64c7319461698ecf56fe5886dc4c09140e83fca62edfa",
+    "metrics.json": "9cbec4b49c43a070560cfa93ef6d7b60ee1016af72c9619f984ad7e754804af6",
+    "orders.parquet": "f5788d1f334dcc4292c3c46672132ac2bffadb62b4c5a2708a71419f608f5883",
+    "trades.parquet": "8320cc745d4e2247f418b29539fbfc86a4173703eee8e0455b3c22c99a3f7878"
+  },
+  "none": {
+    "config.toml": "1e2a5b72382407f6cd401381a96f27299413df3c8bc4e4d727cc3d75e5f13d2e",
+    "equity.parquet": "10bffe649528aea61e463f9b2acd3d05bc0c60320a618b1d74623d8796514a44",
+    "messages.parquet": "2e5e46b42826295c217be28ebb4d20495034ae3f8258ef32a57e96fd666a71d7",
+    "metrics.json": "070e17e988c829fa7c363f9c5a25c93604726b172eb1dc23763c68e6ec16e7c0",
+    "orders.parquet": "013ad5bcfe3bb9641a6c13d72f9c6427b82459d937127093f0cb9c7ade0e14ba",
+    "trades.parquet": "cfaf7a249626e4168aa98cea77b00b155337cc72252cbd481b21c74bc73c906c"
+  }
+}
