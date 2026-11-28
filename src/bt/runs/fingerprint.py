@@ -4,10 +4,12 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 from pydantic import JsonValue
 
 from bt.core.clock import ensure_utc
@@ -15,6 +17,8 @@ from bt.core.errors import DataError, InvariantError
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog, ManifestEntry
 from bt.data.validate import FUNDING_INTERVAL, Market, Timeframe, validate_funding
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def canonical_json(value: JsonValue) -> str:
@@ -150,23 +154,35 @@ def window_coverage(
     if start >= end:
         raise DataError(f"start {start.isoformat()} must be before end {end.isoformat()}")
     insts = _check_instruments(instruments)
-    kept: dict[str, list[datetime]] = {}
+    kept: dict[str, NDArray[np.int64]] = {}
     for inst in insts:
         df = catalog.read_klines(
             inst.kind.value, timeframe, inst.venue_symbol, start=start, end=end
         )
-        kept[inst.symbol] = sorted(ensure_utc(x, "kline ts") for x in df["ts"].to_list())
-    steps = {t for ts in kept.values() for t in ts}
-    return tuple(
-        SymbolCoverage(
-            symbol=sym,
-            bars=len(ts),
-            missing=sum(1 for t in steps if ts and ts[0] <= t <= ts[-1]) - len(ts),
-            first_ts=ts[0] if ts else None,
-            last_ts=ts[-1] if ts else None,
-        )
-        for sym, ts in sorted(kept.items())
-    )
+        kept[inst.symbol] = np.sort(_epoch_us(df["ts"]))
+    steps = np.unique(np.concatenate(list(kept.values())))
+    out: list[SymbolCoverage] = []
+    for sym, us in sorted(kept.items()):
+        n = int(us.shape[0])
+        if n:
+            u0, u1 = int(us[0]), int(us[-1])
+            lo = int(np.searchsorted(steps, u0, side="left"))
+            hi = int(np.searchsorted(steps, u1, side="right"))
+            first = _EPOCH + timedelta(microseconds=u0)
+            last = _EPOCH + timedelta(microseconds=u1)
+            out.append(SymbolCoverage(sym, n, hi - lo - n, first, last))
+        else:
+            out.append(SymbolCoverage(sym, 0, 0, None, None))
+    return tuple(out)
+
+
+def _epoch_us(ts: pl.Series) -> NDArray[np.int64]:
+    """UTC timestamps as int64 microseconds; a naive column raises TimezoneError like ensure_utc."""
+    dtype = ts.dtype
+    if not isinstance(dtype, pl.Datetime) or dtype.time_zone != "UTC" or ts.null_count():
+        for t in ts.to_list():  # slow path: raises on the first null, naive or non-UTC value
+            ensure_utc(t, "kline ts")
+    return ts.dt.epoch("us").to_numpy().astype(np.int64)
 
 
 def _funding_gap_count(df: pl.DataFrame, start: datetime, end: datetime) -> int:
@@ -175,13 +191,14 @@ def _funding_gap_count(df: pl.DataFrame, start: datetime, end: datetime) -> int:
     window = df.with_columns(ts.alias("ts")).filter((pl.col("ts") >= start) & (pl.col("ts") < end))
     if window.height == 0:
         return (end - start) // FUNDING_INTERVAL
-    events = [ensure_utc(t, "funding ts") for t in window["ts"].to_list()]
+    first = ensure_utc(window["ts"][0], "funding ts")
+    last = ensure_utc(window["ts"][-1], "funding ts")
     report = validate_funding(window, "funding")
     if report.errors:
         raise DataError("funding data invalid: " + "; ".join(report.errors))
     inner = sum(g.missing for g in report.gaps)
-    head = (events[0] - start) // FUNDING_INTERVAL
-    tail = max((end - events[-1]) // FUNDING_INTERVAL - 1, 0)
+    head = (first - start) // FUNDING_INTERVAL
+    tail = max((end - last) // FUNDING_INTERVAL - 1, 0)
     return inner + head + tail
 
 

@@ -147,21 +147,61 @@ class Bar:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "Bar.ts"))
-        _finite(
-            "Bar",
-            open=self.open,
-            high=self.high,
-            low=self.low,
-            close=self.close,
-            volume=self.volume,
-            quote_volume=self.quote_volume,
-        )
+        # Cheap gate: the sum of six finite floats is finite unless it overflows, and overflow
+        # only costs the slow path below, which names the offending field.
+        if not math.isfinite(
+            self.open + self.high + self.low + self.close + self.volume + self.quote_volume
+        ):
+            _finite(
+                "Bar",
+                open=self.open,
+                high=self.high,
+                low=self.low,
+                close=self.close,
+                volume=self.volume,
+                quote_volume=self.quote_volume,
+            )
+        # Fast path first; the message (with its isoformat) is built only when a rule fails.
+        if (
+            self.low > 0
+            and self.low <= min(self.open, self.close)
+            and self.high >= max(self.open, self.close)
+            and self.volume >= 0
+            and self.quote_volume >= 0
+        ):
+            return
         ctx = f"Bar {self.symbol} @ {self.ts.isoformat()}"
         _require(self.low > 0, f"{ctx}: low must be > 0")
         _require(self.low <= min(self.open, self.close), f"{ctx}: low must be <= open and close")
         _require(self.high >= max(self.open, self.close), f"{ctx}: high must be >= open and close")
         _require(self.volume >= 0, f"{ctx}: volume must be >= 0")
         _require(self.quote_volume >= 0, f"{ctx}: quote_volume must be >= 0")
+
+    @classmethod
+    def _trusted(
+        cls,
+        symbol: str,
+        ts: datetime,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+        quote_volume: float,
+    ) -> "Bar":
+        """Build a Bar without validation. Private: callers must have checked every invariant
+        already (the feed validates whole columns at construction) and pass a UTC ts."""
+        bar = object.__new__(cls)
+        setter = object.__setattr__
+        setter(bar, "symbol", symbol)
+        setter(bar, "ts", ts)
+        setter(bar, "open", open_)
+        setter(bar, "high", high)
+        setter(bar, "low", low)
+        setter(bar, "close", close)
+        setter(bar, "volume", volume)
+        setter(bar, "quote_volume", quote_volume)
+        return bar
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,14 +329,17 @@ class PositionView:
             object.__setattr__(
                 self, "opened_at", ensure_utc(self.opened_at, "PositionView.opened_at")
             )
-        _finite(
-            "PositionView",
-            qty=self.qty,
-            avg_entry=self.avg_entry,
-            market_value=self.market_value,
-            unrealized_pnl=self.unrealized_pnl,
-            posted_margin=self.posted_margin,
-        )
+        if not math.isfinite(
+            self.qty + self.avg_entry + self.market_value + self.unrealized_pnl + self.posted_margin
+        ):  # cheap gate; the slow path names the offending field
+            _finite(
+                "PositionView",
+                qty=self.qty,
+                avg_entry=self.avg_entry,
+                market_value=self.market_value,
+                unrealized_pnl=self.unrealized_pnl,
+                posted_margin=self.posted_margin,
+            )
         _require(self.posted_margin >= 0, "PositionView.posted_margin must be >= 0")
 
 
@@ -320,20 +363,35 @@ class Step:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "Step.ts"))
         object.__setattr__(self, "bars", MappingProxyType(dict(self.bars)))
         object.__setattr__(self, "funding", tuple(self.funding))
+        ts = self.ts
         for key, bar in self.bars.items():
-            _require(
-                key == bar.symbol,
-                f"Step {self.ts.isoformat()}: key {key!r} != bar.symbol {bar.symbol!r}",
-            )
-            _require(
-                bar.ts == self.ts,
-                f"Step {self.ts.isoformat()}: bar {key} has ts {bar.ts.isoformat()} (look-ahead)",
-            )
+            if key != bar.symbol:
+                raise InvariantError(
+                    f"Step {ts.isoformat()}: key {key!r} != bar.symbol {bar.symbol!r}"
+                )
+            if bar.ts != ts:
+                raise InvariantError(
+                    f"Step {ts.isoformat()}: bar {key} has ts {bar.ts.isoformat()} (look-ahead)"
+                )
         for ev in self.funding:
-            _require(
-                ev.ts <= self.ts,
-                f"Step {self.ts.isoformat()}: funding {ev.symbol} at {ev.ts.isoformat()} is later",
-            )
+            if ev.ts > ts:
+                raise InvariantError(
+                    f"Step {ts.isoformat()}: funding {ev.symbol} at {ev.ts.isoformat()} is later"
+                )
+
+    @classmethod
+    def _trusted(
+        cls, ts: datetime, bars: dict[str, Bar], funding: tuple[FundingEvent, ...]
+    ) -> "Step":
+        """Build a Step without validation. Private: the caller guarantees a UTC ts, bars keyed
+        by their symbol and stamped exactly ts, and funding no later than ts; it hands over
+        ownership of `bars`."""
+        step = object.__new__(cls)
+        setter = object.__setattr__
+        setter(step, "ts", ts)
+        setter(step, "bars", MappingProxyType(bars))
+        setter(step, "funding", funding)
+        return step
 
     def __reduce__(
         self,

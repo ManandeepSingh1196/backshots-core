@@ -9,6 +9,8 @@ from bt.core.types import Side
 
 
 def _num(fn: str, name: str, x: object) -> float:
+    if type(x) is float and math.isfinite(x):  # hot path: a plain finite float
+        return x
     if isinstance(x, bool) or type(x).__name__ in ("bool", "bool_"):  # incl. numpy bools
         raise InvariantError(f"{fn}: {name} must be a number, got bool {x!r}")
     if isinstance(x, str) or not isinstance(x, Real):

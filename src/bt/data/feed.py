@@ -373,7 +373,7 @@ class ParquetFeed:
             r = int(rows[i])
             if r >= 0:
                 s = self._series[sym]
-                bars[sym] = Bar(
+                bars[sym] = Bar._trusted(  # pyright: ignore[reportPrivateUsage]
                     sym,
                     ts,
                     float(s.open[r]),
@@ -383,7 +383,7 @@ class ParquetFeed:
                     float(s.volume[r]),
                     float(s.quote_volume[r]),
                 )
-        return Step(ts, bars, self._chunks.get(i, ()))
+        return Step._trusted(ts, bars, self._chunks.get(i, ()))  # pyright: ignore[reportPrivateUsage]
 
     def instruments(self) -> Sequence[Instrument]:
         return self._instruments

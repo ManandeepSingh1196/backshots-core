@@ -10,7 +10,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from bt.core.errors import DataError, InvariantError
+from bt.core.errors import DataError, InvariantError, TimezoneError
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog, ManifestEntry
 from bt.data.feed import ParquetFeed
@@ -380,3 +380,11 @@ def test_signal_metrics_file_changes_the_fingerprint(tmp_path: Path) -> None:
     write(200.0)
     two = data_fingerprint(cat, [sig], "perp", "1d")
     assert two.sha256 not in (none.sha256, one.sha256)
+
+
+def test_epoch_us_rejects_null_ts_in_a_utc_column() -> None:
+    from bt.runs.fingerprint import _epoch_us  # pyright: ignore[reportPrivateUsage]
+
+    ts = pl.Series("ts", [datetime(2024, 1, 1, tzinfo=UTC), None], dtype=pl.Datetime("us", "UTC"))
+    with pytest.raises(TimezoneError):
+        _epoch_us(ts)

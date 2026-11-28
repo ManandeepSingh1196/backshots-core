@@ -171,6 +171,8 @@ class BrokerSim:
         self._last_ts = step.ts
         for sym, bar in step.bars.items():
             self._last_bar[sym] = bar
+        if not self._open:  # nothing can fill or expire
+            return []
         run = self._start_run()
         fills: list[Fill] = []
         done: set[int] = set()
