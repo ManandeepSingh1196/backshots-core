@@ -179,8 +179,8 @@ def window_coverage(
 def _epoch_us(ts: pl.Series) -> NDArray[np.int64]:
     """UTC timestamps as int64 microseconds; a naive column raises TimezoneError like ensure_utc."""
     dtype = ts.dtype
-    if not isinstance(dtype, pl.Datetime) or dtype.time_zone != "UTC":
-        for t in ts.to_list():  # slow path: raises on the first naive or non-UTC value
+    if not isinstance(dtype, pl.Datetime) or dtype.time_zone != "UTC" or ts.null_count():
+        for t in ts.to_list():  # slow path: raises on the first null, naive or non-UTC value
             ensure_utc(t, "kline ts")
     return ts.dt.epoch("us").to_numpy().astype(np.int64)
 
