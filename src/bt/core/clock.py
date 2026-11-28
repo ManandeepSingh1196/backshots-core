@@ -13,6 +13,8 @@ def ensure_utc(ts: datetime, name: str = "ts") -> datetime:
     Raises TimezoneError (message contains `name`) for non-datetimes, naive
     datetimes, and aware datetimes whose offset at that instant is non-zero.
     """
+    if type(ts) is datetime and ts.tzinfo is UTC:  # hot path: already normalised
+        return ts
     if not isinstance(ts, datetime):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TimezoneError(f"{name} must be a datetime, got {type(ts).__name__}")
     if ts.tzinfo is None or ts.utcoffset() is None:

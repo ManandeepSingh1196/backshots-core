@@ -5,6 +5,7 @@
 ### Changed
 
 - Lower memory on large intraday runs. The feed built every `Bar` and `Step` of the window up front (about 9 million bar objects for 260 perps on 1h bars, 2020-02 to 2023-12); it now keeps only the columnar price arrays and builds each step as the engine reaches it. `scripts/bench_memory.py` (synthetic catalog, daily rebalance of 20 positions): peak RSS 3.52 GB to 1.18 GB, runtime 117 s to 94 s. With `costs.tax.model=india_vda` (two passes) it peaks at 1.10 GB. Run files are byte-identical, and a failing bar still fails when the feed is built. A finished run no longer keeps its feeds alive.
+- Less CPU per run. The feed builds each `Bar` and `Step` without re-validating rows it already checked in bulk when it was built (the public `Bar(...)` and `Step(...)` constructors still validate everything), error messages are only built when a check fails, `ensure_utc` and the margin maths have fast paths for plain values, funding-gap and coverage counts run on arrays, flat positions share one view, and a step with no open orders skips the broker's start-of-step snapshot. `scripts/bench_memory.py` (260 perps, 1h): 92.0 s to 35.7 s (61% less), peak RSS 1.06 GB to 0.89 GB, measured back-to-back on the same machine. Run files are byte-identical.
 
 ## 0.2.0
 

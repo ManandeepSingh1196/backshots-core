@@ -103,6 +103,7 @@ class Portfolio:
         self._order: tuple[str, ...] = tuple(sorted(symbols))
         self._pos: dict[str, Position] = {s: Position(s, 0.0, 0.0) for s in self._order}
         self._marks: dict[str, float] = {}
+        self._flat: dict[str, PositionView] = {}  # PositionView is frozen, so flat views are shared
         self._cash = initial_cash
         self._ts: datetime | None = None
         self._last_event_ts: datetime | None = None  # latest accepted fill, mark or liquidation
@@ -165,7 +166,10 @@ class Portfolio:
         if pos is None:
             raise PortfolioError(f"unknown symbol {symbol!r}")
         if pos.qty == 0.0:
-            return PositionView(symbol, 0.0, 0.0, 0.0, 0.0)
+            flat = self._flat.get(symbol)
+            if flat is None:
+                flat = self._flat[symbol] = PositionView(symbol, 0.0, 0.0, 0.0, 0.0)
+            return flat
         mark = self._marks[symbol]
         return PositionView(
             symbol,

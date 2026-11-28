@@ -329,14 +329,17 @@ class PositionView:
             object.__setattr__(
                 self, "opened_at", ensure_utc(self.opened_at, "PositionView.opened_at")
             )
-        _finite(
-            "PositionView",
-            qty=self.qty,
-            avg_entry=self.avg_entry,
-            market_value=self.market_value,
-            unrealized_pnl=self.unrealized_pnl,
-            posted_margin=self.posted_margin,
-        )
+        if not math.isfinite(
+            self.qty + self.avg_entry + self.market_value + self.unrealized_pnl + self.posted_margin
+        ):  # cheap gate; the slow path names the offending field
+            _finite(
+                "PositionView",
+                qty=self.qty,
+                avg_entry=self.avg_entry,
+                market_value=self.market_value,
+                unrealized_pnl=self.unrealized_pnl,
+                posted_margin=self.posted_margin,
+            )
         _require(self.posted_margin >= 0, "PositionView.posted_margin must be >= 0")
 
 
