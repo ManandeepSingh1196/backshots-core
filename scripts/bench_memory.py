@@ -47,7 +47,6 @@ SETS = [
     "universe.kind=perp",
     "costs.slippage.model=fixed_bps",
     "costs.slippage.bps=5",
-    "costs.tax.model=none",
     "engine.perp_leverage=2",
     'engine.max_drawdown_kill="off"',
     "params.n=20",
@@ -152,12 +151,12 @@ def build_catalog(root: Path, n_symbols: int) -> None:
     cat.write_instruments(tuple(insts), INGESTED_AT)
 
 
-def _child(data: Path, runs: Path, n_symbols: int) -> None:
+def _child(data: Path, runs: Path, n_symbols: int, tax: str) -> None:
     from bt.engine.backtest import run_backtest
     from bt.runs.config import load_config
 
     names = ", ".join(f'"S{k:03d}USDT"' for k in range(n_symbols))
-    cfg = load_config(None, [*SETS, f"universe.symbols=[{names}]"])
+    cfg = load_config(None, [*SETS, f"costs.tax.model={tax}", f"universe.symbols=[{names}]"])
     t0 = time.perf_counter()
     res = run_backtest(cfg, data_dir=data, runs_dir=runs)
     print(f"run {res.run_dir.name}: {time.perf_counter() - t0:.1f}s", flush=True)
@@ -166,11 +165,12 @@ def _child(data: Path, runs: Path, n_symbols: int) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbols", type=int, default=260)
+    ap.add_argument("--tax", default="none", help="costs.tax.model; india_vda runs two passes")
     ap.add_argument("--limit-gb", type=float, default=1.5)
     ap.add_argument("--child", nargs=2, type=Path, help=argparse.SUPPRESS)
     ns = ap.parse_args()
     if ns.child:
-        _child(ns.child[0], ns.child[1], ns.symbols)
+        _child(ns.child[0], ns.child[1], ns.symbols, ns.tax)
         return
     tmp = Path(tempfile.mkdtemp(prefix="bt_bench_memory_"))
     try:
@@ -185,6 +185,8 @@ def main() -> None:
             str(tmp / "runs"),
             "--symbols",
             str(ns.symbols),
+            "--tax",
+            ns.tax,
         ]
         t0 = time.perf_counter()
         subprocess.run(cmd, check=True)

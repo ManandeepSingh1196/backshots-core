@@ -392,13 +392,14 @@ def run_backtest(
     started_at = _utcnow()
     run_id = next_run_id(runs_dir, started_at, cfg.run.strategy, hash8)
 
-    feeds: list[ParquetFeed] = []
+    oi_notes: list[tuple[str, ...]] = []  # of the last pass; the feed itself is not kept
 
     def one_pass(p: _TaxParts | None) -> EngineResult:
         # Fresh strategy and feed per pass: both are stateful.
         feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals)
-        feeds.append(feed)
-        return _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
+        out = _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
+        oi_notes[:] = [_open_interest_notes(feed)]
+        return out
 
     # With a tax model the pre-tax curve is its own tax-off pass; tax none runs once.
     pre_tax = None if parts is None else one_pass(None)
@@ -466,7 +467,7 @@ def run_backtest(
             *_derived_volume_note(catalog, fp),
             *(delist_note(d) for d in result.delistings),
             *(transfer_note(t) for t in result.transfers),
-            *_open_interest_notes(feeds[-1]),
+            *oi_notes[-1],
         ),
         splits=Splits.from_config(cfg),
     )
