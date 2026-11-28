@@ -30,8 +30,10 @@ N_BARS = 24 * 20
 N_SYMBOLS = 9
 HASHED = tuple(f for f in RUN_FILES if f not in ("meta.json", "report.txt"))
 # (first bar, one past the last bar) per symbol: some list late, some delist early
-SPANS = [(0, N_BARS), (0, N_BARS), (50, N_BARS), (120, N_BARS), (0, 300), (0, N_BARS)]
-SPANS += [(200, N_BARS), (0, 411), (31, 390)]
+SPANS = [
+    (0, N_BARS), (0, N_BARS), (50, N_BARS), (120, N_BARS), (0, 300),
+    (0, N_BARS), (200, N_BARS), (0, 411), (31, 390),
+]  # fmt: skip
 
 
 def _klines(rng: np.random.Generator, first: int, last: int, p0: float) -> pl.DataFrame:
