@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-Core is now country-neutral: the two tax models of 0.2 became two general models with the same maths, and the tax year is a setting. This is a deliberate breaking change for 0.3.0. Tax results are numerically identical when you use the settings shown below.
+Core is now country-neutral: the two tax models of 0.2 became two general models with the same maths, and the tax year is a setting. This is a deliberate breaking change. Tax results are numerically identical when you use the settings shown below.
 
 ### Breaking
 
@@ -59,6 +59,15 @@ tax_year_tz = "Asia/Kolkata"
 ```
 
 `perp_taxed_as_vda = true` can simply be deleted. The 0.2 behaviour of `perp_tds_rate = x` is `perp_withholding_rate = x`.
+
+### Added
+
+- Continuous integration: every pull request and every push to `main` runs `scripts/check.sh` on Python 3.12 and 3.13.
+- Contributor docs: `CONTRIBUTING.md`, `ROADMAP.md`, `SECURITY.md`, `docs/architecture.md`, `docs/multi-market.md`, and issue and pull request templates.
+
+### Fixed
+
+- Tests that compared metric results with NaN fields failed on Python 3.13, whose dataclass equality compares fields directly. The engine was unaffected.
 
 ## 0.2.1
 
