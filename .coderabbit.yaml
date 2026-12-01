@@ -1,0 +1,37 @@
+# CodeRabbit review settings: https://docs.coderabbit.ai/reference/configuration
+language: en-GB
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!uv.lock"
+    - "!examples/data/**"
+    - "!tests/fixtures/**/*.parquet"
+  path_instructions:
+    - path: "src/bt/**/*.py"
+      instructions: >-
+        This is a backtesting engine where correctness beats speed. Flag any way a strategy
+        could see data after the bar just closed (look-ahead), naive datetimes (all timestamps
+        must be timezone-aware UTC), unseeded randomness, global state, and float equality
+        without a tolerance. Public signatures are a stable contract: point out any change to a
+        public function, class or config key, and any change that could alter results or run
+        hashes of existing configs.
+    - path: "src/bt/{engine,execution,portfolio,costs,core}/**/*.py"
+      instructions: >-
+        Accounting code. Check cash, fees, funding, margin and tax maths carefully, including
+        edge cases: zero quantity, minimum notional, missing bars, empty history and prices
+        exactly on a boundary.
+    - path: "tests/**/*.py"
+      instructions: >-
+        Accounting tests must compare against hand-computed numbers, not the engine's own
+        earlier output. Tests must not touch the network. Flag weakened assertions, skipped or
+        xfail'd tests, and float comparisons without explicit tolerances.
+chat:
+  auto_reply: true
