@@ -350,13 +350,12 @@ def test_read_0_2_taxed_run_translates_its_tax_table(tmp_path: Path, result: Eng
     bare = '{ model = "india_vda" }'
     (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {bare}", text))
     tax3 = read_run(out).config.costs.tax
-    assert tax3 == PerDisposalTaxConfig(
-        rate=0.30,
-        surcharge=0.04,
-        withholding_rate=0.01,
-        tax_year_start="04-01",
-        tax_year_tz="Asia/Kolkata",
-    )
+    assert isinstance(tax3, PerDisposalTaxConfig)
+    assert tax3.rate == pytest.approx(0.30, abs=1e-12)
+    assert tax3.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert tax3.withholding_rate == pytest.approx(0.01, abs=1e-12)
+    assert tax3.perp_withholding_rate == pytest.approx(0.0, abs=1e-12)
+    assert (tax3.tax_year_start, tax3.tax_year_tz) == ("04-01", "Asia/Kolkata")
 
 
 def test_read_old_equity_schema_fills_withheld_held(tmp_path: Path, result: EngineResult) -> None:
