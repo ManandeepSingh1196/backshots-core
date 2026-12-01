@@ -1,33 +1,33 @@
 {
   "1d": {
     "config.toml": "e9b5761e3061c3a3bcf3c3cc520e15c25cd0ee15f354126d77be8dd845ddb578",
-    "equity.parquet": "ddedcdda004e8f21e2c015e902afcda188b8e61cea2f3e2476c0b923a975afa0",
+    "equity.parquet": "c0b8b709bd0a78db640943945b66ea978367d53f19b19214b6489140db0bccbb",
     "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
-    "metrics.json": "b152758e1d7c6c4010968509b7a212eea646a784b4431b9530659083a828d37a",
+    "metrics.json": "f9d4278ece39187f294c4e9309526bf51baef906a9a4b825186f9c990499de02",
     "orders.parquet": "bfb9b333cf0ebc93d5d294d99499b17c92a1f07ad839f4f0159f589397a0cd65",
     "trades.parquet": "f49a757c8dc03889e0ca99d762beae05ed0082b4760fae44a5606742dd53297b"
   },
   "4h": {
     "config.toml": "3830d7a4a104061e77a396b9ccfaab8b27016c5eef8d80b31a3fd9450199dbaf",
-    "equity.parquet": "2e5b6fabe88f813c1a9db9950716d26b571586947de6c17ba4ab6f6570c5ab32",
+    "equity.parquet": "daac26cdb7a55b9a3bcc8cd6ae8c68c747b812e563dfb3caca424722c5f10428",
     "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
-    "metrics.json": "94acd33baf917e219bb8c4768d26081e9c7824eebc901098261dfa9255445207",
+    "metrics.json": "155fdeac62b4b498da981f00239316f0cdb71094ad844e5b7ca0476e1e98a70f",
     "orders.parquet": "28f09ec73d861d9024ea477f6ea84b3e49270df62536be118c5bd4cdc1c79d70",
     "trades.parquet": "84a965528c836f145a4e1fd84883378765be954a50902af91982b51ceb11d96e"
   },
   "5m": {
     "config.toml": "25168b64ec2637c86acab70ae04bdf09dc6e4f8f3193e42269cbae601442c838",
-    "equity.parquet": "b3449a18dd10a2127f1973a717508766dd330d6141f3c87bc23877458949e08f",
+    "equity.parquet": "676665be54e6ace6f6fae26b75e0f4a38d8598e5d1f00743259974f212c43b72",
     "messages.parquet": "392457c7c50656e2a6ac84bac575019b63d5e58fc09192c9c18e9d0be0eb640c",
-    "metrics.json": "9b82e2e512991049a892a747fe0663043110515ae0f89fa442d7de7d3b2d4364",
+    "metrics.json": "1bf373d5688cf24f204f22caedae749a4b4ad4f3620e28f0e6be41df72e49275",
     "orders.parquet": "dc8094c84163b2a7a73efa2cee245d3b8a910791ad0fe1d8059654aefe03b2cc",
     "trades.parquet": "125a851262dec7828a65139fd398cf32d8e3ac762ecf74e6cba13aa4ed47e559"
   },
   "perp_1h": {
     "config.toml": "b9ecd8e553c20073800c82a3b4e230355e1a4e4215b9a55dc4dcc38ffbea9a28",
-    "equity.parquet": "b3e7a770f637be7ce51e4028256da2166d90abce055dd75f45b0d14f5751a9ba",
+    "equity.parquet": "283e85f8b571230bd1a3ecf09f923aa14c7abc48a001fe1fa52b33a8ea55ced3",
     "messages.parquet": "3a8e7da22a6a9cc7c4b696c5e9d044a71bc8ee77cf8e2560740d6e706fb15bb8",
-    "metrics.json": "c607b8042532bb5d691bf6b88856da222fd25d6fbb3df0244ef34171929c7443",
+    "metrics.json": "02323164a6ca5a0c1b09a430243fd15d1fd0c11f280592e0c89934dbb0fc054e",
     "orders.parquet": "0dd7b95eb3a20fddf42ed96285dc08782ec63ab93df3d53e67828f42fc10ab37",
     "trades.parquet": "9992afc0b4a781afef4910c85527915591d108fdd774631552a043ddbd2fc855"
   }
