@@ -1,5 +1,6 @@
 """Tests for bt.runs.writer and bt.runs.reader."""
 
+import json
 import math
 import shutil
 from dataclasses import replace
@@ -285,6 +286,34 @@ def test_resolve_latest_skips_unreadable_and_empty(tmp_path: Path) -> None:
     good = _mk_run(runs, "2024-01-01T0000_s_aaaa1111", datetime(2024, 1, 1, tzinfo=UTC))
     _mk_run(runs, "2024-01-05T0000_s_cccc1111", datetime(2024, 1, 5, tzinfo=UTC), with_meta=False)
     assert resolve_run_ref(runs, "latest") == good
+
+
+def test_read_0_2_run_renames_the_held_column_and_metrics(
+    tmp_path: Path, result: EngineResult
+) -> None:
+    art = make_artifacts(result)
+    out = write_run(tmp_path, RID, art)
+    pl.read_parquet(out / "equity.parquet").rename({"withheld_held": "tds_held"}).write_parquet(
+        out / "equity.parquet"
+    )
+    old = {
+        "tds_held_end_usdt": 1.5,
+        "tds_held_end_report": 127.5,
+        "tds_withheld_period_2024_usdt": 2.0,
+        "tds_released_period_2024_usdt": 0.5,
+        "cost_tax_usdt": 3.0,
+    }
+    (out / "metrics.json").write_text(json.dumps(old), encoding="utf-8")
+    data = read_run(out)
+    assert data.equity.columns == list(art.equity.columns)
+    assert data.equity["withheld_held"].to_list() == art.equity["withheld_held"].to_list()
+    assert data.metrics == {
+        "withheld_held_end_usdt": 1.5,
+        "withheld_held_end_report": 127.5,
+        "withheld_period_2024_usdt": 2.0,
+        "withheld_released_period_2024_usdt": 0.5,
+        "cost_tax_usdt": 3.0,
+    }
 
 
 def test_read_old_equity_schema_fills_withheld_held(tmp_path: Path, result: EngineResult) -> None:

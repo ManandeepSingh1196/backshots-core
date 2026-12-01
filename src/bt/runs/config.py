@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from bt.core._renamed import RENAMED_TAX_KEYS, RENAMED_TAX_MODELS
 from bt.core.errors import ConfigError, DataError
 from bt.core.tax import TaxYear
 from bt.costs.tax import TAX_TARGET_PATTERN
@@ -308,31 +309,18 @@ class YearlyNetTaxConfig(BaseModel):
         return _tax_year_of(self.tax_year_start, self.tax_year_tz)
 
 
-# The pre-0.3.0 names are spelled in two pieces so that no country name appears in the source.
-_RENAMED_TAX_MODELS: Final = {
-    "ind" + "ia_vda": "per_disposal",
-    "ind" + "ia_spec_business": "yearly_net",
-}
-_RENAMED_TAX_KEYS: Final[dict[str, str | None]] = {
-    "ce" + "ss": "surcharge",
-    "tds_rate": "withholding_rate",
-    "perp_tds_rate": "perp_withholding_rate",
-    "perp_taxed_as_vda": None,
-}
-
-
 def _check_renamed_tax(costs: object) -> None:
     """ConfigError for a tax model or key from before 0.3.0, saying what replaced it."""
     tax = _section(costs, "tax")
     if tax is None:
         return
     model = tax.get("model")
-    if isinstance(model, str) and model in _RENAMED_TAX_MODELS:
+    if isinstance(model, str) and model in RENAMED_TAX_MODELS:
         raise ConfigError(
-            f"costs.tax.model {model!r} was renamed to {_RENAMED_TAX_MODELS[model]!r} in 0.3.0; "
+            f"costs.tax.model {model!r} was renamed to {RENAMED_TAX_MODELS[model]!r} in 0.3.0; "
             "see the CHANGELOG 0.3.0 entry for the settings that reproduce the old defaults"
         )
-    for key, new in _RENAMED_TAX_KEYS.items():
+    for key, new in RENAMED_TAX_KEYS.items():
         if key in tax:
             what = f"was renamed to {new!r}" if new else "was removed"
             raise ConfigError(f"costs.tax.{key} {what} in 0.3.0; see the CHANGELOG 0.3.0 entry")
@@ -782,12 +770,25 @@ _SET_EXAMPLES: Final = {
 }
 
 
+_UNION_TAGS: Final = frozenset(("none", "per_disposal", "yearly_net", "plugin", "assumed"))
+
+
+def _untagged(loc: Sequence[int | str]) -> list[str]:
+    """An error location without the discriminator tag pydantic adds after `tax` / `ramp`."""
+    out: list[str] = []
+    for part in loc:
+        if out and out[-1] in ("tax", "ramp") and part in _UNION_TAGS:
+            continue
+        out.append(str(part))
+    return out
+
+
 def _describe_errors(exc: ValidationError) -> str:
     """One line for a failed validation: missing keys with a `--set` example, then the rest."""
     missing: list[str] = []
     other: list[str] = []
     for err in exc.errors():
-        key = ".".join(str(p) for p in err["loc"])
+        key = ".".join(_untagged(err["loc"]))
         if err["type"] == "missing" and key == "run":
             missing += [k for k in _SET_EXAMPLES if k not in missing]
         elif err["type"] == "missing":

@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Final, cast
 
+from bt.core._renamed import RENAMED_EVENT_KINDS
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
 from bt.core.margin import split_close
@@ -40,7 +41,6 @@ TAX_TARGET_PATTERN: Final = (
 _KINDS: Final = frozenset(
     ("disposal", "funding", "withheld", "withholding_released", "business_accrual")
 )
-_OLD_KINDS: Final = {"tds_withheld": "withheld", "tds_released": "withholding_released"}
 _PLUGIN_METHODS: Final = ("on_fill", "on_funding", "on_period_end", "sale_withholding")
 
 
@@ -545,9 +545,10 @@ class _CheckedPlugin:
             if not (math.isfinite(item.taxable_amount) and math.isfinite(item.tax)):
                 raise self._bad(f"{name} returned a non-finite event {item!r}")
             kind = cast("str", item.kind)
-            if kind in _OLD_KINDS:
+            if kind in RENAMED_EVENT_KINDS:
                 raise self._bad(
-                    f"{name} returned the event kind {kind!r}; it is now {_OLD_KINDS[kind]!r}"
+                    f"{name} returned the event kind {kind!r}; "
+                    f"it is now {RENAMED_EVENT_KINDS[kind]!r}"
                 )
             if kind not in _KINDS:
                 raise self._bad(f"{name} returned an unknown event kind {kind!r}")
@@ -563,11 +564,15 @@ class _CheckedPlugin:
             out.append(item)
         return out
 
-    def _year_of(self, ts: datetime) -> int:
+    @property
+    def declared_tax_year(self) -> TaxYear | None:
+        """The plugin's own `tax_year` attribute, when it has one."""
         declared = cast("object", getattr(self._inner, "tax_year", None))
-        if isinstance(declared, TaxYear):
-            return declared.year_of(ts)
-        return ts.year  # TaxEvent.ts is UTC
+        return declared if isinstance(declared, TaxYear) else None
+
+    def _year_of(self, ts: datetime) -> int:
+        declared = self.declared_tax_year
+        return ts.year if declared is None else declared.year_of(ts)  # TaxEvent.ts is UTC
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         return self._call("on_fill", lambda: self._inner.on_fill(fill, lots, inst))
@@ -668,3 +673,8 @@ def _check_perp_plugin(model: TaxModel) -> None:  # pyright: ignore[reportUnused
     A perp run needs a callable on_liquidation; built-in models pass."""
     if isinstance(model, _CheckedPlugin) and not model.has_on_liquidation():
         raise model._bad("has no callable on_liquidation (required on a perp run)")  # pyright: ignore[reportPrivateUsage]
+
+
+def _declared_tax_year(model: TaxModel) -> TaxYear | None:  # pyright: ignore[reportUnusedFunction]
+    """The `tax_year` a plugin model declares, or None (built-in models are read from config)."""
+    return model.declared_tax_year if isinstance(model, _CheckedPlugin) else None

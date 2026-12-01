@@ -41,6 +41,8 @@ class TaxYear:
             raise ConfigError(
                 f"TaxYear start {self.start_month}-{self.start_day} is not a valid date: {exc}"
             ) from exc
+        if not isinstance(self.tz, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError(f"TaxYear tz must be an IANA time zone name, got {self.tz!r}")
         try:
             ZoneInfo(self.tz)
         except (ZoneInfoNotFoundError, ValueError, OSError) as exc:

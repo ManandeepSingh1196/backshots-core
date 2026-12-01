@@ -616,17 +616,16 @@ def test_invalid_tax_year_is_a_config_error(tmp_path: Path, model: str, extra: s
         _load(tmp_path, MINIMAL, [f'costs.tax={{model="{model}",rate=0.3{carry},{extra}}}'])
 
 
-# Each pre-0.3.0 name, spelled in pieces so this file does not need a country name either.
-_OLD_MODEL_A = "ind" + "ia_vda"
-_OLD_MODEL_B = "ind" + "ia_spec_business"
-
-
 @pytest.mark.parametrize(
     ("tax", "old", "new"),
     [
-        (f'{{model="{_OLD_MODEL_A}"}}', _OLD_MODEL_A, "per_disposal"),
-        (f'{{model="{_OLD_MODEL_B}",rate=0.3,carry_forward_years=4}}', _OLD_MODEL_B, "yearly_net"),
-        ('{model="per_disposal",rate=0.3,ce' + "ss=0.04}", "ce" + "ss", "surcharge"),
+        ('{model="india_vda"}', "india_vda", "per_disposal"),
+        (
+            '{model="india_spec_business",rate=0.3,carry_forward_years=4}',
+            "india_spec_business",
+            "yearly_net",
+        ),
+        ('{model="per_disposal",rate=0.3,cess=0.04}', "cess", "surcharge"),
         ('{model="per_disposal",rate=0.3,tds_rate=0.01}', "tds_rate", "withholding_rate"),
         (
             '{model="per_disposal",rate=0.3,perp_tds_rate=0.01}',
@@ -639,6 +638,15 @@ _OLD_MODEL_B = "ind" + "ia_spec_business"
 def test_old_tax_names_give_a_rename_hint(tmp_path: Path, tax: str, old: str, new: str) -> None:
     with pytest.raises(ConfigError, match=rf"(?s){old}.*{new}.*CHANGELOG 0\.3\.0"):
         _load(tmp_path, MINIMAL, [f"costs.tax={tax}"])
+
+
+def test_missing_key_hint_has_no_union_tag(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as err:
+        _load(tmp_path, MINIMAL, ['costs.tax={model="per_disposal"}'])
+    msg = str(err.value)
+    assert "costs.tax.rate" in msg
+    assert "--set costs.tax.rate=VALUE" in msg
+    assert "per_disposal.rate" not in msg
 
 
 def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:

@@ -68,6 +68,12 @@ def test_tax_year_invalid_settings_raise_config_error(
         TaxYear(*args)
 
 
+@pytest.mark.parametrize("tz", [None, 5, b"UTC"])
+def test_tax_year_non_string_tz_is_a_config_error(tz: object) -> None:
+    with pytest.raises(ConfigError, match="time zone"):
+        TaxYear(1, 1, tz)  # type: ignore[arg-type]
+
+
 def test_tax_year_naive_raises() -> None:
     with pytest.raises(TimezoneError):
         TaxYear().year_of(datetime(2024, 4, 1))  # noqa: DTZ001

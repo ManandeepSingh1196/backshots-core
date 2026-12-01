@@ -88,7 +88,7 @@ class OldKindTax(FlatTax):
     """Emits an event kind from before 0.3.0."""
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
-        old: Literal["withheld"] = "tds" + "_withheld"  # type: ignore[assignment]
+        old: Literal["withheld"] = "tds_withheld"  # type: ignore[assignment]
         return [TaxEvent(fill.ts, fill.symbol, old, 1.0, 0.01)]
 
 

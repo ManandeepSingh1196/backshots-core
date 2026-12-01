@@ -11,6 +11,7 @@ from typing import cast
 
 import polars as pl
 
+from bt.core._renamed import RENAMED_EQUITY_COLUMNS, renamed_metric_key
 from bt.core.errors import BtError, RunError
 from bt.runs.config import RunConfig
 from bt.runs.frames import (
@@ -58,11 +59,11 @@ def _metrics(text: str) -> dict[str, float]:
         out: dict[str, float] = {}
         for k, v in cast("dict[str, object]", raw).items():
             if v is None:
-                out[k] = math.nan
+                out[renamed_metric_key(k)] = math.nan
             elif isinstance(v, bool) or not isinstance(v, int | float):
                 raise TypeError(f"metric {k!r} must be a number or null, got {v!r}")
             else:
-                out[k] = float(v)
+                out[renamed_metric_key(k)] = float(v)
         return out
     except (ValueError, TypeError, RecursionError) as exc:
         raise RunError(f"cannot parse metrics.json: {exc!r}") from exc
@@ -73,6 +74,8 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         df = pl.read_parquet(run_dir / name)
     except (OSError, pl.exceptions.PolarsError) as exc:
         raise RunError(f"cannot read {name} in {run_dir}: {exc}") from exc
+    if name == "equity.parquet":
+        df = df.rename({k: v for k, v in RENAMED_EQUITY_COLUMNS.items() if k in df.columns})
     if name == "equity.parquet" and df.columns == [c for c in schema if c != "withheld_held"]:
         df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("withheld_held"))  # pre-M8 run
     if df.columns[-1:] == ["book"]:  # a mixed run's trades / orders
