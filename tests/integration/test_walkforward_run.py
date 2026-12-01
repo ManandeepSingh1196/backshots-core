@@ -21,6 +21,7 @@ from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
 from tests.support.stats import same_stats
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 BASE = [
     "run.strategy=ma_cross",
@@ -118,7 +119,8 @@ def test_workers_parity(tmp_path: Path) -> None:
 def test_walkforward_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
     data = build_perp_research_catalog(tmp_path / "data")
     perp = load_config(
-        None, [*BASE, "universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+        None,
+        [*BASE, "universe.kind=perp", "engine.perp_leverage=2", PER_DISPOSAL_SET],
     )
     r = run_walkforward(
         perp,

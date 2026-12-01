@@ -6,9 +6,10 @@ period label None. Targets: `tests.support.tax_plugin:flat_tax` and `:untagged_f
 
 from collections.abc import Mapping
 from datetime import datetime
+from typing import Literal
 
 from bt.core.errors import ConfigError
-from bt.core.tax import LotBook, TaxEvent
+from bt.core.tax import LotBook, TaxEvent, TaxYear
 from bt.core.types import Fill, Instrument, Side
 
 
@@ -26,8 +27,8 @@ class FlatTax:
             lots.add(fill.symbol, fill.qty, fill.price, fill.ts)
             return []
         gain = lots.remove(fill.symbol, fill.qty, fill.price, fill.ts)
-        fy = fill.ts.year if self._tag_year else None
-        return [TaxEvent(fill.ts, fill.symbol, "disposal", gain, self._rate * max(gain, 0.0), fy)]
+        year = fill.ts.year if self._tag_year else None
+        return [TaxEvent(fill.ts, fill.symbol, "disposal", gain, self._rate * max(gain, 0.0), year)]
 
     def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
         gains = (qty * px - lots.peek_cost(sym, qty) for sym, (qty, px) in positions.items())
@@ -73,6 +74,28 @@ def untagged_flat_tax(rate: float) -> FlatTax:
     return FlatTax(rate, tag_year=False)
 
 
+class YearFlatTax(FlatTax):
+    """Untagged FlatTax that declares its tax year (1 April, Asia/Kolkata)."""
+
+    tax_year = TaxYear(4, 1, "Asia/Kolkata")
+
+
+def year_flat_tax(rate: float) -> YearFlatTax:
+    return YearFlatTax(rate, tag_year=False)
+
+
+class OldKindTax(FlatTax):
+    """Emits an event kind from before 0.3.0."""
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        old: Literal["withheld"] = "tds" + "_withheld"  # type: ignore[assignment]
+        return [TaxEvent(fill.ts, fill.symbol, old, 1.0, 0.01)]
+
+
+def old_kind_tax(rate: float) -> OldKindTax:
+    return OldKindTax(rate)
+
+
 def not_a_model() -> object:
     return object()
 
@@ -99,7 +122,7 @@ class BadTax(FlatTax):
         if self._mode == "neg_disposal":
             return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, -1.0, 1)]
         if self._mode == "pos_release":
-            return [TaxEvent(fill.ts, fill.symbol, "tds_released", 1.0, 1.0, 1)]
+            return [TaxEvent(fill.ts, fill.symbol, "withholding_released", 1.0, 1.0, 1)]
         if self._mode == "nan_event":
             return [TaxEvent(fill.ts, fill.symbol, "disposal", 1.0, float("nan"), 1)]
         if self._mode == "bool_fy":

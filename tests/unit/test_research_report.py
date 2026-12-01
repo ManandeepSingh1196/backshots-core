@@ -33,6 +33,7 @@ from bt.research.stress import StressedCurve, StressResult
 from bt.research.sweep import SweepResult
 from bt.research.walkforward import FoldResult, WalkForwardResult
 from bt.runs.config import RunConfig, load_config
+from tests.support.tax_settings import tax_set
 
 SENTINEL = 7.77
 SENT = f"{SENTINEL:.3f}"
@@ -48,7 +49,7 @@ def cfg(tax: str = "none", fast: int = 5) -> RunConfig:
             "run.end=2023-12-31",
             'universe.symbols=["BTCUSDT"]',
             "universe.kind=spot",
-            f'costs.tax.model="{tax}"',
+            tax_set(tax),
             'costs.ramp={model="assumed"}',
             f"params.fast={fast}",
         ],
@@ -244,7 +245,7 @@ def test_gate_tax_none_is_judged_and_flagged_on_the_verdict_line() -> None:
 
 
 def test_gate_prints_tax_model_once() -> None:
-    for tax in ("none", "india_vda"):
+    for tax in ("none", "per_disposal"):
         text = render_gate(gate_run(tax))
         assert text.lower().count("tax model:") == 1
 
@@ -258,11 +259,11 @@ def test_gate_items_say_no_tax_under_tax_none() -> None:
         ]
 
     assert all("(no tax)" in ln and "(after-tax)" not in ln for ln in items("none"))
-    assert all("(after-tax)" in ln and "(no tax)" not in ln for ln in items("india_vda"))
+    assert all("(after-tax)" in ln and "(no tax)" not in ln for ln in items("per_disposal"))
 
 
 def test_gate_other_tax_model_name_on_verdict_line() -> None:
-    run = replace(gate_run("india_vda"), tax_model="my_plugin")
+    run = replace(gate_run("per_disposal"), tax_model="my_plugin")
     lines = render_gate(run).splitlines()
     verdict = next(ln for ln in lines if ln.startswith("Verdict:"))
     assert "tax model: my_plugin" in verdict
@@ -282,9 +283,9 @@ def test_gate_custom_thresholds_header() -> None:
     assert "gate thresholds: custom" in render_gate(run).splitlines()
 
 
-def test_gate_india_vda_uses_after_tax_numbers() -> None:
+def test_gate_per_disposal_uses_after_tax_numbers() -> None:
     ev = GateEvidence(
-        tax_model="india_vda",
+        tax_model="per_disposal",
         n_runs=30,
         n_perp_runs=0,
         n_liquidated_runs=0,
@@ -297,7 +298,7 @@ def test_gate_india_vda_uses_after_tax_numbers() -> None:
         stability_passed=meas(1.0, 1.0),
         regime_returns=tuple(meas(0.1, 0.1) for _ in range(4)),
     )
-    text = render_gate(gate_run("india_vda", ev=ev))
+    text = render_gate(gate_run("per_disposal", ev=ev))
     lines = text.splitlines()
     sharpe = next(ln for ln in lines if ln.startswith("2."))
     dd = next(ln for ln in lines if ln.startswith("3."))
@@ -326,8 +327,8 @@ def test_dsr_block_labelled_pre_tax_while_tax_none() -> None:
     assert "Deflated Sharpe (pre-tax: tax model is none)" in text
     for token in ("n_trials: 40", "Sharpe: 1.100", "sr0: 0.400", "PSR: 0.900", "DSR: 0.800"):
         assert token in text
-    ev = evidence("india_vda")
-    assert "Deflated Sharpe (after-tax)" in render_gate(gate_run("india_vda", ev=ev))
+    ev = evidence("per_disposal")
+    assert "Deflated Sharpe (after-tax)" in render_gate(gate_run("per_disposal", ev=ev))
 
 
 def test_sweep_512_rows_prints_20_and_more_line() -> None:
@@ -397,7 +398,7 @@ def test_narrow_width_rejected() -> None:
 
 
 def test_after_tax_shown_when_model_not_none() -> None:
-    text = render_stress(stress(tax="india_vda"))
+    text = render_stress(stress(tax="per_disposal"))
     assert TAX_NOT_MODELLED not in text
     assert SENT in text
 
@@ -448,10 +449,10 @@ def test_no_run_dir_read(tmp_path: Path) -> None:
 
 def all_renders_taxed() -> dict[str, str]:
     return {
-        "sweep": render_sweep(sweep(tax="india_vda")),
-        "walkforward": render_walkforward(wf(tax="india_vda")),
-        "stress": render_stress(stress(tax="india_vda")),
-        "gate": render_gate(gate_run("india_vda")),
+        "sweep": render_sweep(sweep(tax="per_disposal")),
+        "walkforward": render_walkforward(wf(tax="per_disposal")),
+        "stress": render_stress(stress(tax="per_disposal")),
+        "gate": render_gate(gate_run("per_disposal")),
     }
 
 
@@ -468,7 +469,7 @@ def test_tax_notes_only_when_tax_on() -> None:
     for name, text in all_renders_taxed().items():
         flat = " ".join(text.split())
         assert note in flat, name
-        assert "Conservative: Indian law allows later payment." in flat, name
+        assert "released after the tax year ends." in flat, name
     for name, text in all_renders().items():
         assert "separate run with tax off" not in text, name
 
@@ -506,6 +507,6 @@ def _open_ended(run: GateRun, close_at_end: bool) -> GateRun:
 
 def test_gate_says_after_tax_is_the_liquidation_value_when_positions_stay_open() -> None:
     line = "after-tax = liquidation value (close_at_end = false)"
-    assert line in render_gate(_open_ended(gate_run("india_vda"), False))
-    assert line not in render_gate(_open_ended(gate_run("india_vda"), True))
+    assert line in render_gate(_open_ended(gate_run("per_disposal"), False))
+    assert line not in render_gate(_open_ended(gate_run("per_disposal"), True))
     assert line not in render_gate(_open_ended(gate_run("none"), False))

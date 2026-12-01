@@ -32,7 +32,7 @@ With `close_at_end = false` the positions stay open at the end. With a tax model
 
 Sharpe, volatility and Sortino are computed on daily returns whatever the timeframe (the equity curve is sampled once per UTC day, annualised with 365), so a 1h run and a 1d run compare directly. Total return, CAGR, drawdown and Calmar use every bar. The BTC benchmark is built from bars at the run's own timeframe and its correlation is also measured on daily returns.
 
-`report_currency` and `report_fx` only change how the report is shown. Internally everything stays in USDT. For a report in rupees, set `report_currency = "INR"` and `report_fx` to the rate you want to use.
+`report_currency` and `report_fx` only change how the report is shown. Internally everything stays in USDT. For a report in euros, set `report_currency = "EUR"` and `report_fx` to the rate you want to use.
 
 ## [universe]
 
@@ -89,7 +89,7 @@ model = "fixed_bps"
 bps = 5.0                      # charged against you on every fill
 
 [costs.tax]
-model = "none"                 # "none", "india_vda", "india_spec_business" or "plugin"
+model = "none"                 # "none", "per_disposal", "yearly_net" or "plugin"
 
 [costs.ramp]
 model = "none"                 # "none" or "assumed"
@@ -99,18 +99,22 @@ model = "none"                 # "none" or "assumed"
 
 Tax is off by default. When it's off, after-tax results equal pre-tax ones, and the report says tax wasn't modelled.
 
-`india_vda` applies India's rules for crypto (VDA) on spot and on perps:
+`per_disposal` taxes each disposal's gain on its own, on spot and on perps. Losses are ignored, and optional withholding is taken from each sale:
 
 ```toml
 [costs.tax]
-model = "india_vda"
-rate = 0.30                    # flat tax on gains
-cess = 0.04                    # on top of the tax
-tds_rate = 0.01                # withheld on each spot sale
-perp_tds_rate = 0.0            # withheld on the notional of each perp close
+model = "per_disposal"
+rate = 0.30                    # required: flat tax on gains
+surcharge = 0.04               # tax = gain * rate * (1 + surcharge); default 0
+withholding_rate = 0.01        # withheld on each spot sale; default 0
+perp_withholding_rate = 0.0    # withheld on the notional of each perp close; default 0
 funding_taxable = true         # perps: funding received is a taxable gain
 fees_deductible = false
+tax_year_start = "01-01"       # "MM-DD", the day a tax year starts; default "01-01"
+tax_year_tz = "UTC"            # IANA time zone of that day; default "UTC"
 ```
+
+`rate` has no default, because a default would silently change your results. The tax year is a setting: a tax year is named by the calendar year in which it starts (in `tax_year_tz`), so `tax_year_start = "04-01"` makes 2024 the year from 1 April 2024 to 31 March 2025. Withholding is held per tax year and symbol, counted in the after-tax equity as a receivable, and released at the first bar after the tax year ends. In reports a year is labelled `2024` when it starts on 1 January and `2024-25` otherwise. An invalid date or time zone is a config error.
 
 To use your own rules, write a plugin:
 
@@ -123,20 +127,24 @@ params = { rate = 0.2 }            # passed to the function as keyword arguments
 
 The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods (plus `on_liquidation` for perp runs). See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
 
-On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_tds_rate` defaults to 0 because an exchange that margins in rupees often withholds nothing; set it if yours does. `tds_rate` only ever applies to spot. `perp_taxed_as_vda = false` on a perp run is refused, because `india_vda` only models the strict reading; use `india_spec_business` or a plugin for anything else.
+On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_withholding_rate` defaults to 0 because many exchanges withhold nothing on perps; set it if yours does. `withholding_rate` only ever applies to spot.
 
-`india_spec_business` is for sensitivity runs only. It reads perp profit as business income, which is a contested reading of the law, so it is never a default and the report labels it that way:
+`yearly_net` is for sensitivity runs only. It nets perp profit per tax year, which is a contested reading in some countries, so it is never a default and the report labels it that way:
 
 ```toml
 [costs.tax]
-model = "india_spec_business"
-rate = 0.30
-cess = 0.04
-tds_rate = 0.01                # spot only; there is no perp TDS
-carry_forward_years = 4
+model = "yearly_net"
+rate = 0.30                    # required
+surcharge = 0.04
+withholding_rate = 0.01        # spot only; there is no perp withholding
+carry_forward_years = 4        # required
+tax_year_start = "01-01"
+tax_year_tz = "UTC"
 ```
 
-Spot is taxed exactly as in `india_vda`. On perps, the realised profit of every close and liquidation, plus funding received, minus funding paid and minus perp fees, is added up for each Indian financial year (1 April to 31 March). A positive total is taxed at `rate * (1 + cess)`. A negative total is carried forward for `carry_forward_years` years and used, oldest first, against later perp profit only. Perp losses never offset spot gains and spot losses never offset perp profit. The report's effective rate is tax divided by (positive spot gains + positive yearly perp nets). Tax is accrued as the year goes: after every perp fill, funding payment or liquidation the model charges the change in that year's liability, which can be negative when a later loss releases tax charged earlier.
+Spot is taxed exactly as in `per_disposal`. On perps, the realised profit of every close and liquidation, plus funding received, minus funding paid and minus perp fees, is added up for each tax year. A positive total is taxed at `rate * (1 + surcharge)`. A negative total is carried forward for `carry_forward_years` years and used, oldest first, against later perp profit only. Perp losses never offset spot gains and spot losses never offset perp profit. The report's effective rate is tax divided by (positive spot gains + positive yearly perp nets). Tax is accrued as the year goes: after every perp fill, funding payment or liquidation the model charges the change in that year's liability, which can be negative when a later loss releases tax charged earlier.
+
+A plugin tax model may have a `tax_year` attribute (a `bt.core.tax.TaxYear`). Without one, the report groups its events by calendar year in UTC. The event kinds are `disposal`, `funding`, `withheld`, `withholding_released` and `business_accrual`.
 
 A plugin used on a perp run also needs an `on_liquidation(symbol, ts, qty, price)` method (see `PerpTaxModel` in `bt.core.tax`); a run without one fails before it starts.
 
@@ -169,9 +177,9 @@ perp_wallet = 0.0              # mixed runs only: USDT of initial_equity that st
 
 Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
 
-`delisted_mark` decides what happens to a position you still hold when its coin stops trading before the window ends. With `"zero"` (the default, and the harsh choice) a spot position is written off: its whole cost is a realised loss, no tax is charged for it and nothing is withheld. A perp is closed at its bankruptcy price like a liquidation, so you lose its posted margin. With `"last"` the position is sold at the coin's last close with no fee and no slippage, like any other sale, so tax and TDS apply. Either way the report lists the event.
+`delisted_mark` decides what happens to a position you still hold when its coin stops trading before the window ends. With `"zero"` (the default, and the harsh choice) a spot position is written off: its whole cost is a realised loss, no tax is charged for it and nothing is withheld. A perp is closed at its bankruptcy price like a liquidation, so you lose its posted margin. With `"last"` the position is sold at the coin's last close with no fee and no slippage, like any other sale, so tax and withholding apply. Either way the report lists the event.
 
-`same_step_proceeds` only matters when a strategy returns `Orders` (target weights always work this way). It is off by default so that configs saved before it existed reproduce exactly, with the same run id. Turn it on for rotations that sell one coin and buy another in the same bar. With it on, the intent's sells are checked before its buys, and every market sell, including one still open from an earlier bar, is credited to the buys at a haircut: last close less fee, less `buy_buffer`, less tax and TDS. Limit and stop sells are never credited. Perp runs are unaffected. When it is off, a buy that depends on a sale in the same step is rejected `insufficient_cash`. The key is only written to the saved config when it is on, so switching it on gives the run a different hash.
+`same_step_proceeds` only matters when a strategy returns `Orders` (target weights always work this way). It is off by default so that configs saved before it existed reproduce exactly, with the same run id. Turn it on for rotations that sell one coin and buy another in the same bar. With it on, the intent's sells are checked before its buys, and every market sell, including one still open from an earlier bar, is credited to the buys at a haircut: last close less fee, less `buy_buffer`, less tax and withholding. Limit and stop sells are never credited. Perp runs are unaffected. When it is off, a buy that depends on a sale in the same step is rejected `insufficient_cash`. The key is only written to the saved config when it is on, so switching it on gives the run a different hash.
 
 `perp_wallet` is only for mixed spot + perp runs, where it must be above 0 and below `initial_equity`: the spot book starts with the rest. In every other run it must be 0, and it is left out of the saved config while it is 0, so older configs keep their hash.
 

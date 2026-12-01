@@ -20,9 +20,10 @@ close_at_end sells everything at the d6 close 500 minus 10 bps = 499.5:
 Totals: fees 29.996666654668; slippage 14.999999994; n_fills 2.
 Final equity (pre-tax) = 10000 - 6673.333330664 - 13.346666661328 + 8324.99999667 - 16.64999999334
                        = 11621.669999351332.
-India VDA (30% + 4% cess = 31.2%, fees not deductible): gain = 16.66666666 * (499.5 - 400.4)
+per_disposal (30% + 4% surcharge = 31.2%, fees not deductible): gain = 16.66666666 * (499.5 - 400.4)
   = 16.66666666 * 99.1 = 1651.666666006; tax = 0.312 * 1651.666666006 = 515.319999793872.
-  TDS 1% of gross = 83.2499999667 is withheld and not yet released (fiscal year ends 2023-03-31),
+  withholding 1% of gross = 83.2499999667 is withheld and not yet released (fiscal year ends
+  2023-03-31),
   so after-tax equity = 11621.669999351332 - 515.319999793872 = 11106.34999955746.
 """
 
@@ -39,6 +40,7 @@ from typer.testing import CliRunner
 from bt.cli.main import app
 from bt.runs.reader import read_run
 from bt.strategy import registry
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 TOL = 1e-9
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "byo"
@@ -164,8 +166,8 @@ def test_byo_run_matches_hand_numbers(workspace: Path) -> None:
     ] == ["buy_half.py"]
 
 
-def test_byo_india_vda_tax_matches_hand_numbers(workspace: Path) -> None:
-    data = read_run(run_cli(workspace, "runs", 'costs.tax={model="india_vda"}'))
+def test_byo_per_disposal_tax_matches_hand_numbers(workspace: Path) -> None:
+    data = read_run(run_cli(workspace, "runs", PER_DISPOSAL_SET))
     m = data.metrics
     assert m["cost_tax_usdt"] == pytest.approx(TAX, abs=TOL)
     assert m["cost_tax_usdt"] > 0.0
@@ -173,7 +175,7 @@ def test_byo_india_vda_tax_matches_hand_numbers(workspace: Path) -> None:
     assert data.equity["equity_after_tax"][-1] == pytest.approx(FINAL_AFTER_TAX, abs=TOL)
     pre, after = data.equity["equity_pre_tax"][-1], data.equity["equity_after_tax"][-1]
     assert pre - after == pytest.approx(TAX, abs=TOL)
-    assert m["tds_held_end_usdt"] == pytest.approx(83.2499999667, abs=TOL)
+    assert m["withheld_held_end_usdt"] == pytest.approx(83.2499999667, abs=TOL)
 
 
 def test_byo_rerun_is_identical(workspace: Path) -> None:

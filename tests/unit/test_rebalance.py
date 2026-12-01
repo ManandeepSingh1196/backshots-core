@@ -17,10 +17,11 @@ from bt.core.types import (
     PositionView,
     Side,
 )
-from bt.costs.tax import IndiaVDA
+from bt.costs.tax import PerDisposalTax
 from bt.engine.rebalance import REBALANCE_TAG, rebalance_order_id, weights_to_orders
 from bt.portfolio.lots import FifoLotBook
 from bt.strategy.context import HistoryView, OpenInterestView
+from tests.support.tax_settings import per_disposal
 
 TS = datetime(2024, 1, 2, tzinfo=UTC)
 
@@ -700,11 +701,11 @@ def test_perp_plain_exit_keeps_min_notional() -> None:
 # -- sale_withholding (spot tax) ----------------------------------
 
 
-def _tax_setup(lots_spec: Sequence[tuple[float, float]]) -> tuple[IndiaVDA, FifoLotBook]:
+def _tax_setup(lots_spec: Sequence[tuple[float, float]]) -> tuple[PerDisposalTax, FifoLotBook]:
     lots = FifoLotBook()
     for qty, price in lots_spec:
         lots.add("A", qty, price, TS)
-    return IndiaVDA(), lots
+    return per_disposal(), lots
 
 
 def _tax_ctx() -> FakeCtx:
@@ -715,7 +716,7 @@ def _tax_ctx() -> FakeCtx:
 
 
 def test_sale_withholding_shrinks_buy_by_hand_numbers() -> None:
-    # Sell 1 A: gain 50, tax 0.312*50 = 15.60, TDS 1.50, withheld 17.10. Budget 150-17.10 =
+    # Sell 1 A: gain 50, tax 0.312*50 = 15.60, withholding 1.50, withheld 17.10. Budget 150-17.10 =
     # 132.90, need 150, k = 0.886, B buy 0.886*150/10 = 13.29 (not 15).
     model, lots = _tax_setup([(1.0, 100.0)])
 
@@ -738,7 +739,7 @@ def test_sale_withholding_none_keeps_old_arithmetic() -> None:
 def test_sale_withholding_skip_qty_open_sell_then_new_sell() -> None:
     # lots 0.5@100, 0.5@200, ref 150. The open market SELL 0.5 consumes the 100 lot first:
     # gain 25, withheld 0.312*25 + 0.75 = 8.55. The new SELL 0.5 then sees the 200 lot: gain
-    # -25, TDS only, 0.75.
+    # -25, withholding only, 0.75.
     model, lots = _tax_setup([(0.5, 100.0), (0.5, 200.0)])
     seen: dict[tuple[float, float], float] = {}
 

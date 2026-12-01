@@ -18,6 +18,7 @@ from bt.runs.writer import RUN_FILES
 from bt.strategy.registry import get_strategy
 from tests.support.buy_once import BuyOnce
 from tests.support.make_golden_fixture import FIXTURE_DIR
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 TOL = 1e-9
 CONFIG = """
@@ -270,15 +271,15 @@ def test_minimal_spot_config_is_untaxed_by_default(tmp_path: Path) -> None:
     assert "tax: none" in read_run(d).report.splitlines()
 
 
-def test_india_vda_spot_run_is_taxed(tmp_path: Path) -> None:
-    res = runner.invoke(app, _spot_args(tmp_path, "costs.tax.model=india_vda"))
+def test_per_disposal_spot_run_is_taxed(tmp_path: Path) -> None:
+    res = runner.invoke(app, _spot_args(tmp_path, PER_DISPOSAL_SET))
     assert res.exit_code == 0, res.output
     (d,) = visible(tmp_path / "runs")
-    assert 'model = "india_vda"' in (d / "config.toml").read_text()
+    assert 'model = "per_disposal"' in (d / "config.toml").read_text()
     report = read_run(d).report
     assert "pending (tax model none)" not in report
-    assert "TDS" in report
-    assert "tax: india_vda" in report.splitlines()
+    assert "withholding" in report
+    assert "tax: per_disposal" in report.splitlines()
 
 
 EW_ARGS = [

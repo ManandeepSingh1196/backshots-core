@@ -349,7 +349,7 @@ _TsUnitOpt = Annotated[
     str | None, typer.Option("--ts-unit", help="Unit of numeric timestamps: s, ms or us.")
 ]
 _TzOpt = Annotated[
-    str | None, typer.Option("--tz", help="IANA zone for naive timestamps, e.g. Asia/Kolkata.")
+    str | None, typer.Option("--tz", help="IANA zone for naive timestamps, e.g. Europe/Berlin.")
 ]
 
 

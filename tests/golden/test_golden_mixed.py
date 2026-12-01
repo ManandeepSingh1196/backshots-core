@@ -1,8 +1,9 @@
 """T104 golden: one run holding spot and a perp (hedged), every number worked out by hand.
 
 BTCUSDT spot and BTCUSDT-PERP with identical 1d bars from 2024-01-01 (d0), fees 0, slippage 0,
-gap_buffer 0, perp_leverage 2, maint_margin_rate 0.05, initial 2000, perp_wallet 1000, india_vda
-(effective 0.312, spot tds_rate 0.01, perp_tds_rate 0). Bars are flat unless stated: d0 100,
+gap_buffer 0, perp_leverage 2, maint_margin_rate 0.05, initial 2000, perp_wallet 1000, per_disposal
+(effective 0.312, spot withholding_rate 0.01,
+perp_withholding_rate 0). Bars are flat unless stated: d0 100,
 d1 100, d2 120, d3 140. At d0 the strategy sends [BUY 1 BTCUSDT, SELL 1 BTCUSDT-PERP]; both fill
 at d1's open 100 (spot cash 900; perp posted 50 of the 1000 wallet). The short's liquidation
 price is (100 + 50) / 1.05 = 142.857. One funding event at d3 00:00, rate 0.0001, applied at the
@@ -12,8 +13,9 @@ Hedge flat: equity at d1 = 900 + 100 + 1000 = 2000; d2 = (900 + 120) + (1000 - 2
 d3 = (900 + 140) + (1000 - 40 + 0.012) = 2000.012.
 
 Case A (d4 flat 80, last bar, close_at_end): perp gain (80 - 100) x -1 = 20, tax 6.24; spot loss
--20, tax 0, TDS 0.01 x 80 = 0.80 held; funding tax 0.312 x 0.012 = 0.003744. Pre-tax final
-900 + 80 + 1000 + 20 + 0.012 = 2000.012; after-tax equity (+ TDS held) 2000.012 - 6.24 - 0.003744
+-20, tax 0, withholding 0.01 x 80 = 0.80 held; funding tax 0.312 x 0.012 = 0.003744. Pre-tax final
+900 + 80 + 1000 + 20 + 0.012 = 2000.012; after-tax equity (+ withholding held) 2000.012 - 6.24 -
+0.003744
 = 1993.768256; after-tax equity alone 1992.968256.
 
 Case B (d4 and d5 flat 130, BUY 1 perp decided at d4 fills at d5's open, close_at_end off): perp
@@ -95,7 +97,11 @@ def _script_strategy() -> Iterator[None]:
         yield
 
 
-VDA = 'model = "india_vda"\nrate = 0.30\ncess = 0.04\ntds_rate = 0.01\nperp_tds_rate = 0'
+VDA = (
+    'model = "per_disposal"\nrate = 0.30\nsurcharge = 0.04\nwithholding_rate = 0.01'
+    "\nperp_withholding_rate = 0"
+    '\ntax_year_start = "04-01"\ntax_year_tz = "Asia/Kolkata"'
+)
 
 
 def config(script: list[list[str]], end: date, close: bool, tmp: Path, tax: str) -> RunConfig:
@@ -181,7 +187,7 @@ def test_case_a_perp_gain_is_taxed_spot_loss_is_not(case_a: RunData) -> None:
     assert by_symbol["BTCUSDT"] == pytest.approx(0.0, abs=TOL)  # no offset of the perp gain
     funding = taxes.filter(pl.col("tag") == "funding")
     assert (-funding["cash_flow"]).to_list() == pytest.approx([0.003744], abs=TOL)
-    withheld = taxes.filter(pl.col("tag") == "tds_withheld")
+    withheld = taxes.filter(pl.col("tag") == "withheld")
     assert (-withheld["cash_flow"]).to_list() == pytest.approx([0.80], abs=TOL)
     assert case_a.metrics["cost_tax_usdt"] == pytest.approx(6.243744, abs=TOL)
 
@@ -189,16 +195,17 @@ def test_case_a_perp_gain_is_taxed_spot_loss_is_not(case_a: RunData) -> None:
 def test_case_a_equities(case_a: RunData) -> None:
     assert case_a.equity["equity_pre_tax"][-1] == pytest.approx(2000.012, abs=TOL)
     assert case_a.equity["equity_after_tax"][-1] == pytest.approx(1993.768256, abs=TOL)
-    # after-tax equity without the TDS receivable: 1993.768256 - 0.80
-    plain = case_a.equity["equity_after_tax"][-1] - case_a.equity["tds_held"][-1]
+    # after-tax equity without the withholding receivable: 1993.768256 - 0.80
+    plain = case_a.equity["equity_after_tax"][-1] - case_a.equity["withheld_held"][-1]
     assert plain == pytest.approx(1992.968256, abs=TOL)
     assert case_a.metrics["final_equity_usdt_after_tax"] == pytest.approx(1993.768256, abs=TOL)
-    assert case_a.metrics["tds_held_end_usdt"] == pytest.approx(0.80, abs=TOL)
+    assert case_a.metrics["withheld_held_end_usdt"] == pytest.approx(0.80, abs=TOL)
     assert case_a.metrics["deferred_tax_usdt"] == pytest.approx(0.0, abs=TOL)
 
 
 def test_case_a_book_balances_at_the_end(case_a: RunData) -> None:
-    # spot 900 + 80 - 0.80 TDS; perp wallet 1000 + 20 + 0.012 - 6.24 - 0.003744; nothing posted
+    # spot 900 + 80 - 0.80 withholding; perp wallet 1000 + 20 + 0.012 - 6.24 - 0.003744; nothing
+    # posted
     assert case_a.metrics["spot_cash_end_usdt"] == pytest.approx(979.2, abs=TOL)
     assert case_a.metrics["perp_wallet_end_usdt"] == pytest.approx(1013.768256, abs=TOL)
     assert case_a.metrics["perp_margin_end_usdt"] == pytest.approx(0.0, abs=TOL)
@@ -213,7 +220,7 @@ def test_case_b_loss_gain_unrealised_nothing_taxed(case_b: RunData) -> None:
     paid = {r["tag"]: -r["cash_flow"] for r in taxes.iter_rows(named=True)}
     assert paid["funding"] == pytest.approx(0.003744, abs=TOL)
     assert paid["disposal"] == pytest.approx(0.0, abs=TOL)  # the perp loss: gain -30, tax 0
-    assert taxes.filter(pl.col("tag") == "tds_withheld").height == 0  # the spot was never sold
+    assert taxes.filter(pl.col("tag") == "withheld").height == 0  # the spot was never sold
     assert case_b.metrics["deferred_tax_usdt"] == pytest.approx(9.36, abs=TOL)
     liq = case_b.metrics["final_equity_usdt_after_tax_liquidation"]
     assert liq == pytest.approx(1990.648256, abs=TOL)
@@ -265,9 +272,12 @@ def test_transfer_larger_than_available_is_rejected_and_the_run_continues(tmp_pa
     assert "901 USDT to perp (rejected: insufficient_funds)" in data.report
 
 
-def test_india_spec_business_runs_on_a_mixed_book(tmp_path: Path) -> None:
+def test_yearly_net_runs_on_a_mixed_book(tmp_path: Path) -> None:
     """Smoke: the model-level perp events (symbol "PERP") are routed to the perp book."""
-    tax = 'model = "india_spec_business"'
+    tax = (
+        'model = "yearly_net"\nrate = 0.30\nsurcharge = 0.04\nwithholding_rate = 0.01'
+        '\ncarry_forward_years = 4\ntax_year_start = "04-01"\ntax_year_tz = "Asia/Kolkata"'
+    )
     data = run("a", [HEDGE], date(2024, 1, 5), True, tmp_path, tax)
     assert data.equity["equity_pre_tax"][-1] == pytest.approx(2000.012, abs=TOL)
     assert data.equity["equity_after_tax"][-1] <= 2000.012 + TOL

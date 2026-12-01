@@ -19,13 +19,13 @@ from bt.core.types import (
     Side,
     Step,
 )
-from bt.costs.tax import IndiaVDA
 from bt.execution.broker import BacktestBroker, Broker
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
+from tests.support.tax_settings import per_disposal
 
 T0 = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -713,7 +713,7 @@ def _taxed(
         FixedBps(0),
         FakeView(0.0, {"AAAUSDT": held}),
         log,
-        tax=IndiaVDA(),
+        tax=per_disposal(),
         lots=lots,
     )
     b.process(Step(T0, {}, []))
@@ -772,7 +772,7 @@ def test_tax_settle_at_close_withholds() -> None:
 def test_tax_and_lots_must_come_together() -> None:
     args = ([AAA], VenueFees(), FixedBps(10), FakeView(), EventLog())
     with pytest.raises(ExecutionError):
-        BrokerSim(*args, tax=IndiaVDA())
+        BrokerSim(*args, tax=per_disposal())
     with pytest.raises(ExecutionError):
         BrokerSim(*args, lots=FifoLotBook())
 

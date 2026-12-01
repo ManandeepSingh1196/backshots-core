@@ -15,8 +15,9 @@ Equity d0..d3 = 1000 (d3: 400 + 5*20 + 10*50). CCC is delisted at d4, before any
   "zero":  write-off drops the held value 10 * 50 = 500 -> d4 equity 400 + 100 = 500.
            d5: close_at_end sells BBB 5 @20 = 100, cash 500; final equity 500.
   "last":  CCC sold 10 @50 at d4 (no fee, no slippage): cash 900, equity 1000; final 1000.
-           With india_vda (rate 0.30, cess 0.04, TDS 1%): CCC gain 0 -> tax 0, TDS 1% * 500 = 5;
-           BBB's close-out sale 5 @20 gain 0 -> tax 0, TDS 1% * 100 = 1. TDS held 6 at the end:
+           With per_disposal (rate 0.30, surcharge 0.04, withholding 1%): CCC gain 0 -> tax 0,
+           withholding 1% * 500 = 5;
+           BBB's close-out sale 5 @20 gain 0 -> tax 0, withholding 1% * 100 = 1. Held 6 at the end:
            cash 1000 - 6 = 994 -> equity 994, after-tax equity 994 + 6 = 1000.
 """
 
@@ -176,7 +177,10 @@ max_drawdown_kill = "off"
 {engine}
 """
 
-VDA = 'model = "india_vda"\nrate = 0.30\ncess = 0.04\ntds_rate = 0.01'
+VDA = (
+    'model = "per_disposal"\nrate = 0.30\nsurcharge = 0.04\nwithholding_rate = 0.01'
+    '\ntax_year_start = "04-01"\ntax_year_tz = "Asia/Kolkata"'
+)
 THREE = '["AAAUSDT", "BBBUSDT", "CCCUSDT"]'
 
 
@@ -287,27 +291,27 @@ def test_last_mark_sells_at_last_close(last: RunData) -> None:
     assert last.equity["cash"].to_list()[4] == pytest.approx(900.0, abs=TOL)
 
 
-def test_last_mark_with_india_vda(last_vda: RunData) -> None:
+def test_last_mark_with_per_disposal(last_vda: RunData) -> None:
     taxes = last_vda.trades.filter(pl.col("event") == "tax")
     assert sum(r for r in taxes.filter(pl.col("tag") == "disposal")["cash_flow"].to_list()) == 0.0
-    tds = taxes.filter(pl.col("tag") == "tds_withheld")["cash_flow"].to_list()
+    tds = taxes.filter(pl.col("tag") == "withheld")["cash_flow"].to_list()
     assert tds == pytest.approx([-5.0, -1.0], abs=TOL)  # 1% of 500 (CCC at d4), 1% of 100 (BBB d5)
-    tds_col = last_vda.equity["tds_held"].to_list()
+    tds_col = last_vda.equity["withheld_held"].to_list()
     assert tds_col[3] == 0.0
     assert tds_col[4] == pytest.approx(5.0, abs=TOL)
     assert tds_col[5] == pytest.approx(6.0, abs=TOL)
     equity_after = last_vda.equity["equity_after_tax"].to_list()
-    assert equity_after[-1] == pytest.approx(1000.0, abs=TOL)  # equity 994 + tds_held 6
+    assert equity_after[-1] == pytest.approx(1000.0, abs=TOL)  # equity 994 + withheld_held 6
     assert last_vda.equity["cash"].to_list()[-1] == pytest.approx(994.0, abs=TOL)
     assert last_vda.metrics["cost_tax_usdt"] == pytest.approx(0.0, abs=TOL)
 
 
-def test_zero_mark_with_india_vda_has_no_tax_event(tmp_path: Path) -> None:
+def test_zero_mark_with_per_disposal_has_no_tax_event(tmp_path: Path) -> None:
     d = run(tmp_path, "zv", tax=VDA)
     tax_rows = d.trades.filter(pl.col("event") == "tax")
     assert "CCCUSDT" not in tax_rows["symbol"].to_list()  # the write-off is not a disposal
-    assert d.equity["tds_held"][4] == 0.0  # and withholds nothing
-    assert d.equity["tds_held"][5] == pytest.approx(1.0, abs=TOL)  # only BBB's close-out sale
+    assert d.equity["withheld_held"][4] == 0.0  # and withholds nothing
+    assert d.equity["withheld_held"][5] == pytest.approx(1.0, abs=TOL)  # only BBB's close-out sale
     assert d.metrics["cost_tax_usdt"] == pytest.approx(0.0, abs=TOL)
 
 

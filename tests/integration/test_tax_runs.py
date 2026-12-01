@@ -1,4 +1,4 @@
-"""india_vda spot runs end to end through run_backtest, simulate and run_gate (ticket T073).
+"""per_disposal spot runs end to end through run_backtest, simulate and run_gate (ticket T073).
 
 The two-FY run uses a tiny synthetic catalog (zero fees, zero slippage, flat daily bars) with
 numbers worked out by hand in the comments; the golden_m2 runs check structure.
@@ -16,7 +16,6 @@ import pytest
 
 from bt.core.events import EventLog
 from bt.core.types import Bar, Instrument, InstrumentKind, Order, Side
-from bt.costs.tax import IndiaVDA
 from bt.data.catalog import Catalog
 from bt.data.validate import KLINE_SCHEMA
 from bt.engine.backtest import run_backtest
@@ -40,6 +39,7 @@ from tests.support.make_golden_fixture import FIXTURE_DIR
 from tests.support.memory_feed import MemoryFeed
 from tests.support.scripted import ScriptedStrategy
 from tests.support.target_weights import TestWeights
+from tests.support.tax_settings import PER_DISPOSAL_DICT, PER_DISPOSAL_SET, per_disposal, tax_dict
 
 TOL = 1e-9
 REGISTERED = (BuyOnce, TestWeights)  # importing them registers the test strategies
@@ -58,7 +58,7 @@ def golden(tax: str) -> RunConfig:
             },
             "universe": {"symbols": ["BBBUSDT", "AAAUSDT"], "kind": "spot"},
             "params": {"buys": {"AAAUSDT": 5.0, "BBBUSDT": 100.0}},
-            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}, "tax": {"model": tax}},
+            "costs": {"slippage": {"model": "fixed_bps", "bps": 10}, "tax": tax_dict(tax)},
         }
     )
 
@@ -68,7 +68,7 @@ def run(tax: str, tmp: Path, name: str = "r"):
 
 
 def test_pre_tax_metrics_equal_the_tax_none_run(tmp_path: Path) -> None:
-    taxed = run("india_vda", tmp_path, "a").metrics
+    taxed = run("per_disposal", tmp_path, "a").metrics
     none = run("none", tmp_path, "b").metrics
     keys = [k for k in none if k.endswith("_pre_tax")]
     assert keys
@@ -78,7 +78,7 @@ def test_pre_tax_metrics_equal_the_tax_none_run(tmp_path: Path) -> None:
 
 
 def test_cost_tax_is_the_sum_of_disposal_cash_flows(tmp_path: Path) -> None:
-    res = run("india_vda", tmp_path)
+    res = run("per_disposal", tmp_path)
     data = read_run(res.run_dir)
     disposals = data.trades.filter(pl.col("tag") == "disposal")
     assert disposals.height >= 1
@@ -91,7 +91,7 @@ def test_cost_tax_is_the_sum_of_disposal_cash_flows(tmp_path: Path) -> None:
 
 
 def test_every_sell_has_exactly_one_disposal_row(tmp_path: Path) -> None:
-    trades = read_run(run("india_vda", tmp_path).run_dir).trades
+    trades = read_run(run("per_disposal", tmp_path).run_dir).trades
     sells = trades.filter((pl.col("tag") == "close_at_end") | (pl.col("side") == "sell"))
     disposals = trades.filter(pl.col("tag") == "disposal")
     assert sells.height >= 1
@@ -99,15 +99,15 @@ def test_every_sell_has_exactly_one_disposal_row(tmp_path: Path) -> None:
     assert sorted(disposals["symbol"].to_list()) == sorted(sells["symbol"].to_list())
 
 
-def test_two_india_vda_runs_are_byte_identical(tmp_path: Path) -> None:
-    a = run("india_vda", tmp_path, "a").run_dir
-    b = run("india_vda", tmp_path, "b").run_dir
+def test_two_per_disposal_runs_are_byte_identical(tmp_path: Path) -> None:
+    a = run("per_disposal", tmp_path, "a").run_dir
+    b = run("per_disposal", tmp_path, "b").run_dir
     for name in DETERMINISTIC_FILES:
         assert (a / name).read_bytes() == (b / name).read_bytes(), name
 
 
-def test_simulate_matches_run_backtest_with_india_vda(tmp_path: Path) -> None:
-    cfg = golden("india_vda")
+def test_simulate_matches_run_backtest_with_per_disposal(tmp_path: Path) -> None:
+    cfg = golden("per_disposal")
     sim = simulate(cfg, data_dir=FIXTURE_DIR, access="validation")
     res = run_backtest(cfg, data_dir=FIXTURE_DIR, runs_dir=tmp_path)
     for k, v in sim.metrics.items():
@@ -123,11 +123,11 @@ def test_simulate_matches_run_backtest_with_india_vda(tmp_path: Path) -> None:
 # Equity 100 USDT (8500 INR at 85). test_weights targets decided at each bar's close:
 #   03-29: 0.5 -> buys 0.5 at 03-30 open 100 (cash 50).
 #   03-30: 0   -> sells 0.5 at 03-31 open 120, before FY2024 ends (31 Mar 18:30Z). Proceeds 60,
-#                 gain 10, tax 10 * 0.30 * 1.04 = 3.12, TDS 1% of 60 = 0.60; cash 106.28.
-#   03-31: 0.5 -> 04-01: TDS 0.60 released (filed under FY2024); buys q = floor(0.5 * 106.28 /
+#                 gain 10, tax 10 * 0.30 * 1.04 = 3.12, withholding 1% of 60 = 0.60; cash 106.28.
+# 03-31: 0.5 -> 04-01: withholding 0.60 released (filed under FY2024); buys q = floor(0.5 * 106.28 /
 #                 120 / 0.001) * 0.001 = 0.442 at 120 (cost 53.04).
 #   04-02: 0   -> sells 0.442 at 04-03 open 150. Proceeds 66.30, gain 0.442 * 30 = 13.26,
-#                 tax 13.26 * 0.312 = 4.13712 (FY2025), TDS 0.663 withheld, not yet released.
+# tax 13.26 * 0.312 = 4.13712 (FY2025), withholding 0.663 withheld, not yet released.
 PRICES = [100.0, 100.0, 120.0, 120.0, 150.0, 150.0]
 T0 = datetime(2025, 3, 29, tzinfo=UTC)
 
@@ -194,7 +194,7 @@ def two_fy_config() -> RunConfig:
             },
             "costs": {
                 "slippage": {"model": "fixed_bps", "bps": 0},
-                "tax": {"model": "india_vda"},
+                "tax": PER_DISPOSAL_DICT,
                 "ramp": {"model": "assumed"},
             },
             "engine": {"gap_buffer": 0, "max_drawdown_kill": "off"},
@@ -207,20 +207,20 @@ def test_two_fiscal_years_metrics_and_report(tmp_path: Path) -> None:
     res = run_backtest(two_fy_config(), data_dir=data, runs_dir=tmp_path / "r")
     m = res.metrics
     assert m["tax_period_2024_usdt"] == pytest.approx(3.12, abs=TOL)
-    assert m["tds_withheld_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
-    assert m["tds_released_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["withheld_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
+    assert m["withheld_released_period_2024_usdt"] == pytest.approx(0.60, abs=TOL)
     assert m["tax_period_2025_usdt"] == pytest.approx(4.13712, abs=TOL)
-    assert m["tds_withheld_period_2025_usdt"] == pytest.approx(0.663, abs=TOL)
-    assert m["tds_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
+    assert m["withheld_period_2025_usdt"] == pytest.approx(0.663, abs=TOL)
+    assert m["withheld_released_period_2025_usdt"] == pytest.approx(0.0, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(3.12 + 4.13712, abs=TOL)
     report = read_run(res.run_dir).report
     assert (
-        "2024-25  tax 265.20 INR  TDS withheld 51.00 INR  TDS released (for this FY) 51.00 INR"
-        in report
+        "2024-25  tax 265.20 INR  withheld 51.00 INR"
+        "  withholding released (for this year) 51.00 INR" in report
     )
     assert (
-        "2025-26  tax 351.66 INR  TDS withheld 56.36 INR  TDS released (for this FY) 0.00 INR"
-        in report
+        "2025-26  tax 351.66 INR  withheld 56.36 INR"
+        "  withholding released (for this year) 0.00 INR" in report
     )
 
 
@@ -241,7 +241,7 @@ def test_default_ramp_on_tax_none_fiat_keys(tmp_path: Path) -> None:
     assert m["return_after_ramp_after_tax"] == pytest.approx(0.2127757, abs=1e-6)
 
 
-def test_india_vda_simulate_worker_parity() -> None:
+def test_per_disposal_simulate_worker_parity() -> None:
     # Spawned workers only know the shipped strategies, so use ma_cross on the crosscheck data.
     def job(fast: int) -> SimJob:
         c = load_config(
@@ -253,7 +253,7 @@ def test_india_vda_simulate_worker_parity() -> None:
                 "run.end=2023-12-31",
                 'universe.symbols=["BTCUSDT", "ETHUSDT"]',
                 "universe.kind=spot",
-                "costs.tax.model=india_vda",
+                PER_DISPOSAL_SET,
                 f"params.fast={fast}",
                 "params.slow=50",
             ],
@@ -267,7 +267,7 @@ def test_india_vda_simulate_worker_parity() -> None:
     assert a[0].metrics["cost_tax_usdt"] > 0
 
 
-def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
+def test_gate_with_per_disposal_evaluates_items_2_to_7(tmp_path: Path) -> None:
     base = [
         "run.strategy=ma_cross",
         "run.start=2023-01-01",
@@ -276,7 +276,7 @@ def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
         "universe.kind=spot",
         "costs.slippage.model=fixed_bps",
         "costs.slippage.bps=5",
-        "costs.tax.model=india_vda",
+        PER_DISPOSAL_SET,
     ]
     out = run_gate(
         load_config(None, base),
@@ -299,7 +299,7 @@ def test_gate_with_india_vda_evaluates_items_2_to_7(tmp_path: Path) -> None:
 # spends every USDT held at submit, so the running cash is 0 once it fills; the broker works in
 # order-id order, so the sale fills first). A buy that needs the sale to fund it is refused at
 # submit (insufficient_cash), so it cannot be tested on this path.
-#   cash: 100 + 130 (sale) - 9.36 (tax) - 1.30 (TDS held) - 100 (buy) = 119.34.
+#   cash: 100 + 130 (sale) - 9.36 (tax) - 1.30 (withholding held) - 100 (buy) = 119.34.
 def test_orders_path_all_cash_buy_beside_taxed_sale_ends_at_hand_cash() -> None:
     btc, eth = (
         replace(zzz(), symbol=s + "USDT", venue_symbol=s + "USDT", base=s) for s in ("BTC", "ETH")
@@ -321,7 +321,7 @@ def test_orders_path_all_cash_buy_beside_taxed_sale_ends_at_hand_cash() -> None:
     }
     log = EventLog()
     pf = Portfolio(200.0, insts)
-    model, lots = IndiaVDA(), FifoLotBook()
+    model, lots = per_disposal(), FifoLotBook()
     broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
     res = run_engine(
         ScriptedStrategy(ScriptedStrategy.Params(), insts, script),
@@ -336,7 +336,7 @@ def test_orders_path_all_cash_buy_beside_taxed_sale_ends_at_hand_cash() -> None:
     assert res.equity[1].cash == pytest.approx(100.0, abs=TOL)
     assert [f.order_id for f in res.fills] == ["b", "a-sell", "b-buy"]
     assert res.equity[2].cash == pytest.approx(119.34, abs=TOL)
-    assert res.equity[2].tds_held == pytest.approx(1.30, abs=TOL)
+    assert res.equity[2].withheld_held == pytest.approx(1.30, abs=TOL)
     assert pf.cash == pytest.approx(119.34, abs=TOL)
 
 
@@ -402,7 +402,7 @@ def test_plugin_flat_tax_costs_exactly_the_hand_number(tmp_path: Path) -> None:
     assert m["cost_tax_usdt"] == pytest.approx(2.0, abs=TOL)
     report = read_run(res.run_dir).report
     assert f"tax: plugin {PLUGIN}" in report.splitlines()
-    assert "India FY" not in report
+    assert "tax year" in report.splitlines()
 
 
 def test_plugin_file_hash_in_meta(tmp_path: Path) -> None:
@@ -445,35 +445,34 @@ def test_plugin_calendar_year_periods(tmp_path: Path) -> None:
     assert m["tax_period_2024_usdt"] == pytest.approx(1.362, abs=TOL)
     assert m["cost_tax_usdt"] == pytest.approx(2.362, abs=TOL)
     lines = read_run(res.run_dir).report.splitlines()
-    assert "tax period" in lines
-    assert "India FY" not in lines
+    assert "tax year" in lines
     assert any(ln.startswith("2023  tax") for ln in lines)
     assert any(ln.startswith("2024  tax") for ln in lines)
 
 
-def test_untagged_events_land_in_the_none_row(tmp_path: Path) -> None:
+def test_untagged_plugin_events_group_by_calendar_year(tmp_path: Path) -> None:
     data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
     cfg = plugin_config(BUY_SELL_RUN, "tests.support.tax_plugin:untagged_flat_tax")
     res = run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "r")
-    assert res.metrics["tax_period_none_usdt"] == pytest.approx(2.0, abs=TOL)
+    assert res.metrics["tax_period_2024_usdt"] == pytest.approx(2.0, abs=TOL)
     lines = read_run(res.run_dir).report.splitlines()
-    assert any(ln.startswith("none  tax") for ln in lines)
+    assert any(ln.startswith("2024  tax") for ln in lines)
 
 
-def test_india_vda_report_labels_india_fy(tmp_path: Path) -> None:
-    res = run("india_vda", tmp_path)
-    assert "India FY" in read_run(res.run_dir).report.splitlines()
+def test_per_disposal_report_labels_split_tax_years(tmp_path: Path) -> None:
+    res = run("per_disposal", tmp_path)
+    assert "tax year" in read_run(res.run_dir).report.splitlines()
 
 
 def test_close_at_end_true_has_zero_deferred_tax_and_equal_finals(tmp_path: Path) -> None:
-    m = run("india_vda", tmp_path).metrics
+    m = run("per_disposal", tmp_path).metrics
     assert m["deferred_tax_usdt"] == 0.0
     assert m["final_equity_usdt_after_tax_liquidation"] == m["final_equity_usdt_after_tax"]
     assert m["final_equity_report_after_tax_liquidation"] == m["final_equity_report_after_tax"]
 
 
 def test_open_positions_report_the_liquidation_value(tmp_path: Path) -> None:
-    cfg = golden("india_vda")
+    cfg = golden("per_disposal")
     cfg = cfg.model_copy(update={"run": cfg.run.model_copy(update={"close_at_end": False})})
     res = run_backtest(cfg, data_dir=FIXTURE_DIR, runs_dir=tmp_path / "open")
     m = res.metrics

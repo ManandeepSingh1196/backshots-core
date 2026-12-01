@@ -35,9 +35,9 @@ from bt.research.simulate import (
 )
 from bt.runs.config import (
     EngineSection,
-    IndiaSpecBusinessConfig,
     PluginTaxConfig,
     RunConfig,
+    YearlyNetTaxConfig,
     load_config,
 )
 from bt.runs.reader import read_run
@@ -271,9 +271,9 @@ model = "fixed_bps"
 bps = 0
 
 [costs.tax]
-model = "india_vda"
+model = "per_disposal"
 rate = 0.30
-cess = 0.04
+surcharge = 0.04
 
 [engine]
 gap_buffer = 0
@@ -317,7 +317,16 @@ def test_simulate_perp_spec_business_matches_run_backtest(
     cfg = perp_tax_config.model_copy(  # the golden config with the business model
         update={
             "costs": perp_tax_config.costs.model_copy(
-                update={"tax": IndiaSpecBusinessConfig(tds_rate=0.0)}
+                update={
+                    "tax": YearlyNetTaxConfig(
+                        rate=0.30,
+                        surcharge=0.04,
+                        withholding_rate=0.0,
+                        carry_forward_years=4,
+                        tax_year_start="04-01",
+                        tax_year_tz="Asia/Kolkata",
+                    )
+                }
             )
         }
     )
@@ -333,8 +342,8 @@ def test_simulate_perp_spec_business_matches_run_backtest(
     assert accruals["notional"].sum() == pytest.approx(15.01, abs=1e-9)
     assert -accruals["cash_flow"].sum() == pytest.approx(4.68312, abs=1e-9)
     assert sim.metrics["tax_period_2023_usdt"] == pytest.approx(4.68312, abs=1e-9)
-    assert "tax: india_spec_business (sensitivity: contested reading)" in data.report
-    assert "India FY" in data.report
+    assert "tax: yearly_net (sensitivity: contested reading)" in data.report
+    assert "tax year" in data.report
     assert "2023-24" in data.report
 
 

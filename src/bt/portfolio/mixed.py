@@ -104,8 +104,8 @@ class MixedPortfolio:
         return self._spot.cash + self._perp.cash
 
     @property
-    def tds_held(self) -> float:
-        return self._spot.tds_held + self._perp.tds_held
+    def withheld_held(self) -> float:
+        return self._spot.withheld_held + self._perp.withheld_held
 
     @property
     def tax_payable(self) -> float:
@@ -202,7 +202,7 @@ class MixedPortfolio:
             slippage_paid=a.slippage_paid + b.slippage_paid,
             funding_paid=a.funding_paid + b.funding_paid,
             tax_paid=a.tax_paid + b.tax_paid,
-            tds_held=a.tds_held + b.tds_held,
+            withheld_held=a.withheld_held + b.withheld_held,
             tax_payable=a.tax_payable + b.tax_payable,
         )
 

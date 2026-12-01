@@ -287,13 +287,15 @@ def test_resolve_latest_skips_unreadable_and_empty(tmp_path: Path) -> None:
     assert resolve_run_ref(runs, "latest") == good
 
 
-def test_read_old_equity_schema_fills_tds_held(tmp_path: Path, result: EngineResult) -> None:
+def test_read_old_equity_schema_fills_withheld_held(tmp_path: Path, result: EngineResult) -> None:
     art = make_artifacts(result)
     out = write_run(tmp_path, RID, art)
-    pl.read_parquet(out / "equity.parquet").drop("tds_held").write_parquet(out / "equity.parquet")
+    pl.read_parquet(out / "equity.parquet").drop("withheld_held").write_parquet(
+        out / "equity.parquet"
+    )
     data = read_run(out)
     assert data.equity.columns == list(art.equity.columns)
-    assert data.equity["tds_held"].to_list() == [0.0] * art.equity.height
+    assert data.equity["withheld_held"].to_list() == [0.0] * art.equity.height
     pl.read_parquet(out / "equity.parquet").drop("cash").write_parquet(out / "equity.parquet")
     with pytest.raises(RunError):
         read_run(out)

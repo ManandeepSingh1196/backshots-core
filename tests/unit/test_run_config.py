@@ -8,15 +8,17 @@ import pytest
 from pydantic import BaseModel
 
 from bt.core.errors import BtError, ConfigError, RunError, StrategyError
+from bt.core.tax import TaxYear
 from bt.research.splits import Splits
 from bt.runs.config import (
     AssumedRampConfig,
     CostsSection,
-    IndiaVdaConfig,
     NoRampConfig,
     NoTaxConfig,
+    PerDisposalTaxConfig,
     PluginTaxConfig,
     RunConfig,
+    YearlyNetTaxConfig,
     config_to_toml,
     load_config,
     parse_override,
@@ -27,6 +29,7 @@ from bt.strategy import registry
 from bt.strategy.base import Intent, NoAction, Strategy
 from bt.strategy.context import Context
 from bt.strategy.registry import register
+from tests.support.tax_settings import PER_DISPOSAL_SET, YEARLY_NET_SET
 
 
 class CfgTest(Strategy):
@@ -92,8 +95,8 @@ global_max_leverage = 2.0
 max_drawdown_kill = 0.40
 """.replace(
     "TAX",
-    '{ model = "india_vda", rate = 0.30, cess = 0.04, perp_taxed_as_vda = true, '
-    "funding_taxable = true, tds_rate = 0.01 }",
+    '{ model = "per_disposal", rate = 0.30, surcharge = 0.04, '
+    "funding_taxable = true, withholding_rate = 0.01 }",
 )
 
 BASE = ["run.strategy=cfgtest", "run.start=2024-01-01", "run.end=2024-01-05"]
@@ -126,10 +129,10 @@ def test_minimal_defaults(tmp_path: Path) -> None:
 
 def test_full_example(tmp_path: Path) -> None:
     c = _load(tmp_path, FULL)
-    assert isinstance(c.costs.tax, IndiaVdaConfig)
+    assert isinstance(c.costs.tax, PerDisposalTaxConfig)
     assert c.costs.tax.rate == pytest.approx(0.30, abs=1e-12)
-    assert c.costs.tax.cess == pytest.approx(0.04, abs=1e-12)
-    assert c.costs.tax.tds_rate == pytest.approx(0.01, abs=1e-12)
+    assert c.costs.tax.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert c.costs.tax.withholding_rate == pytest.approx(0.01, abs=1e-12)
     assert c.run.start == date(2020, 1, 1)
 
 
@@ -237,7 +240,7 @@ def _bad(tmp_path: Path, text: str, overrides: list[str] | None = None) -> None:
         ["costs.slippage.bps=10000"],
         ["costs.slippage.bps=-1"],
         ['costs.tax={model="us"}'],
-        ['costs.tax={model="india_vda",rate=1}'],
+        ['costs.tax={model="per_disposal",rate=1}'],
         ["engine.max_drawdown_kill=0"],
         ["engine.max_drawdown_kill=1.5"],
         ["engine.max_drawdown_kill=no"],
@@ -277,7 +280,7 @@ def test_rejections_files(tmp_path: Path) -> None:
 
 
 def test_tax_unknown_model_names_allowed(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="india_vda"):
+    with pytest.raises(ConfigError, match="per_disposal"):
         _load(tmp_path, MINIMAL, ['costs.tax={model="us"}'])
 
 
@@ -522,54 +525,120 @@ def test_ramp_none_and_rejections(tmp_path: Path) -> None:
 
 
 def test_fees_deductible(tmp_path: Path) -> None:
-    assert IndiaVdaConfig().fees_deductible is False
-    c = _load(tmp_path, MINIMAL, ['costs.tax={model="india_vda",fees_deductible=true}'])
-    assert isinstance(c.costs.tax, IndiaVdaConfig)
+    assert PD.fees_deductible is False
+    c = _load(tmp_path, MINIMAL, ['costs.tax={model="per_disposal",rate=0.3,fees_deductible=true}'])
+    assert isinstance(c.costs.tax, PerDisposalTaxConfig)
     assert c.costs.tax.fees_deductible is True
 
 
-def test_perp_india_vda_accepted_unless_not_taxed_as_vda(tmp_path: Path) -> None:
-    c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=india_vda"])
-    assert c.costs.tax == IndiaVdaConfig()
-    assert IndiaVdaConfig().perp_tds_rate == 0.0
+PD = PerDisposalTaxConfig(
+    rate=0.30,
+    surcharge=0.04,
+    withholding_rate=0.01,
+    tax_year_start="04-01",
+    tax_year_tz="Asia/Kolkata",
+)
+
+
+def test_perp_per_disposal_accepted(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ["universe.kind=perp", PER_DISPOSAL_SET])
+    assert c.costs.tax == PD
+    assert PD.perp_withholding_rate == 0.0
     c = _load(
         tmp_path,
         MINIMAL,
-        ["universe.kind=perp", "costs.tax.model=india_vda", "costs.tax.perp_tds_rate=0.01"],
+        ["universe.kind=perp", PER_DISPOSAL_SET, "costs.tax.perp_withholding_rate=0.01"],
     )
-    assert isinstance(c.costs.tax, IndiaVdaConfig)
-    assert c.costs.tax.perp_tds_rate == pytest.approx(0.01, abs=1e-12)
-    with pytest.raises(ConfigError, match="use india_spec_business or a tax plugin"):
-        _load(
-            tmp_path,
-            MINIMAL,
-            [
-                "universe.kind=perp",
-                "costs.tax.model=india_vda",
-                "costs.tax.perp_taxed_as_vda=false",
-            ],
-        )
-    spot = _load(
-        tmp_path, MINIMAL, ["costs.tax.model=india_vda", "costs.tax.perp_taxed_as_vda=false"]
-    )
-    assert isinstance(spot.costs.tax, IndiaVdaConfig)
+    assert isinstance(c.costs.tax, PerDisposalTaxConfig)
+    assert c.costs.tax.perp_withholding_rate == pytest.approx(0.01, abs=1e-12)
     with pytest.raises(ConfigError):
-        _load(tmp_path, MINIMAL, ["costs.tax.model=india_vda", "costs.tax.perp_tds_rate=1.0"])
+        _load(tmp_path, MINIMAL, [PER_DISPOSAL_SET, "costs.tax.perp_withholding_rate=1.0"])
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp"])
     assert c.costs.tax.model == "none"
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp", "costs.tax.model=none"])
     assert c.costs.tax.model == "none"
-    c = _load(tmp_path, MINIMAL, ["universe.kind=spot", "costs.tax.model=india_vda"])
-    assert c.costs.tax == IndiaVdaConfig()
+    c = _load(tmp_path, MINIMAL, ["universe.kind=spot", PER_DISPOSAL_SET])
+    assert c.costs.tax == PD
 
 
-def test_override_none_to_vda_defaults(tmp_path: Path) -> None:
-    c = _load(tmp_path, MINIMAL, ["costs.tax.model=india_vda"])
-    assert c.costs.tax == IndiaVdaConfig()
-    assert isinstance(c.costs.tax, IndiaVdaConfig)
+def test_override_none_to_per_disposal(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, [PER_DISPOSAL_SET])
+    assert c.costs.tax == PD
+    assert isinstance(c.costs.tax, PerDisposalTaxConfig)
     assert c.costs.tax.rate == pytest.approx(0.30, abs=1e-12)
-    assert c.costs.tax.cess == pytest.approx(0.04, abs=1e-12)
-    assert c.costs.tax.tds_rate == pytest.approx(0.01, abs=1e-12)
+    assert c.costs.tax.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert c.costs.tax.withholding_rate == pytest.approx(0.01, abs=1e-12)
+
+
+def test_tax_defaults_other_than_rate(tmp_path: Path) -> None:
+    c = _load(tmp_path, MINIMAL, ['costs.tax={model="per_disposal",rate=0.2}'])
+    assert c.costs.tax == PerDisposalTaxConfig(rate=0.2)
+    assert isinstance(c.costs.tax, PerDisposalTaxConfig)
+    assert (c.costs.tax.surcharge, c.costs.tax.withholding_rate) == (0.0, 0.0)
+    assert c.costs.tax.perp_withholding_rate == 0.0
+    assert (c.costs.tax.tax_year_start, c.costs.tax.tax_year_tz) == ("01-01", "UTC")
+    assert c.costs.tax.funding_taxable is True
+    assert c.costs.tax.fees_deductible is False
+    assert c.costs.tax.tax_year() == TaxYear(1, 1, "UTC")
+    y = _load(tmp_path, MINIMAL, ['costs.tax={model="yearly_net",rate=0.2,carry_forward_years=2}'])
+    assert y.costs.tax == YearlyNetTaxConfig(rate=0.2, carry_forward_years=2)
+
+
+@pytest.mark.parametrize(
+    "tax",
+    [
+        'costs.tax={model="per_disposal"}',
+        'costs.tax={model="per_disposal",surcharge=0.04}',
+        'costs.tax={model="yearly_net",carry_forward_years=4}',
+        'costs.tax={model="yearly_net",rate=0.3}',
+    ],
+)
+def test_rate_and_carry_forward_years_are_required(tmp_path: Path, tax: str) -> None:
+    with pytest.raises(ConfigError, match="missing required key"):
+        _load(tmp_path, MINIMAL, [tax])
+
+
+@pytest.mark.parametrize("model", ["per_disposal", "yearly_net"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'tax_year_start="13-01"',
+        'tax_year_start="02-30"',
+        'tax_year_start="02-29"',
+        'tax_year_start="April"',
+        'tax_year_start="4-1"',
+        'tax_year_tz="Mars/Olympus"',
+    ],
+)
+def test_invalid_tax_year_is_a_config_error(tmp_path: Path, model: str, extra: str) -> None:
+    carry = ",carry_forward_years=1" if model == "yearly_net" else ""
+    with pytest.raises(ConfigError):
+        _load(tmp_path, MINIMAL, [f'costs.tax={{model="{model}",rate=0.3{carry},{extra}}}'])
+
+
+# Each pre-0.3.0 name, spelled in pieces so this file does not need a country name either.
+_OLD_MODEL_A = "ind" + "ia_vda"
+_OLD_MODEL_B = "ind" + "ia_spec_business"
+
+
+@pytest.mark.parametrize(
+    ("tax", "old", "new"),
+    [
+        (f'{{model="{_OLD_MODEL_A}"}}', _OLD_MODEL_A, "per_disposal"),
+        (f'{{model="{_OLD_MODEL_B}",rate=0.3,carry_forward_years=4}}', _OLD_MODEL_B, "yearly_net"),
+        ('{model="per_disposal",rate=0.3,ce' + "ss=0.04}", "ce" + "ss", "surcharge"),
+        ('{model="per_disposal",rate=0.3,tds_rate=0.01}', "tds_rate", "withholding_rate"),
+        (
+            '{model="per_disposal",rate=0.3,perp_tds_rate=0.01}',
+            "perp_tds_rate",
+            "perp_withholding_rate",
+        ),
+        ('{model="per_disposal",rate=0.3,perp_taxed_as_vda=true}', "perp_taxed_as_vda", "removed"),
+    ],
+)
+def test_old_tax_names_give_a_rename_hint(tmp_path: Path, tax: str, old: str, new: str) -> None:
+    with pytest.raises(ConfigError, match=rf"(?s){old}.*{new}.*CHANGELOG 0\.3\.0"):
+        _load(tmp_path, MINIMAL, [f"costs.tax={tax}"])
 
 
 def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:
@@ -577,7 +646,7 @@ def test_ramp_and_fees_round_trip(tmp_path: Path) -> None:
         [],
         ['costs.ramp={model="none"}'],
         ['costs.ramp={model="assumed",on_bps=50.5,off_bps=0,label="x \\"q\\""}'],
-        ['costs.tax={model="india_vda",fees_deductible=true}'],
+        ['costs.tax={model="per_disposal",rate=0.3,fees_deductible=true}'],
     ):
         c = _load(tmp_path, MINIMAL, ov)
         assert RunConfig.model_validate(tomllib.loads(config_to_toml(c))) == c
@@ -885,24 +954,33 @@ def test_venue_symbols_validated(field: str) -> None:
         load_config(None, [*BASE, f'universe.{field}=["BTCUSDT", "BTCUSDT"]'])
 
 
-def test_india_spec_business_config(tmp_path: Path) -> None:
+def test_yearly_net_config(tmp_path: Path) -> None:
     for kind in ("spot", "perp"):
-        c = _load(
-            tmp_path, MINIMAL, [f"universe.kind={kind}", "costs.tax.model=india_spec_business"]
-        )
+        c = _load(tmp_path, MINIMAL, [f"universe.kind={kind}", YEARLY_NET_SET])
         tax = c.costs.tax
-        assert tax.model == "india_spec_business"
-        assert (tax.rate, tax.cess, tax.tds_rate, tax.carry_forward_years) == (0.30, 0.04, 0.01, 4)
+        assert tax.model == "yearly_net"
+        assert (tax.rate, tax.surcharge, tax.withholding_rate, tax.carry_forward_years) == (
+            0.30,
+            0.04,
+            0.01,
+            4,
+        )
     c = _load(
         tmp_path,
         MINIMAL,
-        ["costs.tax.model=india_spec_business", "costs.tax.carry_forward_years=0"],
+        [YEARLY_NET_SET, "costs.tax.carry_forward_years=0"],
     )
-    assert c.costs.tax.model == "india_spec_business"
+    assert c.costs.tax.model == "yearly_net"
     assert c.costs.tax.carry_forward_years == 0
-    for bad in ("carry_forward_years=-1", "rate=1.0", "cess=-0.1", "tds_rate=1.0", "x=1"):
+    for bad in (
+        "carry_forward_years=-1",
+        "rate=1.0",
+        "surcharge=-0.1",
+        "withholding_rate=1.0",
+        "x=1",
+    ):
         with pytest.raises(ConfigError):
-            _load(tmp_path, MINIMAL, ["costs.tax.model=india_spec_business", f"costs.tax.{bad}"])
+            _load(tmp_path, MINIMAL, [YEARLY_NET_SET, f"costs.tax.{bad}"])
     # the default stays none
     assert _load(tmp_path, MINIMAL, []).costs.tax.model == "none"
 

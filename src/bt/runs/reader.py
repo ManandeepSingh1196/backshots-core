@@ -73,8 +73,8 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         df = pl.read_parquet(run_dir / name)
     except (OSError, pl.exceptions.PolarsError) as exc:
         raise RunError(f"cannot read {name} in {run_dir}: {exc}") from exc
-    if name == "equity.parquet" and df.columns == [c for c in schema if c != "tds_held"]:
-        df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("tds_held"))  # pre-M8 run
+    if name == "equity.parquet" and df.columns == [c for c in schema if c != "withheld_held"]:
+        df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("withheld_held"))  # pre-M8 run
     if df.columns[-1:] == ["book"]:  # a mixed run's trades / orders
         schema = {"trades.parquet": TRADES_MIXED_SCHEMA, "orders.parquet": ORDERS_MIXED_SCHEMA}.get(
             name, schema

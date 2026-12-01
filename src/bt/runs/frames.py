@@ -50,7 +50,7 @@ EQUITY_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
         "slippage_paid": _F,
         "funding_paid": _F,
         "tax_paid": _F,
-        "tds_held": _F,
+        "withheld_held": _F,
     }
 )
 TRADES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
@@ -120,11 +120,11 @@ def equity_frame(
 ) -> pl.DataFrame:
     """One row per EquitySnapshot; ts is the bar open, close_ts = ts + timeframe.
 
-    equity_after_tax is equity + tds_held - tax_payable; equity_pre_tax is the shadow run's
+    equity_after_tax is equity + withheld_held - tax_payable; equity_pre_tax is the shadow run's
     equity when `pre_tax` is given, else equity + tax_paid - tax_payable."""
     snaps = result.equity
     delta = TIMEFRAME_DELTA[timeframe]
-    after = [s.equity + s.tds_held - s.tax_payable for s in snaps]
+    after = [s.equity + s.withheld_held - s.tax_payable for s in snaps]
     cols: Mapping[str, Sequence[object]] = {
         "ts": [s.ts for s in snaps],
         "close_ts": [s.ts + delta for s in snaps],
@@ -139,7 +139,7 @@ def equity_frame(
         "slippage_paid": [s.slippage_paid for s in snaps],
         "funding_paid": [s.funding_paid for s in snaps],
         "tax_paid": [s.tax_paid for s in snaps],
-        "tds_held": [s.tds_held for s in snaps],
+        "withheld_held": [s.withheld_held for s in snaps],
     }
     return _frame(cols, EQUITY_SCHEMA)
 
@@ -151,8 +151,8 @@ def _liq_rank(phase: str) -> int:
 def trades_frame(result: EngineResult) -> pl.DataFrame:
     """One row per fill, funding payment, liquidation and tax event, sorted by (ts, rank).
 
-    Rank: tds_released -1, funding 0, open-phase liquidation 1, fill 2, range-phase
-    liquidation 3. A disposal or tds_withheld row has its fill's rank and follows the last fill
+    Rank: withholding_released -1, funding 0, open-phase liquidation 1, fill 2, range-phase
+    liquidation 3. A disposal or withheld row has its fill's rank and follows the last fill
     of the same symbol and ts (else the end of rank 2); the tax row's side is null. On spot
     cash_flow is signed (BUY pays notional + fee); on perps it is the change in wallet cash:
     a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost."""
@@ -209,7 +209,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
             )
         )
     # Each disposal takes the next closing source of its (ts, symbol): a SELL fill on spot; on
-    # perps a fill against the held side or a liquidation, in event order. Its tds_withheld
+    # perps a fill against the held side or a liquidation, in event order. Its withheld
     # follows it; a funding tax row sits with its funding row.
     sources = _disposal_sources(result, is_perp)
     used: dict[tuple[datetime, str], int] = {}
@@ -222,7 +222,7 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
             n = used.get(key, 0)
             used[key] = n + 1
             current[key] = queue[n] if n < len(queue) else end
-        if e.kind == "tds_released":
+        if e.kind == "withholding_released":
             rank, sub = -1, 0
         elif e.kind == "funding":
             rank, sub = 0, 0
