@@ -331,7 +331,9 @@ def test_read_0_2_taxed_run_translates_its_tax_table(tmp_path: Path, result: Eng
     (out / "config.toml").write_text(new, encoding="utf-8")
     tax = read_run(out).config.costs.tax
     assert isinstance(tax, PerDisposalTaxConfig)
-    assert (tax.rate, tax.surcharge, tax.withholding_rate) == (0.25, 0.04, 0.02)
+    assert tax.rate == pytest.approx(0.25, abs=1e-12)
+    assert tax.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert tax.withholding_rate == pytest.approx(0.02, abs=1e-12)
     assert tax.perp_withholding_rate == pytest.approx(0.005, abs=1e-12)
     assert (tax.tax_year_start, tax.tax_year_tz) == ("04-01", "Asia/Kolkata")
     spec = (
@@ -341,11 +343,9 @@ def test_read_0_2_taxed_run_translates_its_tax_table(tmp_path: Path, result: Eng
     (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {spec}", text))
     tax2 = read_run(out).config.costs.tax
     assert isinstance(tax2, YearlyNetTaxConfig)
-    assert (tax2.carry_forward_years, tax2.withholding_rate, tax2.tax_year_tz) == (
-        2,
-        0.01,
-        "Asia/Kolkata",
-    )
+    assert tax2.carry_forward_years == 2
+    assert tax2.withholding_rate == pytest.approx(0.01, abs=1e-12)
+    assert tax2.tax_year_tz == "Asia/Kolkata"
     # without the keys, the 0.2 defaults apply
     bare = '{ model = "india_vda" }'
     (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {bare}", text))

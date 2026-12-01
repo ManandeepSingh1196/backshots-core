@@ -77,7 +77,7 @@ def test_walkthrough_two_sells_and_release() -> None:
     assert len(ev2) == 2
     d = _ev(ev2, "disposal")
     assert d.taxable_amount == pytest.approx(-15.0, abs=TOL)
-    assert d.tax == 0.0
+    assert d.tax == pytest.approx(0.0, abs=1e-12)
     assert _ev(ev2, "withheld").tax == pytest.approx(0.60, abs=TOL)
     assert ev[0].tax + d.tax == pytest.approx(10.92, abs=TOL)
     assert m.withheld_held() == pytest.approx(2.70, abs=TOL)
@@ -92,7 +92,7 @@ def test_walkthrough_two_sells_and_release() -> None:
     assert rel.taxable_amount == pytest.approx(2.70, abs=TOL)
     assert rel.ts == t3
     assert m.on_period_end(t3) == []
-    assert m.withheld_held() == 0.0
+    assert m.withheld_held() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_fy_split_and_release_order() -> None:
@@ -126,7 +126,7 @@ def test_exact_boundary_zero_gain() -> None:
     m, lots = per_disposal(), FifoLotBook()
     m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1)), lots, _inst())
     ev = m.on_fill(_fill(Side.SELL, 1.0, 100.0, _d(2024, 6, 1)), lots, _inst())
-    assert _ev(ev, "disposal").tax == 0.0
+    assert _ev(ev, "disposal").tax == pytest.approx(0.0, abs=1e-12)
     assert _ev(ev, "withheld").tax == pytest.approx(1.0, abs=TOL)
 
 
@@ -161,7 +161,7 @@ def test_sale_withholding_pure() -> None:
         0.70, abs=TOL
     )
     assert lots.lots("BTCUSDT") == before
-    assert m.withheld_held() == 0.0
+    assert m.withheld_held() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_report_currency_display_values() -> None:
@@ -220,7 +220,7 @@ def test_loss_then_gain_gain_taxed_in_full() -> None:
     m.on_fill(_fill(Side.BUY, 1.0, 200.0, _d(2024, 5, 2)), lots, _inst())
     e1 = m.on_fill(_fill(Side.SELL, 1.0, 80.0, _d(2024, 6, 1)), lots, _inst())
     assert _ev(e1, "disposal").taxable_amount == pytest.approx(-20.0, abs=TOL)
-    assert _ev(e1, "disposal").tax == 0.0
+    assert _ev(e1, "disposal").tax == pytest.approx(0.0, abs=1e-12)
     e2 = m.on_fill(_fill(Side.SELL, 1.0, 250.0, _d(2024, 7, 1)), lots, _inst())
     assert _ev(e2, "disposal").taxable_amount == pytest.approx(50.0, abs=TOL)
     assert _ev(e2, "disposal").tax == pytest.approx(15.6, abs=TOL)
@@ -250,14 +250,14 @@ def test_on_fill_rejects_negative_fee() -> None:
     m, lots = per_disposal(), FifoLotBook()
     with pytest.raises(InvariantError):
         m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1), fee=-0.1), lots, _inst())
-    assert lots.qty("BTCUSDT") == 0.0
+    assert lots.qty("BTCUSDT") == pytest.approx(0.0, abs=1e-12)
 
 
 def test_perp_fill_never_touches_the_spot_lot_book() -> None:
     m, lots = per_disposal(), FifoLotBook()
     perp = _inst(kind=InstrumentKind.PERP)
     assert m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 5, 1)), lots, perp) == []
-    assert lots.qty("BTCUSDT") == 0.0
+    assert lots.qty("BTCUSDT") == pytest.approx(0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -281,13 +281,13 @@ def test_no_tax_inert() -> None:
     assert n.on_fill(_fill(Side.SELL, 1.0, 150.0, _d(2024, 6, 1)), lots, _inst()) == []
     assert n.on_funding("BTCUSDT", _d(2024, 6, 1), 1.0) == []
     assert n.on_period_end(_d(2030, 1, 1)) == []
-    assert n.sale_withholding("BTCUSDT", 1.0, 150.0, 0.0, lots) == 0.0
+    assert n.sale_withholding("BTCUSDT", 1.0, 150.0, 0.0, lots) == pytest.approx(0.0, abs=1e-12)
     assert lots.lots("BTCUSDT") == ((1.0, 100.0, _d(2024, 5, 1)),)
 
 
 def test_fifo_satisfies_lotbook() -> None:
     book: LotBook = FifoLotBook()
-    assert book.qty("X") == 0.0
+    assert book.qty("X") == pytest.approx(0.0, abs=1e-12)
 
 
 # --- plugin loader ----------------------------------------------------------------------
@@ -392,7 +392,7 @@ def test_perp_short_gain_sign_and_loss_pays_nothing() -> None:
     _fills(m, _pf(Side.SELL, 1.0, 100.0, 3))
     (loss,) = m.on_fill(_pf(Side.BUY, 1.0, 130.0, 4), FifoLotBook(), _pinst())
     assert loss.taxable_amount == pytest.approx(-30.0, abs=TOL)
-    assert loss.tax == 0.0
+    assert loss.tax == pytest.approx(0.0, abs=1e-12)
     _fills(m, _pf(Side.SELL, 1.0, 100.0, 5))
     (nxt,) = m.on_fill(_pf(Side.BUY, 1.0, 90.0, 6), FifoLotBook(), _pinst())
     assert nxt.tax == pytest.approx(0.312 * 10.0, abs=TOL)  # the loss was not carried
@@ -437,7 +437,7 @@ def test_perp_default_has_no_tds() -> None:
     _fills(m, _pf(Side.BUY, 1.0, 100.0))
     ev = m.on_fill(_pf(Side.SELL, 1.0, 110.0, 2), FifoLotBook(), _pinst())
     assert [e.kind for e in ev] == ["disposal"]
-    assert m.withheld_held() == 0.0
+    assert m.withheld_held() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_perp_funding_received_is_taxed_paid_is_not() -> None:
@@ -462,7 +462,7 @@ def test_perp_liquidation_is_a_loss_disposal_and_clears_the_lots() -> None:
     ev = m.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0)
     assert [e.kind for e in ev] == ["disposal", "withheld"]
     assert ev[0].taxable_amount == pytest.approx(-50.0, abs=TOL)
-    assert ev[0].tax == 0.0
+    assert ev[0].tax == pytest.approx(0.0, abs=1e-12)
     assert ev[1].tax == pytest.approx(0.5, abs=TOL)
     assert m.on_liquidation(PERP, _d(2024, 3, 18), 1.0, 50.0) == []  # nothing left
     # the book is empty, so an opposite fill opens a fresh lot instead of closing
@@ -476,7 +476,7 @@ def test_perp_liquidation_of_a_short_that_gained_can_be_taxed_only_when_positive
     _fills(m, _pf(Side.SELL, 1.0, 100.0))
     (e,) = m.on_liquidation(PERP, _d(2024, 3, 18), -1.0, 150.0)
     assert e.taxable_amount == pytest.approx(-50.0, abs=TOL)
-    assert e.tax == 0.0
+    assert e.tax == pytest.approx(0.0, abs=1e-12)
 
 
 def test_perp_liquidation_rejects_a_bad_price() -> None:
@@ -696,8 +696,8 @@ def test_spec_business_liquidation_and_flip_and_no_perp_tds() -> None:
     with pytest.raises(InvariantError):
         m.on_liquidation(_SYM, t, 1.0, -1.0)
     # No perp withholding, and the spot withholding machinery is untouched.
-    assert m.sale_withholding(_SYM, 1.0, 100.0, 0.0, lots) == 0.0
-    assert m.withheld_held() == 0.0
+    assert m.sale_withholding(_SYM, 1.0, 100.0, 0.0, lots) == pytest.approx(0.0, abs=1e-12)
+    assert m.withheld_held() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_spec_business_validation() -> None:
@@ -802,7 +802,9 @@ def _open_perp(
 
 
 def test_deferred_no_tax_is_zero() -> None:
-    assert NoTax().deferred_tax({"BTCUSDT": (1.0, 100.0)}, FifoLotBook()) == 0.0
+    assert NoTax().deferred_tax({"BTCUSDT": (1.0, 100.0)}, FifoLotBook()) == pytest.approx(
+        0.0, abs=1e-12
+    )
 
 
 def test_deferred_vda_spot_gain_and_no_offset_across_symbols() -> None:
@@ -813,9 +815,9 @@ def test_deferred_vda_spot_gain_and_no_offset_across_symbols() -> None:
     # A: 2 x (150 - 100) = +100, B: 1 x (60 - 100) = -40: tax only on A, 31.2.
     got = m.deferred_tax({"AAAUSDT": (2.0, 150.0), "BBBUSDT": (1.0, 60.0)}, lots)
     assert got == pytest.approx(31.2, abs=TOL)
-    assert lots.qty("AAAUSDT") == 2.0  # nothing mutated
-    assert lots.qty("BBBUSDT") == 1.0
-    assert m.withheld_held() == 0.0
+    assert lots.qty("AAAUSDT") == pytest.approx(2.0, abs=1e-12)  # nothing mutated
+    assert lots.qty("BBBUSDT") == pytest.approx(1.0, abs=1e-12)
+    assert m.withheld_held() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_deferred_vda_spot_uses_fifo_cost_of_the_held_quantity() -> None:
@@ -828,7 +830,7 @@ def test_deferred_vda_perp_short_gain() -> None:
     m = per_disposal()
     _open_perp(m, _SYM, -1.0, 110.0, _d(2024, 6, 1))
     assert m.deferred_tax({_SYM: (-1.0, 100.0)}, FifoLotBook()) == pytest.approx(3.12, abs=TOL)
-    assert m.deferred_tax({_SYM: (-1.0, 120.0)}, FifoLotBook()) == 0.0
+    assert m.deferred_tax({_SYM: (-1.0, 120.0)}, FifoLotBook()) == pytest.approx(0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -869,7 +871,7 @@ def test_deferred_spec_business_spot_adds_the_vda_rule() -> None:
 
 def test_deferred_spec_business_without_perps_or_events_is_spot_only() -> None:
     m, lots = yearly_net(), FifoLotBook()
-    assert m.deferred_tax({}, lots) == 0.0
+    assert m.deferred_tax({}, lots) == pytest.approx(0.0, abs=1e-12)
     m.on_fill(_fill(Side.BUY, 1.0, 100.0, _d(2024, 6, 1)), lots, _inst())
     assert m.deferred_tax({"BTCUSDT": (1.0, 150.0)}, lots) == pytest.approx(15.6, abs=TOL)
 

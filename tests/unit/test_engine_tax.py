@@ -329,6 +329,15 @@ def test_result_taxes_and_snapshots_match_cumulative_events() -> None:
     res = out.result
     assert res.taxes == out.log.taxes()
     assert len(res.taxes) >= 5
+    # Hand numbers: each sale of 1 @130 against cost 100 has gain 30, tax 30 * 0.312 = 9.36 and
+    # withholding 1% of 130 = 1.30. The first (2025-03-30, tax year 2024) is released at the
+    # 2025-04-01 step, where the close-at-end sale (tax year 2025) withholds 1.30 again.
+    by_ts = {row.ts: row for row in res.equity}
+    first, last = by_ts[day(3, t0)], by_ts[day(5, t0)]
+    assert first.tax_paid == pytest.approx(9.36, abs=TOL)
+    assert first.withheld_held == pytest.approx(1.30, abs=TOL)
+    assert last.tax_paid == pytest.approx(18.72, abs=TOL)
+    assert last.withheld_held == pytest.approx(1.30, abs=TOL)
     for row in res.equity:
         seen = [e for e in res.taxes if e.ts <= row.ts]
         paid = sum(e.tax for e in seen if e.kind == "disposal")

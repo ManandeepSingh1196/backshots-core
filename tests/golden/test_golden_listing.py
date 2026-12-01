@@ -293,11 +293,13 @@ def test_last_mark_sells_at_last_close(last: RunData) -> None:
 
 def test_last_mark_with_per_disposal(last_vda: RunData) -> None:
     taxes = last_vda.trades.filter(pl.col("event") == "tax")
-    assert sum(r for r in taxes.filter(pl.col("tag") == "disposal")["cash_flow"].to_list()) == 0.0
+    assert sum(
+        r for r in taxes.filter(pl.col("tag") == "disposal")["cash_flow"].to_list()
+    ) == pytest.approx(0.0, abs=1e-12)
     tds = taxes.filter(pl.col("tag") == "withheld")["cash_flow"].to_list()
     assert tds == pytest.approx([-5.0, -1.0], abs=TOL)  # 1% of 500 (CCC at d4), 1% of 100 (BBB d5)
     tds_col = last_vda.equity["withheld_held"].to_list()
-    assert tds_col[3] == 0.0
+    assert tds_col[3] == pytest.approx(0.0, abs=1e-12)
     assert tds_col[4] == pytest.approx(5.0, abs=TOL)
     assert tds_col[5] == pytest.approx(6.0, abs=TOL)
     equity_after = last_vda.equity["equity_after_tax"].to_list()
@@ -310,7 +312,7 @@ def test_zero_mark_with_per_disposal_has_no_tax_event(tmp_path: Path) -> None:
     d = run(tmp_path, "zv", tax=VDA)
     tax_rows = d.trades.filter(pl.col("event") == "tax")
     assert "CCCUSDT" not in tax_rows["symbol"].to_list()  # the write-off is not a disposal
-    assert d.equity["withheld_held"][4] == 0.0  # and withholds nothing
+    assert d.equity["withheld_held"][4] == pytest.approx(0.0, abs=1e-12)  # and withholds nothing
     assert d.equity["withheld_held"][5] == pytest.approx(1.0, abs=TOL)  # only BBB's close-out sale
     assert d.metrics["cost_tax_usdt"] == pytest.approx(0.0, abs=TOL)
 

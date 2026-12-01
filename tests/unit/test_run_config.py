@@ -543,7 +543,7 @@ PD = PerDisposalTaxConfig(
 def test_perp_per_disposal_accepted(tmp_path: Path) -> None:
     c = _load(tmp_path, MINIMAL, ["universe.kind=perp", PER_DISPOSAL_SET])
     assert c.costs.tax == PD
-    assert PD.perp_withholding_rate == 0.0
+    assert PD.perp_withholding_rate == pytest.approx(0.0, abs=1e-12)
     c = _load(
         tmp_path,
         MINIMAL,
@@ -574,8 +574,9 @@ def test_tax_defaults_other_than_rate(tmp_path: Path) -> None:
     c = _load(tmp_path, MINIMAL, ['costs.tax={model="per_disposal",rate=0.2}'])
     assert c.costs.tax == PerDisposalTaxConfig(rate=0.2)
     assert isinstance(c.costs.tax, PerDisposalTaxConfig)
-    assert (c.costs.tax.surcharge, c.costs.tax.withholding_rate) == (0.0, 0.0)
-    assert c.costs.tax.perp_withholding_rate == 0.0
+    assert c.costs.tax.surcharge == pytest.approx(0.0, abs=1e-12)
+    assert c.costs.tax.withholding_rate == pytest.approx(0.0, abs=1e-12)
+    assert c.costs.tax.perp_withholding_rate == pytest.approx(0.0, abs=1e-12)
     assert (c.costs.tax.tax_year_start, c.costs.tax.tax_year_tz) == ("01-01", "UTC")
     assert c.costs.tax.funding_taxable is True
     assert c.costs.tax.fees_deductible is False
@@ -967,12 +968,10 @@ def test_yearly_net_config(tmp_path: Path) -> None:
         c = _load(tmp_path, MINIMAL, [f"universe.kind={kind}", YEARLY_NET_SET])
         tax = c.costs.tax
         assert tax.model == "yearly_net"
-        assert (tax.rate, tax.surcharge, tax.withholding_rate, tax.carry_forward_years) == (
-            0.30,
-            0.04,
-            0.01,
-            4,
-        )
+        assert tax.rate == pytest.approx(0.30, abs=1e-12)
+        assert tax.surcharge == pytest.approx(0.04, abs=1e-12)
+        assert tax.withholding_rate == pytest.approx(0.01, abs=1e-12)
+        assert tax.carry_forward_years == 4
     c = _load(
         tmp_path,
         MINIMAL,
