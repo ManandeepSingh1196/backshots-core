@@ -11,7 +11,11 @@ from typing import cast
 
 import polars as pl
 
-from bt.core._renamed import RENAMED_EQUITY_COLUMNS, renamed_metric_key
+from bt.core._renamed import (
+    RENAMED_EQUITY_COLUMNS,
+    renamed_metric_key,
+    upgrade_archived_tax_table,
+)
 from bt.core.errors import BtError, RunError
 from bt.runs.config import RunConfig
 from bt.runs.frames import (
@@ -87,13 +91,28 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
     return df
 
 
+def _upgraded(raw: dict[str, object]) -> dict[str, object]:
+    """The archived config with a 0.2 tax table translated to the 0.3 keys."""
+    costs = raw.get("costs")
+    if isinstance(costs, dict):
+        costs_d = cast("dict[str, object]", costs)
+        tax = costs_d.get("tax")
+        if isinstance(tax, dict):
+            new_costs = {
+                **costs_d,
+                "tax": upgrade_archived_tax_table(cast("dict[str, object]", tax)),
+            }
+            return {**raw, "costs": new_costs}
+    return raw
+
+
 def read_run(run_dir: Path) -> RunData:
     """Parse a run directory; any missing or malformed file raises RunError."""
     for name in RUN_FILES:
         if not (run_dir / name).is_file():
             raise RunError(f"run {run_dir} is missing {name}")
     try:
-        config = RunConfig.model_validate(tomllib.loads(_text(run_dir, "config.toml")))
+        config = RunConfig.model_validate(_upgraded(tomllib.loads(_text(run_dir, "config.toml"))))
     except (tomllib.TOMLDecodeError, ValueError, BtError) as exc:
         raise RunError(f"cannot parse config.toml in {run_dir}: {exc}") from exc
     return RunData(

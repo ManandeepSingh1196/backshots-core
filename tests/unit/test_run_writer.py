@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import shutil
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -12,7 +13,7 @@ import pytest
 
 from bt.core.errors import RunError, TimezoneError
 from bt.engine.loop import EngineResult
-from bt.runs.config import RunConfig, RunSection
+from bt.runs.config import PerDisposalTaxConfig, RunConfig, RunSection, YearlyNetTaxConfig
 from bt.runs.fingerprint import DataFingerprint
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
 from bt.runs.meta import RunMeta, meta_to_json
@@ -314,6 +315,48 @@ def test_read_0_2_run_renames_the_held_column_and_metrics(
         "withheld_released_period_2024_usdt": 0.5,
         "cost_tax_usdt": 3.0,
     }
+
+
+def test_read_0_2_taxed_run_translates_its_tax_table(tmp_path: Path, result: EngineResult) -> None:
+    out = write_run(tmp_path, RID, make_artifacts(result))
+    text = (out / "config.toml").read_text(encoding="utf-8")
+    assert "[costs.tax]" in text or "tax = {" in text
+    # a 0.2 config.toml as it was written: the full old table, no tax-year keys
+    old = (
+        '{ model = "india_vda", rate = 0.25, cess = 0.04, perp_taxed_as_vda = true, '
+        "funding_taxable = true, tds_rate = 0.02, perp_tds_rate = 0.005, fees_deductible = false }"
+    )
+    new = re.sub(r"(?m)^tax = .*$", f"tax = {old}", text)
+    assert new != text
+    (out / "config.toml").write_text(new, encoding="utf-8")
+    tax = read_run(out).config.costs.tax
+    assert isinstance(tax, PerDisposalTaxConfig)
+    assert (tax.rate, tax.surcharge, tax.withholding_rate) == (0.25, 0.04, 0.02)
+    assert tax.perp_withholding_rate == pytest.approx(0.005, abs=1e-12)
+    assert (tax.tax_year_start, tax.tax_year_tz) == ("04-01", "Asia/Kolkata")
+    spec = (
+        '{ model = "india_spec_business", rate = 0.30, cess = 0.04, tds_rate = 0.01, '
+        "carry_forward_years = 2 }"
+    )
+    (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {spec}", text))
+    tax2 = read_run(out).config.costs.tax
+    assert isinstance(tax2, YearlyNetTaxConfig)
+    assert (tax2.carry_forward_years, tax2.withholding_rate, tax2.tax_year_tz) == (
+        2,
+        0.01,
+        "Asia/Kolkata",
+    )
+    # without the keys, the 0.2 defaults apply
+    bare = '{ model = "india_vda" }'
+    (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {bare}", text))
+    tax3 = read_run(out).config.costs.tax
+    assert tax3 == PerDisposalTaxConfig(
+        rate=0.30,
+        surcharge=0.04,
+        withholding_rate=0.01,
+        tax_year_start="04-01",
+        tax_year_tz="Asia/Kolkata",
+    )
 
 
 def test_read_old_equity_schema_fills_withheld_held(tmp_path: Path, result: EngineResult) -> None:

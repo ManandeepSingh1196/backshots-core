@@ -6,6 +6,7 @@ them and say what replaced them. tests/unit/test_no_country_names.py exempts exa
 """
 
 import re
+from collections.abc import Mapping
 from typing import Final
 
 # costs.tax.model values -> the model that replaced them
@@ -44,3 +45,41 @@ def renamed_metric_key(key: str) -> str:
         if pattern.match(key):
             return pattern.sub(replacement, key)
     return key
+
+
+# What the 0.2 models did when a key was left out
+_OLD_DEFAULTS: Final = {
+    "rate": 0.30,
+    "surcharge": 0.04,
+    "withholding_rate": 0.01,
+    "tax_year_start": "04-01",
+    "tax_year_tz": "Asia/Kolkata",
+}
+_OLD_MODEL_DEFAULTS: Final = {
+    "per_disposal": {"perp_withholding_rate": 0.0},
+    "yearly_net": {"carry_forward_years": 4},
+}
+
+
+def upgrade_archived_tax_table(tax: Mapping[str, object]) -> dict[str, object]:
+    """A 0.2 `[costs.tax]` table as a 0.3 one, for reading archived run folders only.
+
+    A table whose model is not one of the old names is returned as a copy. Otherwise the model
+    and keys are renamed, `perp_taxed_as_vda` is dropped, and every key the old table left out
+    gets its 0.2 default (including the tax year it used), so the numbers are the ones the run
+    was made with. New configs never go through here: they get a ConfigError instead.
+    """
+    out = dict(tax)
+    model = out.get("model")
+    if not isinstance(model, str) or model not in RENAMED_TAX_MODELS:
+        return out
+    new_model = RENAMED_TAX_MODELS[model]
+    out["model"] = new_model
+    for old, new in RENAMED_TAX_KEYS.items():
+        if old in out:
+            value = out.pop(old)
+            if new is not None:
+                out[new] = value
+    for key, default in {**_OLD_DEFAULTS, **_OLD_MODEL_DEFAULTS[new_model]}.items():
+        out.setdefault(key, default)
+    return out
