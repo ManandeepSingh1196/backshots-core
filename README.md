@@ -4,6 +4,7 @@ A **back**testing engine for crypto, where your bots call the **shots** on trade
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
+[![CI](https://github.com/ManandeepSingh1196/backshots-core/actions/workflows/ci.yml/badge.svg)](https://github.com/ManandeepSingh1196/backshots-core/actions/workflows/ci.yml)
 
 ## How this was built
 
@@ -29,6 +30,7 @@ It supports bars from 1d down to 1m, for spot and USDT perps, and one run can ho
 - [Limitations](#limitations)
 - [Project layout](#project-layout)
 - [Contributing](#contributing)
+- [Disclaimer](#disclaimer)
 - [Licence](#licence)
 
 ## Getting started
@@ -222,24 +224,18 @@ tests/         unit, golden, property and integration tests
 
 ## Contributing
 
-Issues and PRs are welcome. To set up and run the checks:
+Issues and PRs are welcome. The next big step is making backshots work for markets other than crypto (stocks, futures, options, commodities), and I'm hoping a lot of that comes from people who trade them.
 
-```sh
-uv sync
-scripts/install-hooks.sh   # runs ruff on every commit
-scripts/check.sh           # format, lint, pyright strict, tests
-```
-
-`scripts/check.sh` has to pass before anything gets merged.
-
-A few rules matter more than the others:
-
-- Nothing may let a strategy see data after the bar that just closed.
-- Accounting tests compare against numbers worked out by hand in `tests/golden/`, not against the engine's own earlier output.
-- Tests don't touch the network.
-- Don't loosen a test just to get it passing.
+- [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, the rules, and how to claim something to work on.
+- [ROADMAP.md](ROADMAP.md) lists what's planned and in what order.
+- [docs/architecture.md](docs/architecture.md) explains how the engine fits together.
+- [docs/multi-market.md](docs/multi-market.md) has the design for the new markets.
 
 If you're reporting a bug, attach the run's `config.toml` and `meta.json`. Between them they pin down the code version and the data that was used.
+
+## Disclaimer
+
+backshots is a research tool. Nothing it outputs is financial, investment or tax advice. Tax and market rules are applied the way you configure them, and it's up to you to check they fit your situation.
 
 ## Licence
 

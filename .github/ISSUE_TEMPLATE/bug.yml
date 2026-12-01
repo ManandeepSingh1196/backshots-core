@@ -1,0 +1,21 @@
+name: Bug
+description: Something gives wrong results, crashes, or doesn't do what the docs say
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: run
+    attributes:
+      label: The run's config.toml and meta.json
+      description: Between them they pin down the code version and the data that was used. Remove anything private first.
+      render: toml
+  - type: input
+    id: version
+    attributes:
+      label: backshots version or commit
