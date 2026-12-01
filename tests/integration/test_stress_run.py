@@ -20,6 +20,7 @@ from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
 from tests.support.perp_research import build_perp_research_catalog
+from tests.support.stats import same_stats
 
 TOL = 1e-9
 ACCESS: Final = "validation"  # the golden fixture is synthetic data dated 2024
@@ -99,8 +100,8 @@ def test_stress_folds_fees_2x_golden_split() -> None:
     ts, pre = stitch_curves([(x.ts, x.equity_pre_tax) for x in sims])
     _, post = stitch_curves([(x.ts, x.equity_after_tax) for x in sims])
     assert out.scenario == "fees_2x"
-    assert out.stats_pre_tax == curve_stats(ts, pre, "1d")
-    assert out.stats_after_tax == curve_stats(ts, post, "1d")
+    assert same_stats(out.stats_pre_tax, curve_stats(ts, pre, "1d"))
+    assert same_stats(out.stats_after_tax, curve_stats(ts, post, "1d"))
     assert out.costs["cost_fees_usdt"] == pytest.approx(
         sims[0].metrics["cost_fees_usdt"] + sims[1].metrics["cost_fees_usdt"], abs=TOL
     )
@@ -143,7 +144,7 @@ def test_stress_folds_crosscheck_stats() -> None:
     sims = [simulate(c, data_dir=CROSSCHECK_DIR, scenario=s) for c in cfgs]
     (out,) = stress_folds(cfgs, [s], data_dir=CROSSCHECK_DIR)
     ts, pre = stitch_curves([(x.ts, x.equity_pre_tax) for x in sims])
-    assert out.stats_pre_tax == curve_stats(ts, pre, "1d")
+    assert same_stats(out.stats_pre_tax, curve_stats(ts, pre, "1d"))
 
 
 def test_stress_folds_counts_killed_and_liquidated(monkeypatch: pytest.MonkeyPatch) -> None:
