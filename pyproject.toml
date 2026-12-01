@@ -1,6 +1,6 @@
 [project]
 name = "backshots"
-version = "0.2.1"
+version = "0.3.0"
 description = "Honest crypto backtesting engine with costs, funding and tax built in"
 readme = "README.md"
 license = "GPL-3.0-only"
