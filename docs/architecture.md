@@ -27,23 +27,25 @@ src/bt/
 
 At each step, in this order:
 
-1. Funding is paid or received on open perps.
-2. Symbols whose data has ended are delisted, and anything still held in them is written off or closed at the last price (`engine.delisted_mark`).
-3. The broker fills orders queued at the previous step, at this bar's open, with fees and slippage. The fills go to the portfolio and the tax model.
-4. On perps, positions are checked for liquidation.
-5. The portfolio is marked at this bar's close.
-6. The drawdown kill switch is checked.
-7. The strategy's `on_bar` gets a `Context` that ends at this bar. It returns target weights or orders. Those are checked (lot size, minimums, cash and margin reservations) and queued for the next step.
+1. The tax model is told about the new step, so it can close a tax year.
+2. Funding is paid or received on open perps.
+3. Symbols whose data has ended are delisted, and anything still held in them is written off or closed at the last price (`engine.delisted_mark`).
+4. On perps, any position whose liquidation price is crossed at this bar's open is liquidated, and its open orders are cancelled.
+5. The broker processes open orders against this bar, with fees and slippage. Market orders queued at the previous step fill at the open. Limit and stop orders fill only if the bar reaches their price, and otherwise stay open until they fill or expire (`engine.order_ttl_bars`). The fills go to the portfolio and the tax model.
+6. On perps, positions are checked again for liquidation against the bar's full range.
+7. The portfolio is marked at this bar's close.
+8. The drawdown kill switch is checked.
+9. The strategy's `on_bar` gets a `Context` that ends at this bar. It returns target weights or orders. Those are checked (lot size, minimums, cash and margin reservations) and queued for the next step.
 
 After the last step, trailing funding is applied. Then either every position is closed at the last close, or the tax due if they were closed is worked out and reported.
 
-The important part is step 7. A strategy only ever sees data up to the bar that just closed, and whatever it decides fills at the next bar's open. The look-ahead canary test fails if anything breaks that.
+The important part is step 9. A strategy only ever sees data up to the bar that just closed, and nothing it decides can fill before the next bar. The look-ahead canary test fails if anything breaks that.
 
 ## Run folders and hashes
 
-Each run gets a folder under `runs/` with the resolved config, `meta.json` (code version, data checksums, run hash), metrics, the equity curve, every fill and order, and the strategy's log. The run hash is a sha256 of the resolved config and the data fingerprint. Two runs with the same config and data must give byte-identical files and the same hash, and the determinism tests check that.
+Each run gets a folder under `runs/` with the resolved config, `meta.json` (code version, data checksums, run hash), metrics, the equity curve, every fill and order, and the strategy's log. The run hash is a sha256 of the resolved config and the data fingerprint. Two runs with the same config and data get the same hash, and on the same installation their deterministic files (`DETERMINISTIC_FILES` in `runs/writer.py`, which is everything except `meta.json` and `report.txt`) are byte-identical. The determinism tests check that. `meta.json` and `report.txt` differ between runs because they carry the run id and timestamps.
 
-New settings are left out of the saved config while they're at their default, so adding a setting doesn't change the hash of any existing run.
+The hash covers every config field, defaults included. So a new setting changes the hash of every existing run unless its section's serializer drops it while it's at its default (see `EngineSection._serialize` in `runs/config.py` for the pattern). Any new setting needs that, plus a test showing an existing config's hash doesn't change.
 
 ## What counts as public
 

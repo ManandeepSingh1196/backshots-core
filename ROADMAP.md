@@ -12,7 +12,7 @@ Everything later builds on this, so it comes first. None of it may change the re
 
 | # | Item | Needs |
 | --- | --- | --- |
-| 0.1 | Base currency: `run.base_currency`, default `USDT`. Every instrument's quote currency must match it | — |
+| 0.1 | Base currency: an optional `run.base_currency`. When it's set, every instrument's quote currency must match it. When it isn't, the run behaves exactly as today, including configs whose instruments quote in something other than USDT | — |
 | 0.2 | Trading calendars: timezone, sessions, holidays, half days. Bars only exist inside sessions, and daily sampling uses trading days | — |
 | 0.3 | Annualisation from the calendar: periods per year from trading days and session length for each timeframe, and CAGR from the first and last timestamps | 0.2 |
 | 0.4 | A generic tax year: start date and timezone come from the tax rules instead of being fixed in code | — |

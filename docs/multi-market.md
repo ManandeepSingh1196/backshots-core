@@ -28,9 +28,9 @@ engine defaults
   → command line      --set key=value
 ```
 
-The saved config records which layer set each value, so you can tell a choice you made from a pack default. The pack's name, version and a hash of its contents go into `meta.json` and the run hash, so a run stays reproducible after the pack changes. The values taken from your profile are saved with the run; the profile's path isn't.
+The saved config records which layer set each value, so you can tell a choice you made from a pack default. The pack's name, version and a hash of its contents go into `meta.json` and the run hash. A hash can show that a pack changed but can't bring the old version back, so each run also saves a copy of the pack files it used in its run folder. A run can then be reproduced even after the pack is edited or deleted. The values taken from your profile are saved with the run; the profile's path isn't.
 
-New keys follow the existing rule: while a key is at its default, it's left out of the saved config, so existing run hashes don't change. Every new key needs a test showing that.
+New keys follow the existing rule. The run hash covers every config field, so each new key has to be dropped from the saved config while it's at its default, the way `EngineSection` does it, and needs a test showing existing run hashes don't change.
 
 ## Market packs
 
@@ -235,7 +235,7 @@ Only `bt data fetch <adapter>` calls `fetch`. Downloaded data goes into your dat
 
 ### Base currency
 
-`run.base_currency` (default `USDT`) is the currency everything is accounted in, and every instrument's quote currency has to match it. Holding instruments in more than one currency in the same run is out of scope.
+`run.base_currency` is the currency everything is accounted in. When it's set, every instrument's quote currency has to match it. When it isn't, a run behaves exactly as it does today. Holding instruments in more than one currency in the same run is out of scope.
 
 Existing metric and column names that end in `_usdt` stay as they are for crypto runs, so their outputs don't change. How they're named for other base currencies is an open question below.
 
