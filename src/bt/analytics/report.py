@@ -365,9 +365,10 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
     cur = config.run.report_currency
     tax = config.costs.tax
     built_in = tax.model in ("per_disposal", "yearly_net")
-    split_year = (
-        tax.model != "plugin" and tax.model != "none" and not tax.tax_year().starts_on_january_first
-    )
+    if tax.model == "plugin":  # the run records a tax year that starts after 1 January
+        split_year = m.get("tax_year_split", 0.0) == 1.0
+    else:
+        split_year = tax.model != "none" and not tax.tax_year().starts_on_january_first
     by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
         hit = _FY_KEY.match(key)

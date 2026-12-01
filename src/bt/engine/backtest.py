@@ -24,6 +24,7 @@ from bt.costs.tax import (
     PerDisposalTax,
     YearlyNetTax,
     _check_perp_plugin,  # pyright: ignore[reportPrivateUsage]
+    _declared_tax_year,  # pyright: ignore[reportPrivateUsage]
     load_tax_plugin,
 )
 from bt.data.catalog import Catalog, resolve_source
@@ -267,9 +268,15 @@ def _book_metrics(result: EngineResult) -> dict[str, float]:
     }
 
 
-def _fy_metrics(result: EngineResult) -> dict[str, float]:
-    """Per-tax-period keys the report reads, in USDT."""
+def _fy_metrics(result: EngineResult, parts: _TaxParts | None = None) -> dict[str, float]:
+    """Per-tax-period keys the report reads, in USDT.
+
+    A plugin that declares a tax year starting after 1 January also gets `tax_year_split` = 1.
+    (built-in models are read from the config), so the report can label its years 2024-25."""
     out: dict[str, float] = {}
+    declared = None if parts is None else _declared_tax_year(parts.model)
+    if declared is not None and not declared.starts_on_january_first:
+        out["tax_year_split"] = 1.0
     for year, tax, withheld, released in tax_by_fiscal_year(result.taxes):
         label = "none" if year is None else str(year)  # None: events outside any period
         out[f"tax_period_{label}_usdt"] = float(tax)  # disposal + funding tax
@@ -414,7 +421,7 @@ def run_backtest(
     metrics = compute_metrics(
         result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
     )
-    metrics.update(_fy_metrics(result))
+    metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)

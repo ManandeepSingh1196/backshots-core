@@ -459,6 +459,17 @@ def test_untagged_plugin_events_group_by_calendar_year(tmp_path: Path) -> None:
     assert any(ln.startswith("2024  tax") for ln in lines)
 
 
+def test_plugin_with_a_split_tax_year_gets_split_year_labels(tmp_path: Path) -> None:
+    data = plugin_data(tmp_path / "d", datetime(2024, 1, 1, tzinfo=UTC), BUY_SELL_PRICES)
+    cfg = plugin_config(BUY_SELL_RUN, "tests.support.tax_plugin:year_flat_tax")
+    res = run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "r")
+    # the sale is in January 2024: in a tax year that starts on 1 April that is year 2023
+    assert res.metrics["tax_period_2023_usdt"] == pytest.approx(2.0, abs=TOL)
+    assert res.metrics["tax_year_split"] == 1.0
+    lines = read_run(res.run_dir).report.splitlines()
+    assert any(ln.startswith("2023-24  tax") for ln in lines)
+
+
 def test_per_disposal_report_labels_split_tax_years(tmp_path: Path) -> None:
     res = run("per_disposal", tmp_path)
     assert "tax year" in read_run(res.run_dir).report.splitlines()
