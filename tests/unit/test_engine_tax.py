@@ -708,6 +708,32 @@ def test_perp_withholding_shortfall_is_not_released_at_fy_end() -> None:
     assert res.equity[-1].cash == pytest.approx(0.0, abs=TOL)
 
 
+def test_untagged_plugin_withholding_shortfall_nets_a_release_in_the_next_calendar_year() -> None:
+    # The plugin labels no event, so the shortfall and its release match on the same (None) label
+    # although they fall in different calendar years. BUY 2 @100 on cash 100 (leverage 2 posts
+    # 100); SELL 2 @53 on 2024-12-30: realised -94, wallet 6. Withholding due 0.1 * 2 * 53 =
+    # 10.6, only 6 can be paid, shortfall 4.6. On 2025-01-01 the model releases 10.6; the engine
+    # releases 10.6 - 4.6 = 6, so the wallet ends with the 6 back and nothing is held.
+    d0 = datetime(2024, 12, 27, tzinfo=UTC)
+    prices = [100, 100, 100, 53, 53, 53, 53]  # 12-27 .. 2025-01-02
+    bars = [
+        Bar("PUSDT", d0 + timedelta(days=i), p, p, p, p, 1.0, 1.0) for i, p in enumerate(prices)
+    ]
+    model = load_tax_plugin("tests.support.tax_plugin:untagged_perp_withholding", {"rate": 0.1})
+    script = {d0: [mkt("b", Side.BUY, 2.0)], d0 + timedelta(days=2): [mkt("s", Side.SELL, 2.0)]}
+    res = perp_run(bars, script, model, cash=100.0).result
+    assert [e.kind for e in res.taxes] == ["disposal", "withheld", "withholding_released"]
+    withheld, released = res.taxes[1], res.taxes[2]
+    assert withheld.tax == pytest.approx(6.0, abs=TOL)
+    assert released.ts == d0 + timedelta(days=5)
+    assert released.tax == pytest.approx(-6.0, abs=TOL)
+    assert [e.tax_year for e in res.taxes] == [2024, 2024, 2025]  # labelled for the record
+    by_ts = {row.ts: row for row in res.equity}
+    assert by_ts[d0 + timedelta(days=4)].withheld_held == pytest.approx(6.0, abs=TOL)
+    assert res.equity[-1].withheld_held == pytest.approx(0.0, abs=TOL)
+    assert res.equity[-1].cash == pytest.approx(6.0, abs=TOL)
+
+
 def _seq(out: Out, day_ts: datetime) -> list[tuple[str, str]]:
     t = trades_frame(out.result).filter(pl.col("ts") == day_ts)
     return [(e, tag) for e, tag in zip(t["event"].to_list(), t["tag"].to_list(), strict=True)]

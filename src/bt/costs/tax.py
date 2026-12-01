@@ -517,8 +517,10 @@ class _CheckedPlugin:
     fields, tax >= 0 for disposal, funding and withheld, tax <= 0 for withholding_released, any
     sign for business_accrual, and tax_year an int (not a bool) or None; a kind from an older
     release is a ConfigError naming the new kind; otherwise ConfigError naming the plugin
-    target. An event without tax_year gets one from the plugin's optional `tax_year: TaxYear`
-    attribute, else its calendar year in UTC.
+    target. Events pass through unchanged; `_label_tax_year` gives an untagged one the year of the
+    plugin's optional `tax_year: TaxYear` attribute, else its calendar year in UTC, for the
+    record only (the engine matches a withholding shortfall to its release on the plugin's own
+    labels, as before).
     """
 
     def __init__(self, target: str, inner: TaxModel) -> None:
@@ -559,8 +561,6 @@ class _CheckedPlugin:
             year = cast("object", item.tax_year)
             if year is not None and (isinstance(year, bool) or not isinstance(year, int)):
                 raise self._bad(f"{name} returned a non-int tax year {year!r}")
-            if year is None:
-                item = replace(item, tax_year=self._year_of(item.ts))
             out.append(item)
         return out
 
@@ -570,7 +570,7 @@ class _CheckedPlugin:
         declared = cast("object", getattr(self._inner, "tax_year", None))
         return declared if isinstance(declared, TaxYear) else None
 
-    def _year_of(self, ts: datetime) -> int:
+    def year_of(self, ts: datetime) -> int:
         declared = self.declared_tax_year
         return ts.year if declared is None else declared.year_of(ts)  # TaxEvent.ts is UTC
 
@@ -678,3 +678,11 @@ def _check_perp_plugin(model: TaxModel) -> None:  # pyright: ignore[reportUnused
 def _declared_tax_year(model: TaxModel) -> TaxYear | None:  # pyright: ignore[reportUnusedFunction]
     """The `tax_year` a plugin model declares, or None (built-in models are read from config)."""
     return model.declared_tax_year if isinstance(model, _CheckedPlugin) else None
+
+
+def _label_tax_year(model: TaxModel, event: TaxEvent) -> TaxEvent:  # pyright: ignore[reportUnusedFunction]
+    """`event` with a tax year for the record: a plugin's untagged event gets its year from the
+    plugin's `tax_year` (else the UTC calendar year). Everything else is returned as is."""
+    if event.tax_year is None and isinstance(model, _CheckedPlugin):
+        return replace(event, tax_year=model.year_of(event.ts))
+    return event

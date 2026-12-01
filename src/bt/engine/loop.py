@@ -36,6 +36,7 @@ from bt.core.types import (
     PositionView,
     Side,
 )
+from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
@@ -511,6 +512,7 @@ def _apply_tax(
         event = _fit(raw, taxing, portfolio, log)
         if event is None:
             continue
+        event = _label_tax_year(taxing.model, event)  # after _fit, which matches on raw labels
         before = portfolio.tax_payable
         portfolio.apply_tax(event)
         log.record_tax(event)

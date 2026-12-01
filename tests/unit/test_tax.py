@@ -10,7 +10,15 @@ from bt.core.errors import ConfigError, InvariantError, PortfolioError
 from bt.core.tax import DeferredTaxModel, PerpTaxModel
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 from bt.costs import tax as costs_tax
-from bt.costs.tax import LotBook, NoTax, PerDisposalTax, TaxEvent, YearlyNetTax, load_tax_plugin
+from bt.costs.tax import (
+    LotBook,
+    NoTax,
+    PerDisposalTax,
+    TaxEvent,
+    YearlyNetTax,
+    _label_tax_year,
+    load_tax_plugin,
+)
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
 from tests.support.tax_settings import per_disposal, yearly_net
@@ -896,7 +904,8 @@ def _plugin_sale(factory: str, ts: datetime) -> list[TaxEvent]:
     model = load_tax_plugin(f"{_MOD}:{factory}", {"rate": 0.1})
     lots = FifoLotBook()
     lots.add("BTCUSDT", 1.0, 10.0, _d(2022, 1, 1))
-    return model.on_fill(_fill(Side.SELL, 1.0, 20.0, ts), lots, _inst())
+    events = model.on_fill(_fill(Side.SELL, 1.0, 20.0, ts), lots, _inst())
+    return [_label_tax_year(model, e) for e in events]  # the engine labels events as it records
 
 
 def test_plugin_without_tax_year_groups_by_calendar_year_utc() -> None:

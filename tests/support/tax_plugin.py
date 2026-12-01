@@ -5,12 +5,14 @@ period label None. Targets: `tests.support.tax_plugin:flat_tax` and `:untagged_f
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Literal
 
 from bt.core.errors import ConfigError
 from bt.core.tax import LotBook, TaxEvent, TaxYear
 from bt.core.types import Fill, Instrument, Side
+from bt.costs.tax import PerDisposalTax
 
 
 class FlatTax:
@@ -94,6 +96,46 @@ class OldKindTax(FlatTax):
 
 def old_kind_tax(rate: float) -> OldKindTax:
     return OldKindTax(rate)
+
+
+class UntaggedPerpWithholding:
+    """A per-disposal tax with perp withholding whose events carry no tax year at all."""
+
+    def __init__(self, perp_withholding_rate: float) -> None:
+        self._inner = PerDisposalTax(
+            0.30, 0.04, 0.0, tax_year=TaxYear(), perp_withholding_rate=perp_withholding_rate
+        )
+
+    @staticmethod
+    def _strip(events: list[TaxEvent]) -> list[TaxEvent]:
+        return [replace(e, tax_year=None) for e in events]
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        return self._strip(self._inner.on_fill(fill, lots, inst))
+
+    def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
+        return self._strip(self._inner.on_funding(symbol, ts, amount))
+
+    def on_liquidation(self, symbol: str, ts: datetime, qty: float, price: float) -> list[TaxEvent]:
+        return self._strip(self._inner.on_liquidation(symbol, ts, qty, price))
+
+    def on_period_end(self, ts: datetime) -> list[TaxEvent]:
+        return self._strip(self._inner.on_period_end(ts))
+
+    def sale_withholding(
+        self,
+        symbol: str,
+        qty: float,
+        price: float,
+        fee: float,
+        lots: LotBook,
+        skip_qty: float = 0.0,
+    ) -> float:
+        return self._inner.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
+
+
+def untagged_perp_withholding(rate: float) -> UntaggedPerpWithholding:
+    return UntaggedPerpWithholding(rate)
 
 
 def not_a_model() -> object:
