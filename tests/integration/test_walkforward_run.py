@@ -20,6 +20,7 @@ from bt.runs.config import RunConfig, load_config
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
+from tests.support.stats import same_stats
 
 BASE = [
     "run.strategy=ma_cross",
@@ -96,7 +97,7 @@ def test_stitched_and_parquet(tmp_path: Path) -> None:
     ts, pre = stitch_curves([(f.test.ts, f.test.equity_pre_tax) for f in r.folds])
     assert list(r.ts) == ts
     assert list(r.equity_pre_tax) == pre
-    assert r.stats_pre_tax == curve_stats(ts, pre, "1d")
+    assert same_stats(r.stats_pre_tax, curve_stats(ts, pre, "1d"))
     df = pl.read_parquet(r.run_dir / "walkforward.parquet")
     assert df.height == 3
     assert df["test_start"].to_list() == [f.fold.test_start for f in r.folds]

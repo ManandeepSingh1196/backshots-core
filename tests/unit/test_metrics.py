@@ -26,6 +26,7 @@ from bt.core.tax import TaxEvent
 from bt.core.types import Fill, Order, OrderStatus, Side
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
+from tests.support.stats import same_stats
 
 D1 = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -611,7 +612,7 @@ def test_zoneinfo_utc_stamps_match_plain_utc() -> None:
     plain = [base + timedelta(days=i) for i in range(5)]
     zoned = [t.astimezone(ZoneInfo("UTC")) for t in plain]
     eq = [100.0, 101.0, 99.0, 102.0, 103.0]
-    assert curve_stats(zoned, eq, "1d") == curve_stats(plain, eq, "1d")
+    assert same_stats(curve_stats(zoned, eq, "1d"), curve_stats(plain, eq, "1d"))
     assert daily_points(zoned, "1d") == daily_points(plain, "1d")
 
 
