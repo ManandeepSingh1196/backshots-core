@@ -18,12 +18,15 @@ Core is now country-neutral: the two tax models of 0.2 became two general models
   | key `perp_taxed_as_vda` | removed (it could only be true) |
   | `TaxEvent` kinds `tds_withheld`, `tds_released` | `withheld`, `withholding_released` |
   | `TaxEvent.fy` | `TaxEvent.tax_year` |
-  | `EquitySnapshot.tds_held`, equity column `tds_held` | `withheld_held` |
+  | `EquitySnapshot.tds_held`, equity column `tds_held` | `withheld_held` (`EquitySnapshot(..., withheld_held=...)`) |
+  | `Portfolio.tds_held`, `MixedPortfolio.tds_held` | `.withheld_held` |
+  | `PerDisposalTax.tds_held()`, `YearlyNetTax.tds_held()` (were on the two old classes) | `.withheld_held()` |
   | metrics `tds_held_end_usdt`, `tds_held_end_report` | `withheld_held_end_usdt`, `withheld_held_end_report` |
   | metrics `tds_withheld_period_<y>_usdt`, `tds_released_period_<y>_usdt` | `withheld_period_<y>_usdt`, `withheld_released_period_<y>_usdt` |
   | trade-log message `tds_shortfall` | `withholding_shortfall` |
   | `bt.core.tax.IST`, `fiscal_year`, `fiscal_year_end` | `bt.core.tax.TaxYear` (`year_of`, `end_of`) |
 
+- Run folders written by 0.2 still read: the reader renames the `tds_held` equity column and the `tds_*` metric keys, and translates an archived 0.2 tax table (with its 0.2 defaults, including the 1 April Asia/Kolkata tax year) to the new keys. Only new configs are refused with the rename hint.
 - `rate` has no default any more, and neither has `yearly_net`'s `carry_forward_years`; a default would silently change results. `surcharge`, `withholding_rate` and `perp_withholding_rate` default to 0.
 - New keys `tax_year_start = "MM-DD"` (default `"01-01"`) and `tax_year_tz` (an IANA name, default `"UTC"`) on both models. An invalid date or zone is a config error. A tax year is named by the calendar year in which it starts, in that zone; reports label it `2024` when it starts on 1 January and `2024-25` otherwise.
 - Plugins: a tax model may expose an optional `tax_year: TaxYear` attribute. Events without a `tax_year` are labelled with it, or with their calendar year in UTC when there is none (they used to form a separate "none" row). A plugin emitting the old event kinds gets a `ConfigError` naming the new ones.
