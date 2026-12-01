@@ -19,6 +19,7 @@ from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
 from tests.support.script_mixed import HedgeOnce
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 BASE = [
     "run.strategy=ma_cross",
@@ -121,7 +122,7 @@ def test_perp_gate_with_tax_runs_end_to_end(tmp_path: Path) -> None:
             *[b for b in BASE if not b.startswith(("universe.kind", "costs.tax"))],
             "universe.kind=perp",
             "engine.perp_leverage=2",
-            "costs.tax.model=india_vda",
+            PER_DISPOSAL_SET,
         ],
     )
     r = run_gate(
@@ -137,7 +138,7 @@ def test_perp_gate_with_tax_runs_end_to_end(tmp_path: Path) -> None:
     assert r.result.verdict in {"pass", "fail"}
     assert r.run_dir is not None
     report = (r.run_dir / "report.txt").read_text()
-    assert "tax model: india_vda" in report
+    assert "tax model: per_disposal" in report
     assert "tax not modelled" not in report
     assert "perp runs: 38" in report
     assert "scope: spot and perps" in report
@@ -168,7 +169,7 @@ def test_mixed_gate_runs_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "engine.perp_leverage=2",
             "costs.slippage.model=fixed_bps",
             "costs.slippage.bps=5",
-            "costs.tax.model=india_vda",
+            PER_DISPOSAL_SET,
         ],
     )
     grid = ParamGrid(axes=(("frac", (0.1, 0.2)),))
@@ -186,6 +187,6 @@ def test_mixed_gate_runs_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert r.result.verdict in {"pass", "fail"}
     assert r.run_dir is not None
     report = (r.run_dir / "report.txt").read_text()
-    assert "tax model: india_vda" in report
+    assert "tax model: per_disposal" in report
     assert not math.isnan(r.evidence.oos_sharpe.after_tax)
     assert not math.isnan(r.evidence.btc_sharpe)  # the BTCUSDT spot benchmark still applies

@@ -32,7 +32,7 @@ def _regimes(*vals: float) -> tuple[Measure, ...]:
 
 
 E = GateEvidence(
-    tax_model="india_vda",
+    tax_model="per_disposal",
     n_runs=10,
     n_perp_runs=0,
     n_liquidated_runs=0,
@@ -66,7 +66,7 @@ def _no_tax(**kw: object) -> GateEvidence:
 
 
 def test_tax_none_is_judged_not_pending() -> None:
-    # The pending rule was India-specific; under none after-tax == pre-tax and items are judged.
+    # The pending rule was -specific; under none after-tax == pre-tax and items are judged.
     good = evaluate_gate(_no_tax(**_same(oos_sharpe=1.0)))
     assert _status(good)["oos_sharpe"] == "pass"
     assert good.verdict == "pass"
@@ -147,13 +147,13 @@ def test_hypothesis_verdict_is_pass_or_fail(
         assert i.status in {"pass", "fail"}
 
 
-@pytest.mark.parametrize("model", ["India_VDA", "", "flat", "my_plugin"])
+@pytest.mark.parametrize("model", ["per_disposal", "", "flat", "my_plugin"])
 def test_any_tax_model_accepted(model: str) -> None:
     r = evaluate_gate(replace(E, tax_model=model))
     assert r.verdict == "pass"
 
 
-@pytest.mark.parametrize("tax", ["none", "india_vda"])
+@pytest.mark.parametrize("tax", ["none", "per_disposal"])
 @pytest.mark.parametrize("sel", [99.0, 0.0])
 def test_selection_sharpe_ignored(tax: str, sel: float) -> None:
     base = evaluate_gate(replace(E, tax_model=tax))
@@ -218,7 +218,7 @@ def test_stability_zero_fails() -> None:
     assert _status(r)["stability"] == "fail"
 
 
-@pytest.mark.parametrize("tax", ["none", "india_vda"])
+@pytest.mark.parametrize("tax", ["none", "per_disposal"])
 def test_liquidation_fails(tax: str) -> None:
     r = evaluate_gate(replace(E, tax_model=tax, n_liquidated_runs=1))
     assert _status(r)["no_liquidation"] == "fail"

@@ -69,7 +69,7 @@ Timestamps are where most imports go wrong, so the rules are strict.
 - `ts` is when the bar opened, not when it closed. The daily bar for 1 March has `ts` = 1 March 00:00 UTC.
 - Numeric timestamps need `--ts-unit s`, `ms` or `us`. If the unit is wrong, the dates end up outside 2009 to next year, and the import is refused instead of quietly landing in 1970.
 - ISO strings with an offset, like `2024-03-01T00:00:00Z` or `+05:30`, get converted to UTC.
-- Timestamps without an offset are refused unless you give the timezone with `--tz Asia/Kolkata`. Times that don't exist, or happen twice, around a daylight-saving change are refused as well.
+- Timestamps without an offset are refused unless you give the timezone with `--tz Europe/Berlin`. Times that don't exist, or happen twice, around a daylight-saving change are refused as well.
 - Every bar has to line up with the timeframe: `--timeframe` takes `1d`, `4h`, `1h`, `30m`, `15m`, `5m` or `1m`, and each bar's `ts` must be a whole multiple of that step counted from midnight UTC (for 15m: `:00`, `:15`, `:30`, `:45`).
 
 ### Funding rates for perps

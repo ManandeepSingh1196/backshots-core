@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from bt.cli.main import app
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 runner = CliRunner()
 
@@ -128,7 +129,7 @@ def test_gate(tmp_path: Path, grid: Path) -> None:
 def test_gate_on_a_perp_config_with_tax(tmp_path: Path, grid: Path) -> None:
     data = build_perp_research_catalog(tmp_path / "data")
     sets = [s for s in SETS if not s.startswith(("universe.kind", "costs.tax"))]
-    sets += ["universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+    sets += ["universe.kind=perp", "engine.perp_leverage=2", PER_DISPOSAL_SET]
     plan = ["--walk-start", "2023-01-01", "--walk-end", "2023-12-31"]
     plan += ["--train-months", "6", "--test-months", "2", "--dataset", "design"]
     args = ["gate", "--grid", str(grid), "--prior-trials", "1", *plan]
@@ -136,10 +137,10 @@ def test_gate_on_a_perp_config_with_tax(tmp_path: Path, grid: Path) -> None:
     args += ["--data-dir", str(data), "--runs-dir", str(tmp_path / "runs")]
     res = runner.invoke(app, args)
     assert res.exit_code == 0, res.output
-    assert "tax model: india_vda" in res.output
+    assert "tax model: per_disposal" in res.output
     assert "perp runs: 38" in res.output
     (d,) = [p for p in research_dirs(tmp_path) if (p / "gate.parquet").exists()]
-    assert "tax model: india_vda" in (d / "report.txt").read_text()
+    assert "tax model: per_disposal" in (d / "report.txt").read_text()
 
 
 def test_grid_errors(tmp_path: Path) -> None:

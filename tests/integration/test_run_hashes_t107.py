@@ -22,6 +22,7 @@ from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
 from bt.engine.backtest import run_backtest
 from bt.runs.config import RunConfig, load_config
 from bt.runs.writer import RUN_FILES
+from tests.support.tax_settings import tax_set
 
 HASHES = Path(__file__).resolve().parents[1] / "fixtures" / "run_hashes_pre_t107.json"
 START = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
@@ -106,7 +107,7 @@ def _cfg(names: list[str], tax: str) -> RunConfig:
             f"universe.symbols=[{quoted}]",
             "universe.kind=perp",
             "costs.slippage.bps=5",
-            f"costs.tax.model={tax}",
+            tax_set(tax),
             "engine.perp_leverage=2",
             'engine.max_drawdown_kill="off"',
             "params.gross=1.0",
@@ -123,7 +124,7 @@ def generate(tmp: Path) -> dict[str, dict[str, str]]:
     data = tmp / "data"
     names = _catalog(data)
     out: dict[str, dict[str, str]] = {}
-    for tax in ("none", "india_vda"):
+    for tax in ("none", "per_disposal"):
         res = run_backtest(_cfg(names, tax), data_dir=data, runs_dir=tmp / f"runs-{tax}")
         out[tax] = _hash_dir(res.run_dir)
     return out

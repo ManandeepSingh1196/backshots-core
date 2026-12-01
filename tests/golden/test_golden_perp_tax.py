@@ -1,9 +1,9 @@
-"""T095 golden: India VDA on one perp through run_backtest, every number worked out by hand.
+"""T095 golden: per_disposal on one perp through run_backtest, every number worked out by hand.
 
 AAAUSDT-PERP, fees 0, slippage 0, leverage 2, maintenance 0.05, 1000 USDT, daily bars from
 2024-03-01 (day d = 2024-03-01 + d; a decision on day d fills at day d+1's open; the fixture
-tables in tests/support/make_perp_tax_fixture.py are the literal inputs). India VDA rate 0.30,
-cess 0.04 (effective 0.312), funding taxable. Fills (price = next open) and their disposals:
+tables in tests/support/make_perp_tax_fixture.py are the literal inputs). per_disposal rate 0.30,
+surcharge 0.04 (effective 0.312), funding taxable. Fills (price = next open) and their disposals:
 
     a   BUY 1 @100, SELL 1 @120                 gain (120-100)*1          = 20     tax 6.24
     b   SELL 2 @110, BUY 2 @100                 gain (100-110)*2*(-1)     = 20     tax 6.24
@@ -22,8 +22,9 @@ cess 0.04 (effective 0.312), funding taxable. Fills (price = next open) and thei
 Disposal tax 6.24+6.24+0+1.56+3.12+1.56+3.12+0+1.56 = 23.40; funding tax 0.00624; total 23.40624.
 Pre-tax final equity 1000 + realised (20+20-10+5+10+5+10-50+5 = 15) + funding 0.01 = 1015.01;
 after tax 1015.01 - 23.40624 = 991.60376.
-With perp_tds_rate 0.01: TDS on closed notional 120+200+90+95+110+105+200+100+50+55 = 1125 ->
-11.25, all FY2023 (India FY 2023-24), released at the 2024-04-01 00:00 step.
+With perp_withholding_rate 0.01: withholding on closed notional 120+200+90+95+110+105+200+100+50+55
+= 1125 ->
+11.25, all tax year 2023 (2023-24), released at the 2024-04-01 00:00 step.
 """
 
 from collections.abc import Iterator
@@ -78,7 +79,11 @@ perp_leverage = 2
 max_drawdown_kill = "off"
 """
 
-VDA = 'model = "india_vda"\nrate = 0.30\ncess = 0.04\nperp_tds_rate = {tds}\n{extra}'
+VDA = (
+    'model = "per_disposal"\nrate = 0.30\nsurcharge = 0.04'
+    "\nperp_withholding_rate = {tds}\n{extra}"
+    '\ntax_year_start = "04-01"\ntax_year_tz = "Asia/Kolkata"'
+)
 
 
 def run(tmp_path: Path, tax: str) -> RunData:
@@ -154,37 +159,37 @@ def test_tax_events(plain: RunData) -> None:
     assert funding["notional"] == pytest.approx(0.02, abs=1e-12)
     assert -funding["cash_flow"] == pytest.approx(0.00624, abs=1e-12)
     assert tax_rows(plain).height == 11
-    assert tax_rows(plain, "tds_withheld").height == 0
+    assert tax_rows(plain, "withheld").height == 0
     assert plain.trades.filter(pl.col("event") == "liquidation").height == 1
 
 
-def test_tds_withheld_and_released(tds: RunData) -> None:
-    withheld = tax_rows(tds, "tds_withheld")
+def test_withheld_and_released(tds: RunData) -> None:
+    withheld = tax_rows(tds, "withheld")
     notionals = withheld["notional"].to_list()
     assert notionals == pytest.approx([120, 200, 90, 95, 110, 105, 200, 100, 50, 55], abs=1e-9)
     assert -withheld["cash_flow"][0] == pytest.approx(1.20, abs=1e-9)
     assert -sum(withheld["cash_flow"].to_list()) == pytest.approx(11.25, abs=1e-9)
-    assert tds.metrics["tds_withheld_period_2023_usdt"] == pytest.approx(11.25, abs=1e-9)
-    released = tax_rows(tds, "tds_released")
+    assert tds.metrics["withheld_period_2023_usdt"] == pytest.approx(11.25, abs=1e-9)
+    released = tax_rows(tds, "withholding_released")
     assert released.height == 1  # one per symbol
     assert released["cash_flow"][0] == pytest.approx(11.25, abs=1e-9)
     assert released["ts"][0].isoformat() == "2024-04-01T00:00:00+00:00"
     eq = tds.equity
     before = eq.filter(pl.col("ts") == pl.datetime(2024, 3, 31, time_zone="UTC"))
-    assert before["tds_held"][0] == pytest.approx(11.25, abs=1e-9)
-    # The recorded equity_after_tax counts held TDS as a receivable; the wallet equity
-    # (what the engine holds, TDS already paid out) is 991.60376 - 11.25.
+    assert before["withheld_held"][0] == pytest.approx(11.25, abs=1e-9)
+    # The recorded equity_after_tax counts held withholding as a receivable; the wallet equity
+    # (what the engine holds, withholding already paid out) is 991.60376 - 11.25.
     assert before["equity_after_tax"][0] == pytest.approx(991.60376, abs=TOL)
-    wallet = before["equity_after_tax"][0] - before["tds_held"][0]
+    wallet = before["equity_after_tax"][0] - before["withheld_held"][0]
     assert wallet == pytest.approx(991.60376 - 11.25, abs=TOL)
     assert before["tax_paid"][0] == pytest.approx(23.40624, abs=TOL)
     after = eq.filter(pl.col("ts") == pl.datetime(2024, 4, 1, time_zone="UTC"))
-    assert after["tds_held"][0] == pytest.approx(0.0, abs=1e-12)
-    assert eq["tds_held"][-1] == pytest.approx(0.0, abs=1e-12)
+    assert after["withheld_held"][0] == pytest.approx(0.0, abs=1e-12)
+    assert eq["withheld_held"][-1] == pytest.approx(0.0, abs=1e-12)
     assert eq["equity_after_tax"][-1] == pytest.approx(991.60376, abs=TOL)
 
 
 def test_report_separates_disposal_funding_and_tds(tds: RunData) -> None:
     assert "disposal tax" in tds.report
     assert "funding tax" in tds.report
-    assert "TDS withheld" in tds.report
+    assert "withheld 956.25 INR  withholding released (for this year)" in tds.report

@@ -265,7 +265,7 @@ def simulate(
     metrics = compute_metrics(
         result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
     )
-    metrics.update(_fy_metrics(result))
+    metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     bench = _benchmark_instrument(catalog, tf)
     bars = _bench_bars(catalog, cfg, bench)

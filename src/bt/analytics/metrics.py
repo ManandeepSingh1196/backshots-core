@@ -319,18 +319,19 @@ class RampFractions:
 def tax_by_fiscal_year(
     taxes: Sequence[TaxEvent],
 ) -> list[tuple[int | None, float, float, float]]:
-    """(period, disposal tax, TDS withheld, TDS released for that period) in USDT, by period.
+    """(period, disposal tax, withheld, withholding released for that period) in USDT, by period.
 
     The first figure is disposal + funding tax + business accruals (a net of both signs).
 
-    The period is the model's own label (event.fy). A release is filed under the period it
-    releases from (event.fy), not the one of its ts. Events with fy None form one row, last."""
+    The period is the model's own label (event.tax_year). A release is filed under the period it
+    releases from (event.tax_year), not the one of its ts. Events with tax_year None form one
+    row, last."""
     rows: dict[int | None, list[float]] = {}
     for e in taxes:
-        row = rows.setdefault(e.fy, [0.0, 0.0, 0.0])
+        row = rows.setdefault(e.tax_year, [0.0, 0.0, 0.0])
         if e.kind in ("disposal", "funding", "business_accrual"):
             row[0] += e.tax
-        elif e.kind == "tds_withheld":
+        elif e.kind == "withheld":
             row[1] += e.tax
         else:
             row[2] += -e.tax
@@ -361,10 +362,10 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
     business: dict[int | None, float] = {}
     for e in result.taxes:
         if e.kind == "business_accrual":
-            business[e.fy] = business.get(e.fy, 0.0) + e.taxable_amount
+            business[e.tax_year] = business.get(e.tax_year, 0.0) + e.taxable_amount
     gains += math.fsum(v for v in business.values() if v > 0)  # a year's perp net, when positive
-    m["tds_held_end_usdt"] = float(last.tds_held)
-    m["tds_held_end_report"] = float(last.tds_held * fx)
+    m["withheld_held_end_usdt"] = float(last.withheld_held)
+    m["withheld_held_end_report"] = float(last.withheld_held * fx)
     m["tax_payable_end_usdt"] = float(last.tax_payable)
     m["tax_payable_end_report"] = float(last.tax_payable * fx)
     deferred = float(result.deferred_tax)
@@ -404,7 +405,7 @@ def compute_metrics(
     """Return every metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
     ts = [s.ts for s in snaps]
-    after = [s.equity + s.tds_held - s.tax_payable for s in snaps]
+    after = [s.equity + s.withheld_held - s.tax_payable for s in snaps]
     pre = _pre_tax_curve(result, pre_tax)
     m: dict[str, float] = {}
 

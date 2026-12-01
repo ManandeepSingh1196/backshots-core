@@ -20,6 +20,7 @@ from bt.runs.writer import RUN_FILES
 from bt.strategy.registry import get_strategy
 from tests.support.make_perp_fixture import FIXTURE_DIR
 from tests.support.target_weights import TestWeights
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 runner = CliRunner()
 TOL = 1e-6
@@ -174,10 +175,10 @@ def test_equal_weight_runs_on_synthetic_perps(tmp_path: Path) -> None:
     assert run.trades.filter(pl.col("event") == "funding").height > 0
 
 
-def test_perp_india_vda_run_taxes_the_close_and_splits_the_report(tmp_path: Path) -> None:
+def test_perp_per_disposal_run_taxes_the_close_and_splits_the_report(tmp_path: Path) -> None:
     base = cli_args(FIXTURE_DIR, tmp_path / "runs")
     i = base.index("costs.tax.model=none")
-    taxed = [*base[: i - 1], "--set", "costs.tax.model=india_vda", *base[i + 1 :]]
+    taxed = [*base[: i - 1], "--set", PER_DISPOSAL_SET, *base[i + 1 :]]
     res = runner.invoke(app, taxed)
     assert res.exit_code == 0, res.output
     (d,) = visible(tmp_path / "runs")
@@ -190,17 +191,17 @@ def test_perp_india_vda_run_taxes_the_close_and_splits_the_report(tmp_path: Path
     assert after < pre
     assert "funding tax" in run.report
     assert "disposal tax" in run.report
-    assert "tax: india_vda" in run.report.splitlines()
+    assert "tax: per_disposal" in run.report.splitlines()
 
 
-def test_perp_not_taxed_as_vda_is_refused(tmp_path: Path) -> None:
+def test_removed_perp_taxed_as_vda_key_is_refused(tmp_path: Path) -> None:
     base = cli_args(FIXTURE_DIR, tmp_path / "runs")
     i = base.index("costs.tax.model=none")
-    sets = ["costs.tax.model=india_vda", "--set", "costs.tax.perp_taxed_as_vda=false"]
+    sets = [PER_DISPOSAL_SET, "--set", "costs.tax.perp_taxed_as_vda=false"]
     refused = [*base[:i], *sets, *base[i + 1 :]]
     res = runner.invoke(app, refused)
     assert res.exit_code != 0
-    assert "perp_taxed_as_vda = false is not modelled" in res.output
+    assert "perp_taxed_as_vda was removed in 0.3.0" in res.output
     assert visible(tmp_path / "runs") == []
     default = base[: i - 1] + base[i + 1 :]
     ok = runner.invoke(app, default)

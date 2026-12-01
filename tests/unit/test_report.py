@@ -29,6 +29,7 @@ from bt.strategy import registry
 from bt.strategy.base import Intent, NoAction, Strategy
 from bt.strategy.context import Context
 from bt.strategy.registry import register
+from tests.support.tax_settings import tax_dict
 
 D1 = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -60,7 +61,7 @@ def make_config(end: str = "2024-01-05") -> RunConfig:
             },
             "universe": {"symbols": ["AAAUSDT", "BBBUSDT"]},
             "params": {"a": 3},
-            "costs": {"slippage": {"bps": 10}, "tax": {"model": "india_vda"}},
+            "costs": {"slippage": {"bps": 10}, "tax": tax_dict("per_disposal")},
         }
     )
 
@@ -419,10 +420,10 @@ def test_perp_line_rules(width: int) -> None:
         assert ln == ln.rstrip()
 
 
-def tax_config(tax: str = "india_vda", kind: str = "spot", ramp: str = "assumed") -> RunConfig:
+def tax_config(tax: str = "per_disposal", kind: str = "spot", ramp: str = "assumed") -> RunConfig:
     cfg = make_config().model_dump(mode="json")
     cfg["universe"]["kind"] = kind
-    cfg["costs"]["tax"] = {"model": tax}
+    cfg["costs"]["tax"] = tax_dict(tax)
     cfg["costs"]["ramp"] = {"model": ramp}
     return RunConfig.model_validate(cfg)
 
@@ -435,11 +436,11 @@ def vda_metrics() -> dict[str, float]:
             "cost_tax_report": 928.2,
             "cost_tax_frac": 0.01092,
             "tax_effective_rate": 0.312,
-            "tds_held_end_usdt": 0.0,
-            "tds_held_end_report": 0.0,
+            "withheld_held_end_usdt": 0.0,
+            "withheld_held_end_report": 0.0,
             "tax_period_2024_usdt": 10.92,
-            "tds_withheld_period_2024_usdt": 2.70,
-            "tds_released_period_2024_usdt": 2.70,
+            "withheld_period_2024_usdt": 2.70,
+            "withheld_released_period_2024_usdt": 2.70,
             "cost_ramp_report": 2210.10101,
             "fiat_in_report": 101010.10101,
             "ramp_on_frac": 0.01,
@@ -453,18 +454,40 @@ def vda_metrics() -> dict[str, float]:
     return m
 
 
-def test_india_vda_tax_block() -> None:
+def test_per_disposal_tax_block() -> None:
     text = render(vda_metrics(), config=tax_config())
     lines = text.splitlines()
     assert "928.20" in text
     fy = [ln for ln in lines if ln.startswith("2024-25")]
     assert fy == [
-        "2024-25  tax 928.20 INR  TDS withheld 229.50 INR  TDS released (for this FY) 229.50 INR"
+        "2024-25  tax 928.20 INR  withheld 229.50 INR"
+        "  withholding released (for this year) 229.50 INR"
     ]
     assert "2025-26" not in text
     assert TAX_NOTE in " ".join(text.split())
     assert "pre-tax" in text
     assert "after-tax" in text
+
+
+def test_tax_year_labels_for_both_year_kinds() -> None:
+    split = render(vda_metrics(), config=tax_config())  # starts 1 April
+    assert any(ln.startswith("2024-25  tax") for ln in split.splitlines())
+    assert "tax year" in split.splitlines()
+    cfg = make_config().model_dump(mode="json")
+    cfg["costs"]["tax"] = {
+        **tax_dict("per_disposal"),
+        "tax_year_start": "01-01",
+        "tax_year_tz": "UTC",
+    }
+    plain = render(vda_metrics(), config=RunConfig.model_validate(cfg))
+    assert any(ln.startswith("2024  tax") for ln in plain.splitlines())
+    assert "2024-25" not in plain
+
+
+def test_report_names_no_country() -> None:
+    text = " ".join(render(vda_metrics(), config=tax_config()).split()).lower()
+    for word in ("india", "indian", "tds", "cess", "rupee"):
+        assert word not in text
 
 
 def test_ramp_line_label_and_amounts() -> None:
@@ -502,7 +525,7 @@ def test_spot_tax_none_after_tax_cells_show_pre_tax_values() -> None:
     assert cells[2] == cells[1]
     assert text.count(TAX_NOT_MODELLED) == 1
     assert "pending" not in text
-    assert "TDS" not in text
+    assert "withholding" not in text
     assert "Tax: perps not modelled" not in text
 
 

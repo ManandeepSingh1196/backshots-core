@@ -20,10 +20,11 @@ from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument, InstrumentKind
 from bt.costs.tax import (
-    IndiaSpecBusiness,
-    IndiaVDA,
     NoTax,
+    PerDisposalTax,
+    YearlyNetTax,
     _check_perp_plugin,  # pyright: ignore[reportPrivateUsage]
+    _declared_tax_year,  # pyright: ignore[reportPrivateUsage]
     load_tax_plugin,
 )
 from bt.data.catalog import Catalog, resolve_source
@@ -187,16 +188,22 @@ def _tax_model(cfg: RunConfig) -> TaxModel:
         if _has_perp(cfg):
             _check_perp_plugin(model)
         return model
-    if tax.model == "india_spec_business":
-        return IndiaSpecBusiness(
-            tax.rate, tax.cess, tax.tds_rate, carry_forward_years=tax.carry_forward_years
+    year = tax.tax_year()
+    if tax.model == "yearly_net":
+        return YearlyNetTax(
+            tax.rate,
+            tax.surcharge,
+            tax.withholding_rate,
+            carry_forward_years=tax.carry_forward_years,
+            tax_year=year,
         )
-    return IndiaVDA(
+    return PerDisposalTax(
         tax.rate,
-        tax.cess,
-        tax.tds_rate,
+        tax.surcharge,
+        tax.withholding_rate,
+        tax_year=year,
         fees_deductible=tax.fees_deductible,
-        perp_tds_rate=tax.perp_tds_rate,
+        perp_withholding_rate=tax.perp_withholding_rate,
         funding_taxable=tax.funding_taxable,
     )
 
@@ -261,20 +268,26 @@ def _book_metrics(result: EngineResult) -> dict[str, float]:
     }
 
 
-def _fy_metrics(result: EngineResult) -> dict[str, float]:
-    """Per-tax-period keys the report reads, in USDT."""
+def _fy_metrics(result: EngineResult, parts: _TaxParts | None = None) -> dict[str, float]:
+    """Per-tax-period keys the report reads, in USDT.
+
+    A plugin that declares a tax year starting after 1 January also gets `tax_year_split` = 1.
+    (built-in models are read from the config), so the report can label its years 2024-25."""
     out: dict[str, float] = {}
-    for fy, tax, withheld, released in tax_by_fiscal_year(result.taxes):
-        label = "none" if fy is None else str(fy)  # fy None: events outside any period
+    declared = None if parts is None else _declared_tax_year(parts.model)
+    if declared is not None and not declared.starts_on_january_first:
+        out["tax_year_split"] = 1.0
+    for year, tax, withheld, released in tax_by_fiscal_year(result.taxes):
+        label = "none" if year is None else str(year)  # None: events outside any period
         out[f"tax_period_{label}_usdt"] = float(tax)  # disposal + funding tax
-        out[f"tds_withheld_period_{label}_usdt"] = float(withheld)
-        out[f"tds_released_period_{label}_usdt"] = float(released)
+        out[f"withheld_period_{label}_usdt"] = float(withheld)
+        out[f"withheld_released_period_{label}_usdt"] = float(released)
     funding: dict[int | None, float] = {}
     for e in result.taxes:
         if e.kind == "funding":
-            funding[e.fy] = funding.get(e.fy, 0.0) + e.tax
-    for fy, amount in funding.items():
-        out[f"funding_tax_period_{'none' if fy is None else fy}_usdt"] = float(amount)
+            funding[e.tax_year] = funding.get(e.tax_year, 0.0) + e.tax
+    for year, amount in funding.items():
+        out[f"funding_tax_period_{'none' if year is None else year}_usdt"] = float(amount)
     return out
 
 
@@ -408,7 +421,7 @@ def run_backtest(
     metrics = compute_metrics(
         result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
     )
-    metrics.update(_fy_metrics(result))
+    metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)

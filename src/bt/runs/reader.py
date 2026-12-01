@@ -11,6 +11,11 @@ from typing import cast
 
 import polars as pl
 
+from bt.core._renamed import (
+    RENAMED_EQUITY_COLUMNS,
+    renamed_metric_key,
+    upgrade_archived_tax_table,
+)
 from bt.core.errors import BtError, RunError
 from bt.runs.config import RunConfig
 from bt.runs.frames import (
@@ -58,11 +63,11 @@ def _metrics(text: str) -> dict[str, float]:
         out: dict[str, float] = {}
         for k, v in cast("dict[str, object]", raw).items():
             if v is None:
-                out[k] = math.nan
+                out[renamed_metric_key(k)] = math.nan
             elif isinstance(v, bool) or not isinstance(v, int | float):
                 raise TypeError(f"metric {k!r} must be a number or null, got {v!r}")
             else:
-                out[k] = float(v)
+                out[renamed_metric_key(k)] = float(v)
         return out
     except (ValueError, TypeError, RecursionError) as exc:
         raise RunError(f"cannot parse metrics.json: {exc!r}") from exc
@@ -73,8 +78,10 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         df = pl.read_parquet(run_dir / name)
     except (OSError, pl.exceptions.PolarsError) as exc:
         raise RunError(f"cannot read {name} in {run_dir}: {exc}") from exc
-    if name == "equity.parquet" and df.columns == [c for c in schema if c != "tds_held"]:
-        df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("tds_held"))  # pre-M8 run
+    if name == "equity.parquet":
+        df = df.rename({k: v for k, v in RENAMED_EQUITY_COLUMNS.items() if k in df.columns})
+    if name == "equity.parquet" and df.columns == [c for c in schema if c != "withheld_held"]:
+        df = df.with_columns(pl.lit(0.0, dtype=pl.Float64()).alias("withheld_held"))  # pre-M8 run
     if df.columns[-1:] == ["book"]:  # a mixed run's trades / orders
         schema = {"trades.parquet": TRADES_MIXED_SCHEMA, "orders.parquet": ORDERS_MIXED_SCHEMA}.get(
             name, schema
@@ -84,13 +91,28 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
     return df
 
 
+def _upgraded(raw: dict[str, object]) -> dict[str, object]:
+    """The archived config with a 0.2 tax table translated to the 0.3 keys."""
+    costs = raw.get("costs")
+    if isinstance(costs, dict):
+        costs_d = cast("dict[str, object]", costs)
+        tax = costs_d.get("tax")
+        if isinstance(tax, dict):
+            new_costs = {
+                **costs_d,
+                "tax": upgrade_archived_tax_table(cast("dict[str, object]", tax)),
+            }
+            return {**raw, "costs": new_costs}
+    return raw
+
+
 def read_run(run_dir: Path) -> RunData:
     """Parse a run directory; any missing or malformed file raises RunError."""
     for name in RUN_FILES:
         if not (run_dir / name).is_file():
             raise RunError(f"run {run_dir} is missing {name}")
     try:
-        config = RunConfig.model_validate(tomllib.loads(_text(run_dir, "config.toml")))
+        config = RunConfig.model_validate(_upgraded(tomllib.loads(_text(run_dir, "config.toml"))))
     except (tomllib.TOMLDecodeError, ValueError, BtError) as exc:
         raise RunError(f"cannot parse config.toml in {run_dir}: {exc}") from exc
     return RunData(

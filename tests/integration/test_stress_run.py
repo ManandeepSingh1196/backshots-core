@@ -21,6 +21,7 @@ from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.make_golden_fixture import FIXTURE_DIR
 from tests.support.perp_research import build_perp_research_catalog
 from tests.support.stats import same_stats
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 TOL = 1e-9
 ACCESS: Final = "validation"  # the golden fixture is synthetic data dated 2024
@@ -175,7 +176,7 @@ def test_stress_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
             "engine.perp_leverage=2",
             "costs.slippage.model=fixed_bps",
             "costs.slippage.bps=5",
-            "costs.tax.model=india_vda",
+            PER_DISPOSAL_SET,
             "params.fast=5",
             "params.slow=20",
         ],

@@ -1,6 +1,8 @@
 """Tests for bt.runs.writer and bt.runs.reader."""
 
+import json
 import math
+import re
 import shutil
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -11,7 +13,7 @@ import pytest
 
 from bt.core.errors import RunError, TimezoneError
 from bt.engine.loop import EngineResult
-from bt.runs.config import RunConfig, RunSection
+from bt.runs.config import PerDisposalTaxConfig, RunConfig, RunSection, YearlyNetTaxConfig
 from bt.runs.fingerprint import DataFingerprint
 from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
 from bt.runs.meta import RunMeta, meta_to_json
@@ -287,13 +289,84 @@ def test_resolve_latest_skips_unreadable_and_empty(tmp_path: Path) -> None:
     assert resolve_run_ref(runs, "latest") == good
 
 
-def test_read_old_equity_schema_fills_tds_held(tmp_path: Path, result: EngineResult) -> None:
+def test_read_0_2_run_renames_the_held_column_and_metrics(
+    tmp_path: Path, result: EngineResult
+) -> None:
     art = make_artifacts(result)
     out = write_run(tmp_path, RID, art)
-    pl.read_parquet(out / "equity.parquet").drop("tds_held").write_parquet(out / "equity.parquet")
+    pl.read_parquet(out / "equity.parquet").rename({"withheld_held": "tds_held"}).write_parquet(
+        out / "equity.parquet"
+    )
+    old = {
+        "tds_held_end_usdt": 1.5,
+        "tds_held_end_report": 127.5,
+        "tds_withheld_period_2024_usdt": 2.0,
+        "tds_released_period_2024_usdt": 0.5,
+        "cost_tax_usdt": 3.0,
+    }
+    (out / "metrics.json").write_text(json.dumps(old), encoding="utf-8")
     data = read_run(out)
     assert data.equity.columns == list(art.equity.columns)
-    assert data.equity["tds_held"].to_list() == [0.0] * art.equity.height
+    assert data.equity["withheld_held"].to_list() == art.equity["withheld_held"].to_list()
+    assert data.metrics == {
+        "withheld_held_end_usdt": 1.5,
+        "withheld_held_end_report": 127.5,
+        "withheld_period_2024_usdt": 2.0,
+        "withheld_released_period_2024_usdt": 0.5,
+        "cost_tax_usdt": 3.0,
+    }
+
+
+def test_read_0_2_taxed_run_translates_its_tax_table(tmp_path: Path, result: EngineResult) -> None:
+    out = write_run(tmp_path, RID, make_artifacts(result))
+    text = (out / "config.toml").read_text(encoding="utf-8")
+    assert "[costs.tax]" in text or "tax = {" in text
+    # a 0.2 config.toml as it was written: the full old table, no tax-year keys
+    old = (
+        '{ model = "india_vda", rate = 0.25, cess = 0.04, perp_taxed_as_vda = true, '
+        "funding_taxable = true, tds_rate = 0.02, perp_tds_rate = 0.005, fees_deductible = false }"
+    )
+    new = re.sub(r"(?m)^tax = .*$", f"tax = {old}", text)
+    assert new != text
+    (out / "config.toml").write_text(new, encoding="utf-8")
+    tax = read_run(out).config.costs.tax
+    assert isinstance(tax, PerDisposalTaxConfig)
+    assert tax.rate == pytest.approx(0.25, abs=1e-12)
+    assert tax.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert tax.withholding_rate == pytest.approx(0.02, abs=1e-12)
+    assert tax.perp_withholding_rate == pytest.approx(0.005, abs=1e-12)
+    assert (tax.tax_year_start, tax.tax_year_tz) == ("04-01", "Asia/Kolkata")
+    spec = (
+        '{ model = "india_spec_business", rate = 0.30, cess = 0.04, tds_rate = 0.01, '
+        "carry_forward_years = 2 }"
+    )
+    (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {spec}", text))
+    tax2 = read_run(out).config.costs.tax
+    assert isinstance(tax2, YearlyNetTaxConfig)
+    assert tax2.carry_forward_years == 2
+    assert tax2.withholding_rate == pytest.approx(0.01, abs=1e-12)
+    assert tax2.tax_year_tz == "Asia/Kolkata"
+    # without the keys, the 0.2 defaults apply
+    bare = '{ model = "india_vda" }'
+    (out / "config.toml").write_text(re.sub(r"(?m)^tax = .*$", f"tax = {bare}", text))
+    tax3 = read_run(out).config.costs.tax
+    assert isinstance(tax3, PerDisposalTaxConfig)
+    assert tax3.rate == pytest.approx(0.30, abs=1e-12)
+    assert tax3.surcharge == pytest.approx(0.04, abs=1e-12)
+    assert tax3.withholding_rate == pytest.approx(0.01, abs=1e-12)
+    assert tax3.perp_withholding_rate == pytest.approx(0.0, abs=1e-12)
+    assert (tax3.tax_year_start, tax3.tax_year_tz) == ("04-01", "Asia/Kolkata")
+
+
+def test_read_old_equity_schema_fills_withheld_held(tmp_path: Path, result: EngineResult) -> None:
+    art = make_artifacts(result)
+    out = write_run(tmp_path, RID, art)
+    pl.read_parquet(out / "equity.parquet").drop("withheld_held").write_parquet(
+        out / "equity.parquet"
+    )
+    data = read_run(out)
+    assert data.equity.columns == list(art.equity.columns)
+    assert data.equity["withheld_held"].to_list() == [0.0] * art.equity.height
     pl.read_parquet(out / "equity.parquet").drop("cash").write_parquet(out / "equity.parquet")
     with pytest.raises(RunError):
         read_run(out)

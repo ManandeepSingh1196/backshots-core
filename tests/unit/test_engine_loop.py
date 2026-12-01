@@ -955,13 +955,13 @@ def test_engine_config_rejects_a_bad_delisted_mark() -> None:
 
 
 def test_zero_mark_removes_lots_and_raises_no_tax_event() -> None:
-    from bt.costs.tax import IndiaVDA
     from bt.portfolio.lots import FifoLotBook
+    from tests.support.tax_settings import per_disposal
 
     insts = (AAA, CCC)
     log = EventLog()
     pf = Portfolio(1000.0, insts)
-    model, lots = IndiaVDA(0.30, 0.04, 0.01), FifoLotBook()
+    model, lots = per_disposal(0.30, 0.04, 0.01), FifoLotBook()
     broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
     strat = Hooked(insts, {d(1): [buy("b1", C, 10)]})
     res = run_engine(
@@ -970,7 +970,7 @@ def test_zero_mark_removes_lots_and_raises_no_tax_event() -> None:
     assert lots.lots(C) == ()
     assert [t.kind for t in res.taxes] == []  # the buy is no tax event; the write-off is a loss
     assert res.delistings[0].value_lost == pytest.approx(500.0, abs=1e-9)
-    assert res.equity[-1].tds_held == 0.0
+    assert res.equity[-1].withheld_held == 0.0
 
 
 def _perp(name: str) -> Instrument:
@@ -1169,12 +1169,14 @@ def _two_lot_tax_run(b_qty: float) -> tuple[Run, dict[str, float]]:
     """Lots 5 @ 100 and 5 @ 120; at d3 an open market sell of 4 (A has no bar at d4); at d4 the
     strategy sells 6 and buys b_qty B at 50. Initial cash 1100, no fees or slippage, buffer 0.
 
-    Hand numbers at ref 120 (VDA 31.2%, TDS 1%): sell 4 is all lot 1: tax 4*20*0.312 = 24.96,
-    TDS 4.8, credit 480 - 29.76 = 450.24. Sell 6 skips those 4: 1 from lot 1 (gain 20) and 5 from
-    lot 2 (gain 0): tax 6.24, TDS 7.2, credit 720 - 13.44 = 706.56. Total 1156.8.
+    Hand numbers at ref 120 (VDA 31.2%, withholding 1%): sell 4 is all lot 1: tax 4*20*0.312 =
+    24.96,
+    withholding 4.8, credit 480 - 29.76 = 450.24. Sell 6 skips those 4: 1 from lot 1 (gain 20) and 5
+    from
+    lot 2 (gain 0): tax 6.24, withholding 7.2, credit 720 - 13.44 = 706.56. Total 1156.8.
     """
-    from bt.costs.tax import IndiaVDA
     from bt.portfolio.lots import FifoLotBook
+    from tests.support.tax_settings import per_disposal
 
     insts = (AAA, BBB)
     bars = [flat(A, 1, 100), oc(A, 2, 100, 120), flat(A, 3, 120)]
@@ -1195,7 +1197,7 @@ def _two_lot_tax_run(b_qty: float) -> tuple[Run, dict[str, float]]:
     }
     log = EventLog()
     pf = Portfolio(1100.0, insts)
-    model, lots = IndiaVDA(0.30, 0.04, 0.01), FifoLotBook()
+    model, lots = per_disposal(0.30, 0.04, 0.01), FifoLotBook()
     broker = BrokerSim(insts, VenueFees(), FixedBps(0), pf.view(), log, tax=model, lots=lots)
     strat = Hooked(insts, script, hook=hook)
     cfg = EngineConfig(same_step_proceeds=True, buy_buffer=0.0, close_at_end=False)

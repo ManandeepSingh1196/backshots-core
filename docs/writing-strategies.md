@@ -115,7 +115,7 @@ for sym in to_buy:
 - `order_cost` is what the engine checks a buy against when it's submitted. Add it to `reserved`, so the next buy in the same bar doesn't count the same cash twice.
 - `spendable_cash(ctx, reserved, reserve)` is the lower-level version, if you'd rather do the maths yourself.
 
-Money from a sale only arrives after the fill, but on spot the engine can let a sale pay for a buy sent on the same bar. This is off by default; set `engine.same_step_proceeds = true` to turn it on for rotations (the default keeps older configs reproducible). When it is on and you return `Orders`, it checks your sells first (whatever order you list them in), then your buys. Each market sell, including a market sell still open from an earlier bar, adds its proceeds to the cash the buys are checked against. The credit is deliberately low: quantity times the last close, less the fee, less `ctx.buy_buffer`, less any tax and TDS the sale would trigger. Limit and stop sells are never credited. `TargetWeights` does the same for you.
+Money from a sale only arrives after the fill, but on spot the engine can let a sale pay for a buy sent on the same bar. This is off by default; set `engine.same_step_proceeds = true` to turn it on for rotations (the default keeps older configs reproducible). When it is on and you return `Orders`, it checks your sells first (whatever order you list them in), then your buys. Each market sell, including a market sell still open from an earlier bar, adds its proceeds to the cash the buys are checked against. The credit is deliberately low: quantity times the last close, less the fee, less `ctx.buy_buffer`, less any tax and withholding the sale would trigger. Limit and stop sells are never credited. `TargetWeights` does the same for you.
 
 `ctx.sale_credit(symbol, qty)` tells you what a market sell of `qty` would be credited right now. It is 0.0 if you don't hold that much, if `qty` isn't positive, if the coin has no price yet, or on a perp run. It counts only the free holding (what you hold less open sells), and it does not depend on the setting. To rotate, size the buy with `spendable_cash(ctx, reserved, ctx.buy_buffer)` plus the credit, for example `affordable_qty(spendable_cash(ctx, reserved) + ctx.sale_credit(sym, held), price, inst)`.
 
@@ -144,7 +144,7 @@ After its last bar a coin is treated as delisted, from the first step that has a
 
 ## Perps
 
-Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`. With `india_vda` on, each close is taxed on its own gain and funding you receive is taxed too, so a strategy that flips often pays tax on every winning leg while its losing legs offset nothing.
+Set `universe.kind = "perp"`. Symbols get a `-PERP` suffix, so you'd use `BTCUSDT-PERP`. Positions use isolated margin at `engine.perp_leverage`, capped by each instrument's `max_leverage`. They pay or receive funding at each funding time, and get liquidated if maintenance margin is breached. If your signal needs past funding rates, use `ctx.funding_history(sym, n)`. With `per_disposal` on, each close is taxed on its own gain and funding you receive is taxed too, so a strategy that flips often pays tax on every winning leg while its losing legs offset nothing.
 
 ## Mixed books
 
@@ -172,7 +172,7 @@ Things that differ from a single-market run:
 - Return `Orders`. `TargetWeights` raises a `StrategyError` ("use Orders in mixed books"), and so does a transfer in a run that is not mixed.
 - Each order is checked against its own book. Spot sale proceeds can only pay for spot buys, and closing a perp frees only perp margin. The spot book never tops up margin: if a perp runs short it is liquidated, as in a perp-only run.
 - The kill switch and `close_at_end` close both books (spot sells, reduce-only perp closes).
-- Tax: one tax model sees every fill. Spot fills follow the spot rules and perp fills the perp rules, each tax is paid from its own book, and nothing offsets across instruments. With `india_vda`, a perp gain is taxed even while a spot loss sits next to it.
+- Tax: one tax model sees every fill. Spot fills follow the spot rules and perp fills the perp rules, each tax is paid from its own book, and nothing offsets across instruments. With `per_disposal`, a perp gain is taxed even while a spot loss sits next to it.
 - Metrics, the benchmark and the gate use the combined equity. The report adds each book's balance at the end (spot cash, perp wallet, posted margin).
 - `trades.parquet` and `orders.parquet` get a last `book` column ("spot" or "perp") in a mixed run.
 

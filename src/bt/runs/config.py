@@ -22,7 +22,9 @@ from pydantic import (
     model_validator,
 )
 
+from bt.core._renamed import RENAMED_TAX_KEYS, RENAMED_TAX_MODELS
 from bt.core.errors import ConfigError, DataError
+from bt.core.tax import TaxYear
 from bt.costs.tax import TAX_TARGET_PATTERN
 from bt.data.catalog import SOURCE_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
@@ -240,36 +242,95 @@ class NoTaxConfig(BaseModel):
     model: Literal["none"] = "none"
 
 
-class IndiaVdaConfig(BaseModel):
-    """India VDA tax. Invariants: frozen; rate, cess, tds_rate, perp_tds_rate in [0, 1).
+_TAX_YEAR_START = re.compile(r"^(\d{2})-(\d{2})$")
 
-    tds_rate is spot only; perp_tds_rate applies to the notional of each perp close."""
+
+def _tax_year_of(start: str, tz: str) -> TaxYear:
+    """The TaxYear of a config's `tax_year_start` ("MM-DD") and `tax_year_tz`; ConfigError."""
+    hit = _TAX_YEAR_START.match(start)
+    if hit is None:
+        raise ConfigError(f'tax_year_start must look like "MM-DD", got {start!r}')
+    return TaxYear(int(hit.group(1)), int(hit.group(2)), tz)
+
+
+class PerDisposalTaxConfig(BaseModel):
+    """Flat tax on each disposal's gain, losses ignored, optional withholding on sales.
+
+    Invariants: frozen; rate (required), surcharge, withholding_rate, perp_withholding_rate in
+    [0, 1); tax_year_start is a real "MM-DD" date and tax_year_tz an IANA name (else
+    ConfigError). Tax = gain x rate x (1 + surcharge). withholding_rate is spot only;
+    perp_withholding_rate applies to the notional of each perp close."""
 
     model_config = _MODEL
 
-    model: Literal["india_vda"] = "india_vda"
-    rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.30
-    cess: Annotated[_Num, Field(ge=0, lt=1)] = 0.04
-    perp_taxed_as_vda: _Bool = True
+    model: Literal["per_disposal"] = "per_disposal"
+    rate: Annotated[_Num, Field(ge=0, lt=1)]
+    surcharge: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
     funding_taxable: _Bool = True
-    tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.01
-    perp_tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
+    withholding_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
+    perp_withholding_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
     fees_deductible: _Bool = False
+    tax_year_start: str = "01-01"
+    tax_year_tz: str = "UTC"
+
+    @model_validator(mode="after")
+    def _check_tax_year(self) -> "PerDisposalTaxConfig":
+        _tax_year_of(self.tax_year_start, self.tax_year_tz)
+        return self
+
+    def tax_year(self) -> TaxYear:
+        return _tax_year_of(self.tax_year_start, self.tax_year_tz)
 
 
-class IndiaSpecBusinessConfig(BaseModel):
-    """India speculative-business tax, a sensitivity model (a contested reading, never a
-    default). Invariants: frozen; rate, cess, tds_rate in [0, 1); carry_forward_years >= 0.
+class YearlyNetTaxConfig(BaseModel):
+    """Spot as per_disposal; perp P&L netted per tax year with loss carry-forward. A
+    sensitivity model (a contested reading, never a default).
 
-    Spot is taxed as india_vda (tds_rate is spot only); perp P&L is netted per fiscal year."""
+    Invariants: frozen; rate and carry_forward_years are required; rate, surcharge,
+    withholding_rate in [0, 1); carry_forward_years >= 0; tax year as PerDisposalTaxConfig.
+    withholding_rate is spot only."""
 
     model_config = _MODEL
 
-    model: Literal["india_spec_business"] = "india_spec_business"
-    rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.30
-    cess: Annotated[_Num, Field(ge=0, lt=1)] = 0.04
-    tds_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.01
-    carry_forward_years: Annotated[int, Field(ge=0, strict=True)] = 4
+    model: Literal["yearly_net"] = "yearly_net"
+    rate: Annotated[_Num, Field(ge=0, lt=1)]
+    surcharge: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
+    withholding_rate: Annotated[_Num, Field(ge=0, lt=1)] = 0.0
+    carry_forward_years: Annotated[int, Field(ge=0, strict=True)]
+    tax_year_start: str = "01-01"
+    tax_year_tz: str = "UTC"
+
+    @model_validator(mode="after")
+    def _check_tax_year(self) -> "YearlyNetTaxConfig":
+        _tax_year_of(self.tax_year_start, self.tax_year_tz)
+        return self
+
+    def tax_year(self) -> TaxYear:
+        return _tax_year_of(self.tax_year_start, self.tax_year_tz)
+
+
+def _check_renamed_tax(costs: object) -> None:
+    """ConfigError for a tax model or key from before 0.3.0, saying what replaced it."""
+    tax = _section(costs, "tax")
+    if tax is None:
+        return
+    model = tax.get("model")
+    if isinstance(model, str) and model in RENAMED_TAX_MODELS:
+        raise ConfigError(
+            f"costs.tax.model {model!r} was renamed to {RENAMED_TAX_MODELS[model]!r} in 0.3.0; "
+            "see the CHANGELOG 0.3.0 entry for the settings that reproduce the old defaults"
+        )
+    for key, new in RENAMED_TAX_KEYS.items():
+        if key in tax:
+            what = f"was renamed to {new!r}" if new else "was removed"
+            raise ConfigError(f"costs.tax.{key} {what} in 0.3.0; see the CHANGELOG 0.3.0 entry")
+
+
+def _section(raw: object, key: str) -> dict[str, object] | None:
+    if not isinstance(raw, dict) or key not in raw:
+        return None
+    value = cast("dict[str, object]", raw)[key]
+    return cast("dict[str, object]", value) if isinstance(value, dict) else None
 
 
 class PluginTaxConfig(BaseModel):
@@ -331,10 +392,16 @@ class CostsSection(BaseModel):
     fees: Literal["venue"] = "venue"
     slippage: FixedBpsSlippage = FixedBpsSlippage()
     tax: Annotated[
-        NoTaxConfig | IndiaVdaConfig | IndiaSpecBusinessConfig | PluginTaxConfig,
+        NoTaxConfig | PerDisposalTaxConfig | YearlyNetTaxConfig | PluginTaxConfig,
         Field(discriminator="model"),
     ] = NoTaxConfig()
     ramp: Annotated[NoRampConfig | AssumedRampConfig, Field(discriminator="model")] = NoRampConfig()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _renamed(cls, v: object) -> object:
+        _check_renamed_tax(v)
+        return v
 
 
 class EngineSection(BaseModel):
@@ -559,17 +626,6 @@ class RunConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _check_perp_tax(self) -> "RunConfig":
-        tax = self.costs.tax
-        has_perp = any(m == "perp" for m, _ in universe_symbols(self))
-        if has_perp and tax.model == "india_vda" and not tax.perp_taxed_as_vda:
-            raise ConfigError(
-                "perp_taxed_as_vda = false is not modelled by india_vda; "
-                "use india_spec_business or a tax plugin"
-            )
-        return self
-
-    @model_validator(mode="after")
     def _check_perp_wallet(self) -> "RunConfig":
         wallet = self.engine.perp_wallet
         mixed = bool(self.universe.spot) and bool(self.universe.perp)
@@ -714,12 +770,25 @@ _SET_EXAMPLES: Final = {
 }
 
 
+_UNION_TAGS: Final = frozenset(("none", "per_disposal", "yearly_net", "plugin", "assumed"))
+
+
+def _untagged(loc: Sequence[int | str]) -> list[str]:
+    """An error location without the discriminator tag pydantic adds after `tax` / `ramp`."""
+    out: list[str] = []
+    for part in loc:
+        if out and out[-1] in ("tax", "ramp") and part in _UNION_TAGS:
+            continue
+        out.append(str(part))
+    return out
+
+
 def _describe_errors(exc: ValidationError) -> str:
     """One line for a failed validation: missing keys with a `--set` example, then the rest."""
     missing: list[str] = []
     other: list[str] = []
     for err in exc.errors():
-        key = ".".join(str(p) for p in err["loc"])
+        key = ".".join(_untagged(err["loc"]))
         if err["type"] == "missing" and key == "run":
             missing += [k for k in _SET_EXAMPLES if k not in missing]
         elif err["type"] == "missing":

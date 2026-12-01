@@ -1,12 +1,14 @@
-"""Tax models: `NoTax`, the India VDA model and the india_spec_business sensitivity model."""
+"""Tax models: `NoTax`, `PerDisposalTax` and the `YearlyNetTax` sensitivity model."""
 
 import importlib
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Final, cast
 
+from bt.core._renamed import RENAMED_EVENT_KINDS
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
 from bt.core.margin import split_close
@@ -17,25 +19,27 @@ from bt.core.tax import (
     PerpTaxModel,
     TaxEvent,
     TaxModel,
-    fiscal_year,
-    fiscal_year_end,
+    TaxYear,
 )
 from bt.core.types import Fill, Instrument, InstrumentKind, Side
 
 __all__ = [
     "TAX_TARGET_PATTERN",
-    "IndiaSpecBusiness",
-    "IndiaVDA",
     "LotBook",
     "NoTax",
+    "PerDisposalTax",
     "PerpTaxModel",
     "TaxEvent",
     "TaxModel",
+    "YearlyNetTax",
     "load_tax_plugin",
 ]
 
 TAX_TARGET_PATTERN: Final = (
     r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+_KINDS: Final = frozenset(
+    ("disposal", "funding", "withheld", "withholding_released", "business_accrual")
 )
 _PLUGIN_METHODS: Final = ("on_fill", "on_funding", "on_period_end", "sale_withholding")
 
@@ -79,7 +83,7 @@ class NoTax:
 
 def _rate(name: str, value: float) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value < 1.0:
-        raise ConfigError(f"IndiaVDA {name} must be finite and in [0, 1), got {value!r}")
+        raise ConfigError(f"tax {name} must be finite and in [0, 1), got {value!r}")
     return float(value)
 
 
@@ -90,34 +94,38 @@ def _check_price_fee(price: float, fee: float) -> None:
         raise InvariantError(f"fee must be finite and >= 0, got {fee!r}")
 
 
-class IndiaVDA:
-    """India VDA tax on spot and perps: flat rate plus cess on each disposal's positive gain.
+class PerDisposalTax:
+    """Flat tax on spot and perps: rate x (1 + surcharge) on each disposal's positive gain.
 
-    Invariants: rate, cess, tds_rate, perp_tds_rate finite in [0, 1); gain is netted inside one
-    disposal only (no set-off, nothing carried); tax >= 0 per event; TDS is held per (fiscal
-    year, symbol) and released once; held TDS is never negative. Spot: a SELL disposes FIFO
-    lots of the caller's LotBook, TDS at tds_rate. Perp: a private signed FIFO book per
+    Invariants: rate, surcharge, withholding_rate, perp_withholding_rate finite in [0, 1); gain
+    is netted inside one disposal only (no set-off, nothing carried); tax >= 0 per event;
+    withholding is held per (tax year, symbol) and released once, at the first period end after
+    the tax year ends; held withholding is never negative. Spot: a SELL disposes FIFO lots of
+    the caller's LotBook, withholding at withholding_rate. Perp: a private signed FIFO book per
     symbol (all lots one sign); every closing fill is one disposal, a flip closes the whole
     held quantity and opens the rest, funding received is taxed when funding_taxable (paid
     funding is never deductible), a liquidation disposes every lot at the bankruptcy price,
-    TDS at perp_tds_rate on the closed notional; the LotBook is ignored for a perp symbol.
+    withholding at perp_withholding_rate on the closed notional; the LotBook is ignored for a
+    perp symbol.
     Stateful: one instance per engine run.
     """
 
     def __init__(
         self,
-        rate: float = 0.30,
-        cess: float = 0.04,
-        tds_rate: float = 0.01,
+        rate: float,
+        surcharge: float = 0.0,
+        withholding_rate: float = 0.0,
         *,
+        tax_year: TaxYear | None = None,
         fees_deductible: bool = False,
-        perp_tds_rate: float = 0.0,
+        perp_withholding_rate: float = 0.0,
         funding_taxable: bool = True,
     ) -> None:
         self._rate = _rate("rate", rate)
-        self._cess = _rate("cess", cess)
-        self._tds_rate = _rate("tds_rate", tds_rate)
-        self._perp_tds_rate = _rate("perp_tds_rate", perp_tds_rate)
+        self._surcharge = _rate("surcharge", surcharge)
+        self._withholding_rate = _rate("withholding_rate", withholding_rate)
+        self._perp_withholding_rate = _rate("perp_withholding_rate", perp_withholding_rate)
+        self._tax_year = tax_year or TaxYear()
         self._fees_deductible = bool(fees_deductible)
         self._funding_taxable = bool(funding_taxable)
         self._held: dict[tuple[int, str], float] = {}
@@ -127,17 +135,21 @@ class IndiaVDA:
 
     @property
     def effective_rate(self) -> float:
-        return self._rate * (1.0 + self._cess)
+        return self._rate * (1.0 + self._surcharge)
+
+    @property
+    def tax_year(self) -> TaxYear:
+        return self._tax_year
 
     def _hold(
-        self, fy: int, symbol: str, ts: datetime, gross: float, rate: float
+        self, year: int, symbol: str, ts: datetime, gross: float, rate: float
     ) -> list[TaxEvent]:
-        tds = rate * gross
-        if tds <= 0.0:
+        held = rate * gross
+        if held <= 0.0:
             return []
-        key = (fy, symbol)
-        self._held[key] = self._held.get(key, 0.0) + tds
-        return [TaxEvent(ts, symbol, "tds_withheld", gross, tds, fy)]
+        key = (year, symbol)
+        self._held[key] = self._held.get(key, 0.0) + held
+        return [TaxEvent(ts, symbol, "withheld", gross, held, year)]
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         _check_price_fee(fill.price, fill.fee)
@@ -151,7 +163,7 @@ class IndiaVDA:
         gain = lots.remove(fill.symbol, fill.qty, fill.price, fill.ts)
         if self._fees_deductible:
             gain -= fill.fee
-        fy = fiscal_year(fill.ts)
+        year = self._tax_year.year_of(fill.ts)
         events = [
             TaxEvent(
                 fill.ts,
@@ -159,10 +171,10 @@ class IndiaVDA:
                 "disposal",
                 gain,
                 self.effective_rate * max(gain, 0.0),
-                fy,
+                year,
             )
         ]
-        return events + self._hold(fy, fill.symbol, fill.ts, gross, self._tds_rate)
+        return events + self._hold(year, fill.symbol, fill.ts, gross, self._withholding_rate)
 
     def _perp_fill(self, fill: Fill, inst: Instrument) -> list[TaxEvent]:
         self._perp_symbols.add(fill.symbol)
@@ -182,18 +194,27 @@ class IndiaVDA:
             book.append([sign * opening, fill.price])
         if self._fees_deductible:
             gain -= fill.fee * closing / fill.qty
-        fy = fiscal_year(fill.ts)
+        year = self._tax_year.year_of(fill.ts)
         event = TaxEvent(
-            fill.ts, fill.symbol, "disposal", gain, self.effective_rate * max(gain, 0.0), fy
+            fill.ts, fill.symbol, "disposal", gain, self.effective_rate * max(gain, 0.0), year
         )
-        tds = self._hold(fy, fill.symbol, fill.ts, closing * fill.price, self._perp_tds_rate)
-        return [event, *tds]
+        held = self._hold(
+            year, fill.symbol, fill.ts, closing * fill.price, self._perp_withholding_rate
+        )
+        return [event, *held]
 
     def on_funding(self, symbol: str, ts: datetime, amount: float) -> list[TaxEvent]:
         if not self._funding_taxable or not (math.isfinite(amount) and amount > 0.0):
             return []
         return [
-            TaxEvent(ts, symbol, "funding", amount, self.effective_rate * amount, fiscal_year(ts))
+            TaxEvent(
+                ts,
+                symbol,
+                "funding",
+                amount,
+                self.effective_rate * amount,
+                self._tax_year.year_of(ts),
+            )
         ]
 
     def on_liquidation(self, symbol: str, ts: datetime, qty: float, price: float) -> list[TaxEvent]:
@@ -204,20 +225,25 @@ class IndiaVDA:
             return []
         closing = math.fsum(abs(q) for q, _ in book)
         gain = _consume(book, closing, price, closing)
-        fy = fiscal_year(ts)
-        event = TaxEvent(ts, symbol, "disposal", gain, self.effective_rate * max(gain, 0.0), fy)
-        return [event, *self._hold(fy, symbol, ts, closing * price, self._perp_tds_rate)]
+        year = self._tax_year.year_of(ts)
+        event = TaxEvent(ts, symbol, "disposal", gain, self.effective_rate * max(gain, 0.0), year)
+        return [
+            event,
+            *self._hold(year, symbol, ts, closing * price, self._perp_withholding_rate),
+        ]
 
     def on_period_end(self, ts: datetime) -> list[TaxEvent]:
         now = ensure_utc(ts, "on_period_end ts")
-        due = sorted(k for k, v in self._held.items() if v > 0.0 and fiscal_year_end(k[0]) <= now)
+        due = sorted(
+            k for k, v in self._held.items() if v > 0.0 and self._tax_year.end_of(k[0]) <= now
+        )
         events: list[TaxEvent] = []
         for key in due:
             amount = self._held.pop(key)
-            events.append(TaxEvent(now, key[1], "tds_released", amount, -amount, key[0]))
+            events.append(TaxEvent(now, key[1], "withholding_released", amount, -amount, key[0]))
         return events
 
-    def tds_held(self) -> float:
+    def withheld_held(self) -> float:
         return math.fsum(self._held.values())
 
     def sale_withholding(
@@ -237,11 +263,11 @@ class IndiaVDA:
             gain = _peek_gain(self._perp_lots.get(symbol, []), qty, price, skip_qty)
             if self._fees_deductible:
                 gain -= fee
-            return self.effective_rate * max(gain, 0.0) + self._perp_tds_rate * gross
+            return self.effective_rate * max(gain, 0.0) + self._perp_withholding_rate * gross
         gain = gross - lots.peek_cost(symbol, qty, skip_qty)
         if self._fees_deductible:
             gain -= fee
-        return self.effective_rate * max(gain, 0.0) + self._tds_rate * gross
+        return self.effective_rate * max(gain, 0.0) + self._withholding_rate * gross
 
     def _spot_deferred(self, symbol: str, qty: float, price: float, lots: LotBook) -> float:
         gain = qty * price - lots.peek_cost(symbol, qty)
@@ -262,30 +288,32 @@ class IndiaVDA:
         return math.fsum(parts)
 
 
-class IndiaSpecBusiness:
-    """Sensitivity model: spot as `IndiaVDA`, perp P&L as business income netted per FY.
+class YearlyNetTax:
+    """Sensitivity model: spot as `PerDisposalTax`, perp P&L netted per tax year.
 
-    Invariants: rate, cess, tds_rate finite in [0, 1), carry_forward_years an int >= 0. Spot
-    instruments are taxed exactly as IndiaVDA (rate, cess, tds_rate). For a perp, the net of a
-    fiscal year (India FY) is realised P&L of every close and liquidation, from the position's
-    average entry as the portfolio credits the wallet, + funding received - funding paid -
-    fees (always deducted). Every perp fill, funding record and liquidation emits one
-    `business_accrual` TaxEvent (symbol "PERP"), even when nothing changes, whose tax is the
-    change in liability(FY) = rate x (1 + cess) x max(net(FY) - carry(FY), 0); it may be
-    negative inside a year, and the cumulative tax of a FY is never negative. carry(FY) is the
-    sum of unused losses of the `carry_forward_years` years before FY; a FY's negative net is
-    a loss, its positive net consumes losses oldest first, older losses expire. Perp losses
-    never offset spot gains and spot losses never offset perp profit. No perp TDS. The carry
-    is derived from the per-FY nets whenever it is needed. Stateful: one instance per run.
+    Invariants: rate, surcharge, withholding_rate finite in [0, 1), carry_forward_years an
+    int >= 0. Spot instruments are taxed exactly as PerDisposalTax (rate, surcharge,
+    withholding_rate). For a perp, the net of a tax year is realised P&L of every close and
+    liquidation, from the position's average entry as the portfolio credits the wallet, +
+    funding received - funding paid - fees (always deducted). Every perp fill, funding record
+    and liquidation emits one `business_accrual` TaxEvent (symbol "PERP"), even when nothing
+    changes, whose tax is the change in liability(year) = rate x (1 + surcharge) x
+    max(net(year) - carry(year), 0); it may be negative inside a year, and the cumulative tax
+    of a year is never negative. carry(year) is the sum of unused losses of the
+    `carry_forward_years` years before the year; a year's negative net is a loss, its positive
+    net consumes losses oldest first, older losses expire. Perp losses never offset spot gains
+    and spot losses never offset perp profit. No perp withholding. The carry is derived from
+    the per-year nets whenever it is needed. Stateful: one instance per run.
     """
 
     def __init__(
         self,
-        rate: float = 0.30,
-        cess: float = 0.04,
-        tds_rate: float = 0.01,
+        rate: float,
+        surcharge: float = 0.0,
+        withholding_rate: float = 0.0,
         *,
-        carry_forward_years: int = 4,
+        carry_forward_years: int,
+        tax_year: TaxYear | None = None,
     ) -> None:
         if (
             isinstance(carry_forward_years, bool)
@@ -293,23 +321,29 @@ class IndiaSpecBusiness:
             or carry_forward_years < 0
         ):
             raise ConfigError(
-                f"IndiaSpecBusiness carry_forward_years must be an int >= 0, "
-                f"got {carry_forward_years!r}"
+                f"YearlyNetTax carry_forward_years must be an int >= 0, got {carry_forward_years!r}"
             )
-        self._vda = IndiaVDA(rate, cess, tds_rate)  # validates the three rates
+        self._flat = PerDisposalTax(
+            rate, surcharge, withholding_rate, tax_year=tax_year
+        )  # validates the three rates
+        self._tax_year = tax_year or TaxYear()
         self._carry_years = carry_forward_years
         self._perp_pos: dict[str, list[float]] = {}  # symbol -> [signed qty, average entry]
         self._perp_symbols: set[str] = set()
-        self._net: dict[int, float] = {}  # fiscal year -> perp net
-        self._liability: dict[int, float] = {}  # fiscal year -> liability accrued so far
-        self._current_fy: int | None = None  # fiscal year of the latest perp accrual
+        self._net: dict[int, float] = {}  # tax year -> perp net
+        self._liability: dict[int, float] = {}  # tax year -> liability accrued so far
+        self._current_fy: int | None = None  # tax year of the latest perp accrual
 
     @property
     def effective_rate(self) -> float:
-        return self._vda.effective_rate
+        return self._flat.effective_rate
 
-    def tds_held(self) -> float:
-        return self._vda.tds_held()
+    @property
+    def tax_year(self) -> TaxYear:
+        return self._tax_year
+
+    def withheld_held(self) -> float:
+        return self._flat.withheld_held()
 
     def _carry_available(self, fy: int) -> float:
         """Unused losses of the `carry_forward_years` years before `fy`, from the nets."""
@@ -331,12 +365,12 @@ class IndiaSpecBusiness:
         return math.fsum(v for y, v in losses.items() if fy - self._carry_years <= y)
 
     def _accrue(self, ts: datetime, delta_net: float) -> list[TaxEvent]:
-        """Add `delta_net` to the net of ts's FY and emit the change in that FY's liability.
+        """Add `delta_net` to the net of ts's tax year and emit the change in that year's liability.
 
-        Events must arrive in FY order (the engine guarantees it): a later FY's liability
-        already accrued is not re-accrued when an earlier FY changes. A zero change still
+        Events must arrive in tax-year order (the engine guarantees it): a later year's liability
+        already accrued is not re-accrued when an earlier year changes. A zero change still
         emits an event."""
-        fy = fiscal_year(ts)
+        fy = self._tax_year.year_of(ts)
         self._current_fy = fy
         net = self._net.get(fy, 0.0) + delta_net
         self._net[fy] = net
@@ -348,7 +382,7 @@ class IndiaSpecBusiness:
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         if inst.kind is not InstrumentKind.PERP:
-            return self._vda.on_fill(fill, lots, inst)
+            return self._flat.on_fill(fill, lots, inst)
         _check_price_fee(fill.price, fill.fee)
         self._perp_symbols.add(fill.symbol)
         pos = self._perp_pos.setdefault(fill.symbol, [0.0, 0.0])  # [signed qty, average entry]
@@ -389,12 +423,12 @@ class IndiaSpecBusiness:
         return self._accrue(ts, gain)
 
     def on_period_end(self, ts: datetime) -> list[TaxEvent]:
-        # Perp carry is derived from the per-year nets, so only spot TDS needs a release here.
-        # A new fiscal year starts: the hypothetical close uses its carry window.
-        now_fy = fiscal_year(ensure_utc(ts, "on_period_end ts"))
+        # Perp carry is derived from the per-year nets; only spot withholding needs a release.
+        # A new tax year starts: the hypothetical close uses its carry window.
+        now_fy = self._tax_year.year_of(ensure_utc(ts, "on_period_end ts"))
         if self._current_fy is not None and now_fy > self._current_fy:
             self._current_fy = now_fy
-        return self._vda.on_period_end(ts)
+        return self._flat.on_period_end(ts)
 
     def sale_withholding(
         self,
@@ -407,16 +441,16 @@ class IndiaSpecBusiness:
     ) -> float:
         if symbol in self._perp_symbols:
             _check_price_fee(price, fee)
-            return 0.0  # no perp TDS
-        return self._vda.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
+            return 0.0  # no perp withholding
+        return self._flat.sale_withholding(symbol, qty, price, fee, lots, skip_qty)
 
     def deferred_tax(self, positions: Mapping[str, tuple[float, float]], lots: LotBook) -> float:
-        """Spot as IndiaVDA; perps: liability(net + U, carry) - liability(net, carry), >= 0.
+        """Spot as PerDisposalTax; perps: liability(net + U, carry) - liability(net, carry), >= 0.
 
         U is the unrealised gain of every open perp at its price (fee 0); net and carry are the
-        current fiscal year's perp net so far and the losses still available to it."""
+        current tax year's perp net so far and the losses still available to it."""
         spot = {s: p for s, p in positions.items() if s not in self._perp_symbols}
-        spot_tax = self._vda.deferred_tax(spot, lots)
+        spot_tax = self._flat.deferred_tax(spot, lots)
         unrealised: list[float] = []
         for symbol, (qty, price) in sorted(positions.items()):
             pos = self._perp_pos.get(symbol)
@@ -480,9 +514,13 @@ class _CheckedPlugin:
     """Forwards to a plugin tax model and rejects any malformed output, naming the target.
 
     Invariants: sale_withholding is a finite float >= 0; every event is a TaxEvent with finite
-    fields, tax >= 0 for disposal, funding and tds_withheld, tax <= 0 for tds_released, any
-    sign for business_accrual, and fy an int (not a bool) or None; otherwise ConfigError
-    naming the plugin target.
+    fields, tax >= 0 for disposal, funding and withheld, tax <= 0 for withholding_released, any
+    sign for business_accrual, and tax_year an int (not a bool) or None; a kind from an older
+    release is a ConfigError naming the new kind; otherwise ConfigError naming the plugin
+    target. Events pass through unchanged; `_label_tax_year` gives an untagged one the year of the
+    plugin's optional `tax_year: TaxYear` attribute, else its calendar year in UTC, for the
+    record only (the engine matches a withholding shortfall to its release on the plugin's own
+    labels, as before).
     """
 
     def __init__(self, target: str, inner: TaxModel) -> None:
@@ -508,15 +546,33 @@ class _CheckedPlugin:
                 raise self._bad(f"{name} returned a non-TaxEvent {item!r}")
             if not (math.isfinite(item.taxable_amount) and math.isfinite(item.tax)):
                 raise self._bad(f"{name} returned a non-finite event {item!r}")
-            if item.kind in ("disposal", "funding", "tds_withheld") and item.tax < 0.0:
+            kind = cast("str", item.kind)
+            if kind in RENAMED_EVENT_KINDS:
+                raise self._bad(
+                    f"{name} returned the event kind {kind!r}; "
+                    f"it is now {RENAMED_EVENT_KINDS[kind]!r}"
+                )
+            if kind not in _KINDS:
+                raise self._bad(f"{name} returned an unknown event kind {kind!r}")
+            if item.kind in ("disposal", "funding", "withheld") and item.tax < 0.0:
                 raise self._bad(f"{name} returned a negative {item.kind} tax {item.tax!r}")
-            if item.kind == "tds_released" and item.tax > 0.0:
-                raise self._bad(f"{name} returned a positive tds_released tax {item.tax!r}")
-            fy = cast("object", item.fy)
-            if fy is not None and (isinstance(fy, bool) or not isinstance(fy, int)):
-                raise self._bad(f"{name} returned a non-int period label {fy!r}")
+            if item.kind == "withholding_released" and item.tax > 0.0:
+                raise self._bad(f"{name} returned a positive withholding_released tax {item.tax!r}")
+            year = cast("object", item.tax_year)
+            if year is not None and (isinstance(year, bool) or not isinstance(year, int)):
+                raise self._bad(f"{name} returned a non-int tax year {year!r}")
             out.append(item)
         return out
+
+    @property
+    def declared_tax_year(self) -> TaxYear | None:
+        """The plugin's own `tax_year` attribute, when it has one."""
+        declared = cast("object", getattr(self._inner, "tax_year", None))
+        return declared if isinstance(declared, TaxYear) else None
+
+    def year_of(self, ts: datetime) -> int:
+        declared = self.declared_tax_year
+        return ts.year if declared is None else declared.year_of(ts)  # TaxEvent.ts is UTC
 
     def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
         return self._call("on_fill", lambda: self._inner.on_fill(fill, lots, inst))
@@ -617,3 +673,16 @@ def _check_perp_plugin(model: TaxModel) -> None:  # pyright: ignore[reportUnused
     A perp run needs a callable on_liquidation; built-in models pass."""
     if isinstance(model, _CheckedPlugin) and not model.has_on_liquidation():
         raise model._bad("has no callable on_liquidation (required on a perp run)")  # pyright: ignore[reportPrivateUsage]
+
+
+def _declared_tax_year(model: TaxModel) -> TaxYear | None:  # pyright: ignore[reportUnusedFunction]
+    """The `tax_year` a plugin model declares, or None (built-in models are read from config)."""
+    return model.declared_tax_year if isinstance(model, _CheckedPlugin) else None
+
+
+def _label_tax_year(model: TaxModel, event: TaxEvent) -> TaxEvent:  # pyright: ignore[reportUnusedFunction]
+    """`event` with a tax year for the record: a plugin's untagged event gets its year from the
+    plugin's `tax_year` (else the UTC calendar year). Everything else is returned as is."""
+    if event.tax_year is None and isinstance(model, _CheckedPlugin):
+        return replace(event, tax_year=model.year_of(event.ts))
+    return event

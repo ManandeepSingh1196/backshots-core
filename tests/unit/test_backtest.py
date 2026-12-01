@@ -26,7 +26,7 @@ from bt.core.errors import (
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument, InstrumentKind
-from bt.costs.tax import IndiaVDA, NoTax
+from bt.costs.tax import NoTax, PerDisposalTax
 from bt.data.catalog import Catalog
 from bt.data.feed import DataFeed
 from bt.data.validate import FUNDING_SCHEMA, KLINE_SCHEMA
@@ -36,12 +36,13 @@ from bt.execution.broker import BacktestBroker
 from bt.execution.broker_sim import BrokerSim
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.portfolio import Portfolio
-from bt.runs.config import DataSection, IndiaVdaConfig, PluginTaxConfig, RunConfig
+from bt.runs.config import DataSection, PerDisposalTaxConfig, PluginTaxConfig, RunConfig
 from bt.runs.writer import DETERMINISTIC_FILES
 from bt.strategy.base import Strategy
 from bt.strategy.registry import get_strategy
 from tests.support.buy_once import BuyOnce, BuyOnceParams
 from tests.support.make_golden_fixture import FIXTURE_DIR
+from tests.support.tax_settings import PER_DISPOSAL_DICT, per_disposal
 
 TOL = 1e-9
 
@@ -527,7 +528,7 @@ def test_cli_passes_holdout_flag(
     assert seen == [flag]
 
 
-VDA: dict[str, object] = {"tax": {"model": "india_vda"}}
+VDA: dict[str, object] = {"tax": PER_DISPOSAL_DICT}
 
 
 def _record_engine_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
@@ -552,14 +553,14 @@ def _record_engine_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, obje
     return calls
 
 
-def test_india_vda_runs_a_tax_off_pass_then_a_taxed_pass(
+def test_per_disposal_runs_a_tax_off_pass_then_a_taxed_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = _record_engine_calls(monkeypatch)
     run_backtest(cfg(costs=VDA), data_dir=FIXTURE_DIR, runs_dir=tmp_path)
     assert len(calls) == 2
     assert calls[0] == {"tax": None, "lots": None}
-    assert isinstance(calls[1]["tax"], IndiaVDA)
+    assert isinstance(calls[1]["tax"], PerDisposalTax)
     assert calls[1]["lots"] is not None
 
 
@@ -569,10 +570,19 @@ def test_tax_none_runs_one_untaxed_pass(tmp_path: Path, monkeypatch: pytest.Monk
     assert calls == [{"tax": None, "lots": None}]
 
 
-def test_india_vda_config_reaches_the_model(tmp_path: Path) -> None:
-    c = cfg(costs={"tax": {"model": "india_vda", "rate": 0.2, "cess": 0.1, "tds_rate": 0.02}})
+def test_per_disposal_config_reaches_the_model(tmp_path: Path) -> None:
+    c = cfg(
+        costs={
+            "tax": {
+                "model": "per_disposal",
+                "rate": 0.2,
+                "surcharge": 0.1,
+                "withholding_rate": 0.02,
+            }
+        }
+    )
     model = bt_backtest._tax_model(c)  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(model, IndiaVDA)
+    assert isinstance(model, PerDisposalTax)
     assert model.effective_rate == pytest.approx(0.22, abs=TOL)
     assert model is not bt_backtest._tax_model(c)  # pyright: ignore[reportPrivateUsage]
     assert isinstance(bt_backtest._tax_model(cfg()), NoTax)  # pyright: ignore[reportPrivateUsage]
@@ -587,16 +597,18 @@ def test_perp_plugin_without_on_liquidation_refused_before_any_data_read(tmp_pat
     with pytest.raises(ConfigError, match=target):
         run_backtest(c, data_dir=tmp_path / "missing", runs_dir=runs)
     assert not runs.exists()
-    vda = c.model_copy(update={"costs": c.costs.model_copy(update={"tax": IndiaVdaConfig()})})
+    vda = c.model_copy(
+        update={"costs": c.costs.model_copy(update={"tax": PerDisposalTaxConfig(rate=0.3)})}
+    )
     tax_model = bt_backtest._tax_model  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(tax_model(vda), IndiaVDA)
+    assert isinstance(tax_model(vda), PerDisposalTax)
 
 
 def test_broker_and_engine_must_share_tax_parts() -> None:
     check = bt_backtest._check_same_tax  # pyright: ignore[reportPrivateUsage]
-    parts = bt_backtest._TaxParts(IndiaVDA(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
+    parts = bt_backtest._TaxParts(per_disposal(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
     other_lots = bt_backtest._TaxParts(parts.model, FifoLotBook())  # pyright: ignore[reportPrivateUsage]
-    other_model = bt_backtest._TaxParts(IndiaVDA(), parts.lots)  # pyright: ignore[reportPrivateUsage]
+    other_model = bt_backtest._TaxParts(per_disposal(), parts.lots)  # pyright: ignore[reportPrivateUsage]
     check(None, None)
     check(parts, parts)
     for broker, engine in ((parts, None), (None, parts), (parts, other_lots), (parts, other_model)):
@@ -608,8 +620,8 @@ def test_engine_pass_refuses_mismatched_tax_before_running() -> None:
     c = cfg(costs=VDA)
     inst = Catalog(FIXTURE_DIR).read_instruments()[0][0]
     strategy = get_strategy("test_buy_once")(BuyOnceParams(), (inst,))
-    a = bt_backtest._TaxParts(IndiaVDA(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
-    b = bt_backtest._TaxParts(IndiaVDA(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
+    a = bt_backtest._TaxParts(per_disposal(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
+    b = bt_backtest._TaxParts(per_disposal(), FifoLotBook())  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(EngineError, match="share one tax model"):
         bt_backtest._engine_pass(  # pyright: ignore[reportPrivateUsage]
             c, (inst,), strategy, cast(DataFeed, None), EngineConfig(), 1000.0, a, b

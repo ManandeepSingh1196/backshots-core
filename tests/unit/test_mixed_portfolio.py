@@ -150,10 +150,10 @@ def test_tax_dispatch() -> None:
     p.apply_tax(TaxEvent(T1, "BTCUSDT-PERP", "disposal", 20.0, 6.24))
     assert p.view_for("perp").cash == pytest.approx(1000.0 - 6.24, abs=A)
     assert p.view_for("spot").cash == pytest.approx(900.0, abs=A)
-    p.apply_tax(TaxEvent(T1, "BTCUSDT", "tds_withheld", 100.0, 1.0))
+    p.apply_tax(TaxEvent(T1, "BTCUSDT", "withheld", 100.0, 1.0))
     assert p.view_for("spot").cash == pytest.approx(899.0, abs=A)
     assert p.view_for("perp").cash == pytest.approx(1000.0 - 6.24, abs=A)
-    assert p.tds_held == pytest.approx(1.0, abs=A)
+    assert p.withheld_held == pytest.approx(1.0, abs=A)
 
 
 def test_funding_tax_goes_to_perp_book() -> None:

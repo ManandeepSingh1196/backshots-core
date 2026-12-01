@@ -14,7 +14,7 @@ PROOFS: dict[str, tuple[str, ...]] = {
     "1_perp_tax": (
         "tests/golden/test_golden_perp_tax.py",
         "tests/integration/test_gate_run_e2e.py::test_perp_gate_with_tax_runs_end_to_end",
-        "tests/integration/test_perp_run.py::test_perp_india_vda_run_taxes_the_close_and_splits_the_report",
+        "tests/integration/test_perp_run.py::test_perp_per_disposal_run_taxes_the_close_and_splits_the_report",
         "tests/golden/test_golden_tax.py",
         "tests/integration/test_tax_runs.py",
     ),

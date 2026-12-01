@@ -21,6 +21,7 @@ from bt.strategy import registry
 from tests.support.examples import EXAMPLES_SOURCE
 from tests.support.make_crosscheck_fixture import CROSSCHECK_DIR
 from tests.support.perp_research import build_perp_research_catalog
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 BASE = [
     "run.strategy=ma_cross",
@@ -176,7 +177,8 @@ def test_sweep_workers_run_user_strategy(tmp_path: Path, monkeypatch: pytest.Mon
 def test_sweep_runs_a_perp_config_with_tax(tmp_path: Path) -> None:
     data = build_perp_research_catalog(tmp_path / "data")
     perp = load_config(
-        None, [*BASE, "universe.kind=perp", "engine.perp_leverage=2", "costs.tax.model=india_vda"]
+        None,
+        [*BASE, "universe.kind=perp", "engine.perp_leverage=2", PER_DISPOSAL_SET],
     )
     r = run_sweep(perp, GRID, data_dir=data, research_dir=tmp_path / "research")
     assert [x.config.universe.kind for x in r.results] == ["perp"] * 4

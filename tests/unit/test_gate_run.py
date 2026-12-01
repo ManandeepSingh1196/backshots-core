@@ -17,6 +17,7 @@ from bt.research.splits import walk_forward_folds
 from bt.research.stress import GATE_SCENARIOS, StressedCurve
 from bt.research.walkforward import FoldResult, WalkForwardResult
 from bt.runs.config import RunConfig, load_config
+from tests.support.tax_settings import PER_DISPOSAL_SET
 
 BASE = [
     "run.strategy=ma_cross",
@@ -230,12 +231,12 @@ def test_design_access_default_plan(tmp_path: Path) -> None:
 
 def test_tax_model_gives_a_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install(monkeypatch, Script())
-    r = go(tmp_path / "a", cfg("costs.tax.model=india_vda"))
-    assert r.tax_model == "india_vda"
+    r = go(tmp_path / "a", cfg(PER_DISPOSAL_SET))
+    assert r.tax_model == "per_disposal"
     assert [i.status for i in r.result.items] == ["n/a", *["pass"] * 6]
     assert r.result.verdict == "pass"
     install(monkeypatch, Script(after=BAD))  # pre-tax is good, after-tax is not
-    r = go(tmp_path / "b", cfg("costs.tax.model=india_vda"))
+    r = go(tmp_path / "b", cfg(PER_DISPOSAL_SET))
     assert r.result.verdict == "fail"
     assert r.stability.passed
     assert r.evidence.n_runs == 38
@@ -243,7 +244,7 @@ def test_tax_model_gives_a_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_no_tax_is_judged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The pending rule was India-specific and is removed; tax none is judged like any model.
+    # The pending rule was -specific and is removed; tax none is judged like any model.
     install(monkeypatch, Script())
     r = go(tmp_path, cfg("costs.tax.model=none"))
     assert r.result.verdict == "pass"
@@ -254,7 +255,7 @@ def test_no_tax_is_judged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_liquidated_stress_sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install(monkeypatch, Script(stress_liq=True))
-    r = go(tmp_path, cfg("costs.tax.model=india_vda"))
+    r = go(tmp_path, cfg(PER_DISPOSAL_SET))
     assert r.evidence.n_liquidated_runs == 1
     assert r.result.verdict == "fail"
     assert r.result.items[0].status == "fail"
@@ -262,7 +263,7 @@ def test_liquidated_stress_sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_liquidated_train_sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install(monkeypatch, Script(wf_liq=1))
-    r = go(tmp_path, cfg("costs.tax.model=india_vda"))
+    r = go(tmp_path, cfg(PER_DISPOSAL_SET))
     assert r.evidence.n_liquidated_runs == 1
     assert r.result.verdict == "fail"
 
@@ -274,7 +275,7 @@ def test_killed_train_sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_selection_does_not_move_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    tax = cfg("costs.tax.model=india_vda")
+    tax = cfg(PER_DISPOSAL_SET)
     install(monkeypatch, Script(wf_drift=GOOD))
     a = go(tmp_path / "a", tax)
     install(monkeypatch, Script(wf_drift=BAD))

@@ -1,30 +1,68 @@
-"""Tax records, protocols and fiscal-year helpers (India FY, 1 April to 31 March IST)."""
+"""Tax records, protocols and the configurable tax year."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime
 from typing import Final, Literal, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bt.core.clock import ensure_utc
+from bt.core.errors import ConfigError
 from bt.core.types import (
     Fill,
     Instrument,
     _finite,  # pyright: ignore[reportPrivateUsage]
 )
 
-IST: Final = timezone(timedelta(hours=5, minutes=30))
 MODEL_PERP_SYMBOL: Final = "PERP"  # symbol of tax events that belong to the perp book as a whole
 
 
-def fiscal_year(ts: datetime) -> int:
-    """India fiscal year of `ts` as its starting calendar year (FY 2024 = 2024-25)."""
-    local = ensure_utc(ts, "fiscal_year ts").astimezone(IST)
-    return local.year if local.month >= 4 else local.year - 1
+@dataclass(frozen=True, slots=True)
+class TaxYear:
+    """When a tax year starts: a month and day in an IANA time zone.
 
+    Invariants: frozen; (start_month, start_day) is a real calendar date (29 February is not
+    allowed); tz is a valid IANA name; otherwise ConfigError at construction. A tax year is
+    named by the calendar year, in tz, in which it starts. Year Y runs from
+    `end_of(Y - 1)` (inclusive) to `end_of(Y)` (exclusive).
+    """
 
-def fiscal_year_end(fy: int) -> datetime:
-    """First instant of the next fiscal year: `(fy+1)-03-31T18:30:00Z` (UTC)."""
-    return datetime(fy + 1, 4, 1, tzinfo=IST).astimezone(UTC)
+    start_month: int = 1
+    start_day: int = 1
+    tz: str = "UTC"
+
+    def __post_init__(self) -> None:
+        for name, v in (("start_month", self.start_month), ("start_day", self.start_day)):
+            if isinstance(v, bool) or not isinstance(v, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ConfigError(f"TaxYear {name} must be an int, got {v!r}")
+        try:
+            date(2001, self.start_month, self.start_day)  # 2001: not a leap year
+        except ValueError as exc:
+            raise ConfigError(
+                f"TaxYear start {self.start_month}-{self.start_day} is not a valid date: {exc}"
+            ) from exc
+        if not isinstance(self.tz, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError(f"TaxYear tz must be an IANA time zone name, got {self.tz!r}")
+        try:
+            ZoneInfo(self.tz)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ConfigError(f"TaxYear tz {self.tz!r} is not an IANA time zone name") from exc
+
+    @property
+    def starts_on_january_first(self) -> bool:
+        """True when each tax year is one calendar year (labels are plain years)."""
+        return self.start_month == 1 and self.start_day == 1
+
+    def year_of(self, ts: datetime) -> int:
+        """The calendar year (in tz) in which the tax year containing `ts` starts."""
+        local = ensure_utc(ts, "TaxYear.year_of ts").astimezone(ZoneInfo(self.tz))
+        started = (local.month, local.day) >= (self.start_month, self.start_day)
+        return local.year if started else local.year - 1
+
+    def end_of(self, year: int) -> datetime:
+        """First UTC instant of the tax year after `year`."""
+        zone = ZoneInfo(self.tz)
+        return datetime(year + 1, self.start_month, self.start_day, tzinfo=zone).astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,17 +70,17 @@ class TaxEvent:
     """One tax cash movement.
 
     Invariants: ts is UTC; taxable_amount and tax are finite. `tax` is cash out of `cash`
-    now: disposal, funding and tds_withheld >= 0, tds_released < 0, business_accrual of
-    either sign (enforced by Portfolio.apply_tax, not here). fy is the India fiscal year the
-    event belongs to, or None. Hashable.
+    now: disposal, funding and withheld >= 0, withholding_released < 0, business_accrual of
+    either sign (enforced by Portfolio.apply_tax, not here). tax_year is the tax year the
+    event belongs to (see TaxYear), or None. Hashable.
     """
 
     ts: datetime
     symbol: str
-    kind: Literal["disposal", "funding", "tds_withheld", "tds_released", "business_accrual"]
+    kind: Literal["disposal", "funding", "withheld", "withholding_released", "business_accrual"]
     taxable_amount: float
     tax: float
-    fy: int | None = None
+    tax_year: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "TaxEvent.ts"))
@@ -103,7 +141,7 @@ class DeferredTaxModel(TaxModel, Protocol):
     """A tax model that can price the tax due on closing every open position.
 
     `deferred_tax(positions, lots)`: positions maps symbol to (signed qty, price) for every
-    open position. Returns the tax only (no TDS, which is refundable) that closing all of
+    open position. Returns the tax only (no withholding, which is refundable) that closing all of
     them now, one fill each at its price with fee 0, would add. Never mutates anything.
     """
 

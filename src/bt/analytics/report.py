@@ -26,9 +26,8 @@ PRE_TAX_NOTE: Final = (
     "Pre-tax = a separate run with tax off; it keeps more cash, so its trade sizes differ."
 )
 TAX_NOTE: Final = (
-    "Tax: 31.2% of each sale's gain, deducted at the sale; losses never offset; "
-    "TDS 1% of each sale, released at the first bar after 31 March IST. "
-    "Conservative: Indian law allows later payment."
+    "Tax: each sale's gain is taxed on its own, at the sale; losses never offset. "
+    "Tax withheld at a sale is released after the tax year ends."
 )
 NO_RAMP_LINE: Final = "ramp: none (zero, assumed)"
 SKIP_WARN_FRAC: Final = 0.05
@@ -46,7 +45,9 @@ _AXIS_DATE: Final = "%Y-%m-%d"
 _DATE_LABEL: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NA: Final = "n/a"
 _NO_POINTS: Final = "(not enough points to plot)"
-_FY_KEY: Final = re.compile(r"^(tax|funding_tax|tds_withheld|tds_released)_period_(\d+|none)_usdt$")
+_FY_KEY: Final = re.compile(
+    r"^(tax|funding_tax|withheld|withheld_released)_period_(\d+|none)_usdt$"
+)
 _ANSI: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DAY: Final = timedelta(days=1)
 
@@ -189,7 +190,7 @@ def _header(
     tax = cost.tax
     if tax.model == "plugin":
         tax_line = f"tax: {tax.model} {tax.target}"
-    elif tax.model == "india_spec_business":
+    elif tax.model == "yearly_net":
         tax_line = f"tax: {tax.model} (sensitivity: contested reading)"
     else:
         tax_line = f"tax: {tax.model}"
@@ -349,10 +350,11 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
     return out
 
 
-def _fy_label(fy: int | None, india: bool) -> str:
+def _fy_label(fy: int | None, split_year: bool) -> str:
+    """`2024` for a year that starts on 1 January, `2024-25` for one that starts later."""
     if fy is None:
         return "none"
-    return f"{fy}-{(fy + 1) % 100:02d}" if india else str(fy)
+    return f"{fy}-{(fy + 1) % 100:02d}" if split_year else str(fy)
 
 
 def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[str]:
@@ -361,7 +363,12 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
         return [*out, TAX_NOT_MODELLED]
     fx = config.run.report_fx
     cur = config.run.report_currency
-    india = config.costs.tax.model in ("india_vda", "india_spec_business")
+    tax = config.costs.tax
+    built_in = tax.model in ("per_disposal", "yearly_net")
+    if tax.model == "plugin":  # the run records a tax year that starts after 1 January
+        split_year = m.get("tax_year_split", 0.0) == 1.0
+    else:
+        split_year = tax.model != "none" and not tax.tax_year().starts_on_january_first
     by_fy: dict[int | None, dict[str, float]] = {}
     for key, val in m.items():
         hit = _FY_KEY.match(key)
@@ -370,28 +377,30 @@ def _tax_block(config: RunConfig, m: Mapping[str, float], width: int) -> list[st
             by_fy.setdefault(label, {})[hit.group(1)] = val
     out.append(f"effective rate {_pct(_g(m, 'tax_effective_rate'))} of gains")
     if by_fy:
-        out.append("India FY" if india else "tax period")
+        out.append("tax year")
     for fy in sorted(by_fy, key=lambda k: (k is None, k or 0)):
         row = by_fy[fy]
         total = row.get("tax", math.nan)
         funding_tax = row.get("funding_tax", 0.0)
         tax_cells = f"tax {_money(total * fx, cur)}"
-        split = _has_perp(config) and config.costs.tax.model != "india_spec_business"
+        split = _has_perp(config) and tax.model != "yearly_net"
         if split:  # disposal and funding tax on separate cells
             tax_cells = (
                 f"disposal tax {_money((total - funding_tax) * fx, cur)}"
                 f"  funding tax {_money(funding_tax * fx, cur)}"
             )
         out.append(
-            f"{_fy_label(fy, india)}  {tax_cells}"
-            f"  TDS withheld {_money(row.get('tds_withheld', math.nan) * fx, cur)}"
-            f"  TDS released (for this FY) {_money(row.get('tds_released', math.nan) * fx, cur)}"
+            f"{_fy_label(fy, split_year)}  {tax_cells}"
+            f"  withheld {_money(row.get('withheld', math.nan) * fx, cur)}"
+            f"  withholding released (for this year)"
+            f" {_money(row.get('withheld_released', math.nan) * fx, cur)}"
         )
-    if not india:
+    if not built_in:
         return out
     out += _wrap(
-        f"TDS held at the end: {_money(_g(m, 'tds_held_end_report'), cur)} "
-        f"({_usdt(_g(m, 'tds_held_end_usdt'))} USDT), counted in after-tax equity as a receivable",
+        f"Withheld tax held at the end: {_money(_g(m, 'withheld_held_end_report'), cur)} "
+        f"({_usdt(_g(m, 'withheld_held_end_usdt'))} USDT), "
+        "counted in after-tax equity as a receivable",
         width,
     )
     if _g(m, "tax_payable_end_usdt") > 0.0:

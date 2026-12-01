@@ -323,14 +323,14 @@ _EXPECTED_KEYS = (
         for s in ("pre_tax", "after_tax")
     }
     | {
-        "tds_held_end_usdt",
+        "withheld_held_end_usdt",
         "tax_payable_end_usdt",
         "tax_payable_end_report",
         "deferred_tax_usdt",
         "deferred_tax_report",
         "final_equity_usdt_after_tax_liquidation",
         "final_equity_report_after_tax_liquidation",
-        "tds_held_end_report",
+        "withheld_held_end_report",
         "tax_effective_rate",
         "n_disposals",
         "n_loss_disposals",
@@ -512,7 +512,7 @@ def test_liquidation_orders_in_replay_by_phase() -> None:
     assert _trade_stats(r2)[2] == pytest.approx([-500.0], abs=1e-9)
 
 
-# ---- T072: tax, TDS and ramp ----
+# ---- T072: tax, withholding and ramp ----
 
 
 def _tax_result(tds: float = 0.0, eq: float = 1049.01) -> EngineResult:
@@ -522,10 +522,10 @@ def _tax_result(tds: float = 0.0, eq: float = 1049.01) -> EngineResult:
     )
     ev = (
         TaxEvent(D1, "AAA", "disposal", 35.0, 10.92, 2024),
-        TaxEvent(D1, "AAA", "tds_withheld", 210.0, 2.10, 2024),
+        TaxEvent(D1, "AAA", "withheld", 210.0, 2.10, 2024),
         TaxEvent(D1, "BBB", "disposal", 0.0, 0.0, 2024),
-        TaxEvent(D1, "BBB", "tds_withheld", 60.0, 0.60, 2024),
-        TaxEvent(D1 + timedelta(days=400), "AAA", "tds_released", 2.70, -2.70, 2024),
+        TaxEvent(D1, "BBB", "withheld", 60.0, 0.60, 2024),
+        TaxEvent(D1 + timedelta(days=400), "AAA", "withholding_released", 2.70, -2.70, 2024),
     )
     return EngineResult(snaps, (), (), (), (), (), None, False, taxes=ev)
 
@@ -547,7 +547,9 @@ def test_ramp_hand_numbers() -> None:
 
 def test_after_tax_curve_adds_tds_and_shadow_is_pre_tax() -> None:
     r = _tax_result(tds=1.30)
-    shadow_snaps = tuple(replace(s, equity=1059.67, tax_paid=0.0, tds_held=0.0) for s in r.equity)
+    shadow_snaps = tuple(
+        replace(s, equity=1059.67, tax_paid=0.0, withheld_held=0.0) for s in r.equity
+    )
     m = compute_metrics(r, "1d", 1000.0, 85.0, pre_tax=replace(r, equity=shadow_snaps))
     assert m["final_equity_usdt_after_tax"] == pytest.approx(1050.31, abs=1e-9)
     assert m["final_equity_usdt_pre_tax"] == pytest.approx(1059.67, abs=1e-9)
@@ -570,8 +572,8 @@ def test_tax_keys() -> None:
     m = compute_metrics(_tax_result(tds=1.30), "1d", 1000.0, 85.0)
     assert m["cost_tax_usdt"] == pytest.approx(10.92, abs=1e-12)
     assert m["cost_tax_report"] == pytest.approx(928.20, abs=1e-9)
-    assert m["tds_held_end_usdt"] == pytest.approx(1.30, abs=1e-12)
-    assert m["tds_held_end_report"] == pytest.approx(110.5, abs=1e-9)
+    assert m["withheld_held_end_usdt"] == pytest.approx(1.30, abs=1e-12)
+    assert m["withheld_held_end_report"] == pytest.approx(110.5, abs=1e-9)
     assert m["n_disposals"] == 2.0
     assert m["n_loss_disposals"] == 1.0
     assert m["tax_effective_rate"] == pytest.approx(0.312, abs=1e-12)

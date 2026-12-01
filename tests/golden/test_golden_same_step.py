@@ -19,9 +19,10 @@ Costs (fee 0.001, slippage 5 bps, gap_buffer 0.005 -> buy_buffer 0.0055), initia
       cash = 8.4995 + 1098.35055 - 1093.388170875 = 13.461879125.
   Without same_step_proceeds the BUY is rejected insufficient_cash (8.4995 < 1092.84175).
 
-India VDA (30% + 4% cess = 31.2%, TDS 1%), no costs, initial 1000, A cost 100, sale 110:
+per_disposal (30% + 4% surcharge = 31.2%, withholding 1%), no costs, initial 1000, A cost 100, sale
+110:
   withholding = 0.312 * 100 + 0.01 * 1100 = 42.2; credit 1057.8; BUY 21.156 B = 1057.8 accepted.
-  After d3: cash 1000 ... 1100 - 31.2 - 11 - 1057.8 = 0, tds_held 11, tax_paid 31.2.
+  After d3: cash 1000 ... 1100 - 31.2 - 11 - 1057.8 = 0, withheld_held 11, tax_paid 31.2.
 
 Gap (no costs): d3 A opens 100: proceeds 1000 < 1100, so B is rejected insufficient_cash_at_fill
 and A is still sold (sells fill first).
@@ -33,7 +34,6 @@ import pytest
 
 from bt.core.events import EventLog
 from bt.core.types import Bar, Instrument, InstrumentKind, Order, OrderStatus, Side
-from bt.costs.tax import IndiaVDA
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
@@ -44,6 +44,7 @@ from bt.strategy.base import Intent
 from bt.strategy.context import Context
 from tests.support.memory_feed import MemoryFeed
 from tests.support.scripted import ScriptedStrategy
+from tests.support.tax_settings import per_disposal
 
 TOL = 1e-9
 D = [datetime(2025, 3, 27, tzinfo=UTC) + timedelta(days=i) for i in range(4)]
@@ -116,7 +117,7 @@ def _run(
     strat = _Probe(insts, script)
     log = EventLog()
     pf = Portfolio(initial, insts)
-    model = IndiaVDA(0.30, 0.04, 0.01) if taxed else None
+    model = per_disposal(0.30, 0.04, 0.01) if taxed else None
     lots = FifoLotBook() if taxed else None
     broker = BrokerSim(insts, VenueFees(), FixedBps(slip_bps), pf.view(), log, tax=model, lots=lots)
     cfg = EngineConfig(close_at_end=False, buy_buffer=buffer, same_step_proceeds=flag)
@@ -163,13 +164,13 @@ def test_with_costs_flag_off_rejects_buy() -> None:
     assert res.equity[1].cash == pytest.approx(8.4995, abs=TOL)
 
 
-def test_india_vda_credit_is_net_of_withholding() -> None:
+def test_per_disposal_credit_is_net_of_withholding() -> None:
     res, strat = _run(b_qty=21.156, taxed=True)
     assert strat.credit[D[2]] == pytest.approx(1057.8, abs=TOL)
     assert _reason(res, "buy") == [(OrderStatus.NEW, ""), (OrderStatus.FILLED, "")]
     last = res.equity[3]
     assert last.cash == pytest.approx(0.0, abs=TOL)
-    assert last.tds_held == pytest.approx(11.0, abs=TOL)
+    assert last.withheld_held == pytest.approx(11.0, abs=TOL)
     assert last.tax_paid == pytest.approx(31.2, abs=TOL)
 
 

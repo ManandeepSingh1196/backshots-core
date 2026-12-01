@@ -156,7 +156,13 @@ def _child(data: Path, runs: Path, n_symbols: int, tax: str) -> None:
     from bt.runs.config import load_config
 
     names = ", ".join(f'"S{k:03d}USDT"' for k in range(n_symbols))
-    cfg = load_config(None, [*SETS, f"costs.tax.model={tax}", f"universe.symbols=[{names}]"])
+    carry = ",carry_forward_years=4" if tax == "yearly_net" else ""
+    tax_table = (
+        'costs.tax={model="none"}'
+        if tax == "none"
+        else f'costs.tax={{model="{tax}",rate=0.30{carry}}}'
+    )
+    cfg = load_config(None, [*SETS, tax_table, f"universe.symbols=[{names}]"])
     t0 = time.perf_counter()
     res = run_backtest(cfg, data_dir=data, runs_dir=runs)
     print(f"run {res.run_dir.name}: {time.perf_counter() - t0:.1f}s", flush=True)
@@ -165,7 +171,11 @@ def _child(data: Path, runs: Path, n_symbols: int, tax: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbols", type=int, default=260)
-    ap.add_argument("--tax", default="none", help="costs.tax.model; india_vda runs two passes")
+    ap.add_argument(
+        "--tax",
+        default="none",
+        help="costs.tax.model (none, per_disposal, yearly_net); a taxed run does two passes",
+    )
     ap.add_argument("--limit-gb", type=float, default=1.5)
     ap.add_argument("--child", nargs=2, type=Path, help=argparse.SUPPRESS)
     ns = ap.parse_args()

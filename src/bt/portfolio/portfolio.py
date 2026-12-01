@@ -113,7 +113,7 @@ class Portfolio:
         self._slippage_paid = 0.0
         self._realized = 0.0
         self._tax_paid = 0.0
-        self._tds_held = 0.0
+        self._withheld_held = 0.0
         self._tax_payable = 0.0
 
     @property
@@ -126,9 +126,9 @@ class Portfolio:
         return self._cash
 
     @property
-    def tds_held(self) -> float:
-        """TDS withheld and not yet released (USDT); excluded from equity."""
-        return self._tds_held
+    def withheld_held(self) -> float:
+        """Tax withheld and not yet released (USDT); excluded from equity."""
+        return self._withheld_held
 
     @property
     def tax_payable(self) -> float:
@@ -293,13 +293,15 @@ class Portfolio:
         tax = event.tax
         if not math.isfinite(tax):
             raise PortfolioError(f"apply_tax: non-finite tax {tax!r}")
-        release = event.kind == "tds_released"
+        release = event.kind == "withholding_released"
         if release:
             if tax >= 0:
-                raise PortfolioError(f"apply_tax: tds_released tax must be < 0, got {tax!r}")
-            if -tax > self._tds_held + _CASH_ABS_TOL:
                 raise PortfolioError(
-                    f"apply_tax: release {-tax!r} exceeds tds_held {self._tds_held!r}"
+                    f"apply_tax: withholding_released tax must be < 0, got {tax!r}"
+                )
+            if -tax > self._withheld_held + _CASH_ABS_TOL:
+                raise PortfolioError(
+                    f"apply_tax: release {-tax!r} exceeds withheld_held {self._withheld_held!r}"
                 )
         elif tax < 0 and event.kind != "business_accrual":  # an accrual may release tax
             raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
@@ -315,9 +317,9 @@ class Portfolio:
         self._cash = new_cash
         self._tax_payable += owed
         if release:
-            self._tds_held = max(self._tds_held + tax, 0.0)
-        elif event.kind == "tds_withheld":
-            self._tds_held += tax
+            self._withheld_held = max(self._withheld_held + tax, 0.0)
+        elif event.kind == "withheld":
+            self._withheld_held += tax
         else:
             self._tax_paid += tax
         self._settle_payable()
@@ -487,7 +489,7 @@ class Portfolio:
             slippage_paid=self._slippage_paid,
             funding_paid=self._funding_paid,
             tax_paid=self._tax_paid,
-            tds_held=self._tds_held,
+            withheld_held=self._withheld_held,
             tax_payable=self._tax_payable,
         )
 

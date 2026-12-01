@@ -36,6 +36,7 @@ from bt.core.types import (
     PositionView,
     Side,
 )
+from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
@@ -456,7 +457,7 @@ class _Taxing:
     model: TaxModel
     lots: LotBook
     insts: Mapping[str, Instrument]
-    # perp TDS not withheld for lack of cash, per (fiscal year, symbol); never released
+    # perp withholding not withheld for lack of cash, per (tax year, symbol); never released
     shortfall: dict[tuple[int | None, str], float] = field(
         default_factory=dict[tuple[int | None, str], float]
     )
@@ -479,20 +480,20 @@ def _perp_cash(portfolio: _Account) -> float:
 
 
 def _fit(event: TaxEvent, taxing: _Taxing, portfolio: _Account, log: EventLog) -> TaxEvent | None:
-    """Perp TDS is capped at the wallet cash there is (so it can never make cash negative);
+    """Perp withholding is capped at the wallet cash there is (so it can never make cash negative);
     the shortfall is logged and later subtracted from that (fy, symbol)'s release. Everything
     else passes through."""
     inst = taxing.insts.get(event.symbol)  # e.g. a model-level symbol like "PERP"
     perp = inst is not None and inst.kind == InstrumentKind.PERP
-    key = (event.fy, event.symbol)
-    if event.kind == "tds_withheld" and perp:
+    key = (event.tax_year, event.symbol)
+    if event.kind == "withheld" and perp:
         paid = min(event.tax, max(_perp_cash(portfolio), 0.0))
         if paid < event.tax:
             taxing.shortfall[key] = taxing.shortfall.get(key, 0.0) + event.tax - paid
             fields = (("due", event.tax), ("symbol", event.symbol), ("withheld", paid))
-            log.record_message(LogRecord(event.ts, "tds_shortfall", fields))
+            log.record_message(LogRecord(event.ts, "withholding_shortfall", fields))
             return replace(event, tax=paid)
-    elif event.kind == "tds_released" and perp:
+    elif event.kind == "withholding_released" and perp:
         missed = min(taxing.shortfall.get(key, 0.0), -event.tax)
         if missed > 0.0:
             taxing.shortfall[key] -= missed
@@ -511,6 +512,7 @@ def _apply_tax(
         event = _fit(raw, taxing, portfolio, log)
         if event is None:
             continue
+        event = _label_tax_year(taxing.model, event)  # after _fit, which matches on raw labels
         before = portfolio.tax_payable
         portfolio.apply_tax(event)
         log.record_tax(event)
@@ -756,10 +758,10 @@ def run_engine(
     """Run the event loop over every step of `feed` and return the result.
 
     `tax` and `lots` come together (the same objects the broker holds): each sale fill is then
-    taxed at once, TDS is released at the first step after fiscal year-end, and the drawdown
-    kill counts held TDS. On perps the model must also have on_liquidation; it is called after
-    every liquidation, and on_funding for every applied funding record. Without `tax` and
-    `lots` nothing tax-related runs.
+    taxed at once, withholding is released at the first step after tax year end, and the drawdown
+    kill counts held withholding. On perps the model must also have on_liquidation; it is
+    called after every liquidation, and on_funding for every applied funding record. Without
+    `tax` and `lots` nothing tax-related runs.
 
     A feed with both spot and perp instruments is a mixed run: it needs a MixedPortfolio,
     the strategy returns Orders (TargetWeights raise StrategyError), and each Orders' transfers
@@ -778,7 +780,7 @@ def run_engine(
         taxing.perp_model()  # fail before the first step, not at the first liquidation
     if taxing is not None and not config.close_at_end:
         _deferred_model(taxing).deferred_tax({}, taxing.lots)  # a plugin without it fails now
-    peak = portfolio.equity + portfolio.tds_held - portfolio.tax_payable
+    peak = portfolio.equity + portfolio.withheld_held - portfolio.tax_payable
     killed_at: datetime | None = None
     kill_ids: dict[str, str] = {}
     seen: set[str] = set()
@@ -842,8 +844,8 @@ def run_engine(
         k = config.max_drawdown_kill
         if k is not None and killed_at is None:
             equity = (
-                portfolio.equity + portfolio.tds_held - portfolio.tax_payable
-            )  # TDS held is paid
+                portfolio.equity + portfolio.withheld_held - portfolio.tax_payable
+            )  # withheld tax is paid
             peak = max(peak, equity)
             if equity <= peak * (1 - k) + _KILL_REL_TOL * peak:
                 killed_at = ts
