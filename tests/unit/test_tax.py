@@ -16,7 +16,7 @@ from bt.costs.tax import (
     PerDisposalTax,
     TaxEvent,
     YearlyNetTax,
-    _label_tax_year,
+    _label_tax_year,  # pyright: ignore[reportPrivateUsage]
     load_tax_plugin,
 )
 from bt.portfolio.lots import FifoLotBook
