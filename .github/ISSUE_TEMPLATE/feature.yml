@@ -1,0 +1,22 @@
+name: Feature
+description: Something new, or a roadmap item you'd like to work on
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What and why
+      description: What you'd like to add and what it's for. If it's on the roadmap, give its number.
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: How you'd build it
+      description: Rough plan, and any public interface or config key it would add or change.
+  - type: checkboxes
+    id: claim
+    attributes:
+      label: Working on it
+      options:
+        - label: I'd like to build this myself

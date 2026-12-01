@@ -1,0 +1,29 @@
+name: Rule change
+description: A charge, tax rule or calendar used by a market pack has changed
+labels: [rules]
+body:
+  - type: input
+    id: what
+    attributes:
+      label: What changed
+      description: e.g. "Exchange X's transaction fee on options goes from 0.05% to 0.03%"
+    validations:
+      required: true
+  - type: input
+    id: date
+    attributes:
+      label: Effective from
+      placeholder: YYYY-MM-DD
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source
+      description: A link to the notice, circular or law.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
