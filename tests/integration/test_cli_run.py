@@ -1,9 +1,12 @@
 """bt run / bt show through typer's CliRunner (ticket T029)."""
 
 import json
+import math
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from shutil import copytree
 from typing import cast
 
 import pytest
@@ -13,6 +16,8 @@ import bt.cli.run as cli_run
 import bt.engine.backtest as bt_backtest
 from bt.cli.main import app
 from bt.core.errors import StrategyError
+from bt.data.catalog import Catalog
+from bt.research.simulate import simulate
 from bt.runs.reader import read_run
 from bt.runs.writer import RUN_FILES
 from bt.strategy.registry import get_strategy
@@ -88,6 +93,57 @@ def test_run_from_config(cfg_file: Path, tmp_path: Path) -> None:
     assert res.stdout.rstrip("\n").splitlines()[-1] == f"run dir: {dirs[0]}"
     metrics = json.loads((dirs[0] / "metrics.json").read_text())
     assert metrics["total_return_after_tax"] == pytest.approx(0.05784006, abs=TOL)
+
+
+def test_base_currency_is_optional(cfg_file: Path, tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    copytree(FIXTURE_DIR.parent / "golden_listing", data_dir)
+    catalog = Catalog(data_dir)
+    instruments, fetched_at = catalog.read_instruments()
+    catalog.write_instruments(
+        tuple(replace(i, quote="EUR") if i.symbol == "AAAUSDT" else i for i in instruments),
+        fetched_at,
+    )
+    args = run_args(
+        cfg_file,
+        tmp_path,
+        "--set",
+        'universe.symbols=["AAAUSDT"]',
+        "--set",
+        "run.start=2024-03-01",
+        "--set",
+        "run.end=2024-03-06",
+    )
+    args[args.index("--data-dir") + 1] = str(data_dir)
+    runs = tmp_path / "runs"
+
+    legacy = runner.invoke(app, args)
+    assert legacy.exit_code == 0, legacy.output
+    (legacy_dir,) = visible(runs)
+    old = read_run(legacy_dir)
+    assert old.meta.hash8 == "20253abe"  # captured before adding run.base_currency
+    assert old.config.run.base_currency is None
+    assert "base_currency" not in (legacy_dir / "config.toml").read_text()
+    assert math.isfinite(old.metrics["benchmark_total_return"])
+
+    matching = runner.invoke(app, [*args, "--set", "run.base_currency=EUR"])
+    assert matching.exit_code == 0, matching.output
+    (matching_dir,) = [path for path in visible(runs) if path != legacy_dir]
+    data = read_run(matching_dir)
+    assert data.config.run.base_currency == "EUR"
+    assert data.meta.hash8 != old.meta.hash8
+    assert data.equity.equals(old.equity)
+    assert math.isnan(data.metrics["benchmark_total_return"])
+    assert math.isnan(
+        simulate(data.config, data_dir=data_dir, access="validation").metrics[
+            "benchmark_total_return"
+        ]
+    )
+
+    mismatch = runner.invoke(app, [*args, "--set", "run.base_currency=USDT"])
+    assert mismatch.exit_code == 2, mismatch.output
+    assert "run.base_currency 'USDT' does not match AAAUSDT quote currency 'EUR'" in mismatch.output
+    assert set(visible(runs)) == {legacy_dir, matching_dir}
 
 
 def test_overrides_and_positional_strategy(tmp_path: Path) -> None:

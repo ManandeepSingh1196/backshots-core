@@ -90,10 +90,18 @@ class RunSection(BaseModel):
     end: _Day
     timeframe: Timeframe = "1d"
     initial_equity: Annotated[_Num, Field(gt=0)] = 10_000.0
+    base_currency: Annotated[str, Field(strict=True, min_length=1)] | None = None
     report_currency: str = "USDT"
     report_fx: Annotated[_Num, Field(gt=0)] = 1.0
     close_at_end: _Bool = True
     seed: Annotated[_Int, Field(ge=0)] = 7
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        if self.base_currency is None:
+            out.pop("base_currency", None)  # preserve hashes of existing configs
+        return out
 
     @model_validator(mode="before")
     @classmethod

@@ -175,7 +175,7 @@ def run_stress(
 
     catalog = Catalog(data_dir, resolve_source(data_dir, base.data.source))
     insts = _select_instruments(catalog, base)
-    bench = _benchmark_instrument(catalog, base.run.timeframe)
+    bench = _benchmark_instrument(catalog, base.run)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         insts = (*insts, bench)
     fp_insts = (*insts, *_select_signals(catalog, base))

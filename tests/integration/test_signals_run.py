@@ -1,6 +1,7 @@
 """Perp signals in a spot run, end to end through run_backtest (ticket T102)."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
@@ -227,6 +228,20 @@ def test_unknown_signal_symbol_is_data_error(tmp_path: Path) -> None:
     data = make_data(tmp_path / "data", "1d", metrics=False)
     cfg = config("buy_hold", "1d", ("ETHUSDT-PERP",))
     with pytest.raises(DataError, match="ETHUSDT-PERP"):
+        run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "runs")
+
+
+def test_base_currency_checks_signal_quotes(tmp_path: Path) -> None:
+    data = make_data(tmp_path / "data", "1d", metrics=False)
+    catalog = Catalog(data)
+    instruments, fetched_at = catalog.read_instruments()
+    catalog.write_instruments(
+        tuple(replace(i, quote="EUR") if i.symbol == SIGNAL else i for i in instruments),
+        fetched_at,
+    )
+    cfg = config("buy_hold", "1d", (SIGNAL,))
+    cfg = cfg.model_copy(update={"run": cfg.run.model_copy(update={"base_currency": "USDT"})})
+    with pytest.raises(ConfigError, match=r"run\.base_currency 'USDT'.*BTCUSDT-PERP.*'EUR'"):
         run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "runs")
 
 
