@@ -26,7 +26,10 @@ report_currency = "USDT"       # currency used for amounts in the report
 report_fx = 1.0                # report currency per 1 USDT, fixed for the run
 close_at_end = true            # sell everything on the last bar so the results are realised
 seed = 7                       # seed for anything random
+# base_currency = "USDT"      # optional, exact quote currency required for every instrument
 ```
+
+Set `run.base_currency` to require every traded and signal instrument to use that quote currency. An automatic benchmark with a different quote is omitted. `bt gate` requires a usable BTCUSDT benchmark for its BTC-relative check. If the benchmark is excluded because of its quote, that check fails and the gate report names both currencies. The setting is saved and hashed when present. Omitting it preserves the existing behavior and run hash. Amounts use the existing report conventions.
 
 With `close_at_end = false` the positions stay open at the end. With a tax model on, the run still reports the after-tax equity it has realised, and also a liquidation value: the after-tax equity minus the tax that would be due if every open position were closed at the last close (no fee on that hypothetical close). The report adds a row for it, the metrics have `deferred_tax_usdt` and `final_equity_usdt_after_tax_liquidation`, and `bt gate` judges the liquidation value. A tax plugin needs a `deferred_tax(positions, lots)` method for this; without one the run stops with a config error (or set `close_at_end = true`).
 

@@ -29,7 +29,6 @@ from bt.costs.tax import (
 )
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
-from bt.data.validate import Timeframe
 from bt.engine.delay import DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
@@ -39,7 +38,7 @@ from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import Splits, check_window
-from bt.runs.config import RunConfig, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, RunSection, resolve_config, universe_symbols
 from bt.runs.fingerprint import (
     DataFingerprint,
     canonical_json,
@@ -79,6 +78,16 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _check_quote_currency(instruments: Sequence[Instrument], base_currency: str | None) -> None:
+    if base_currency is not None:
+        for inst in instruments:
+            if inst.quote != base_currency:
+                raise ConfigError(
+                    f"run.base_currency {base_currency!r} does not match "
+                    f"{inst.symbol} quote currency {inst.quote!r}"
+                )
+
+
 def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
     """The instruments of `universe_symbols(cfg)`, sorted by instrument symbol."""
     all_insts, _ = catalog.read_instruments()
@@ -90,7 +99,9 @@ def _select_instruments(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, .
     )
     if missing:
         raise DataError(f"symbols not in the instrument snapshot: {missing}")
-    return tuple(sorted((have[key] for key in wanted), key=lambda i: i.symbol))
+    instruments = tuple(sorted((have[key] for key in wanted), key=lambda i: i.symbol))
+    _check_quote_currency(instruments, cfg.run.base_currency)
+    return instruments
 
 
 def _has_perp(cfg: RunConfig) -> bool:
@@ -110,7 +121,9 @@ def _select_signals(catalog: Catalog, cfg: RunConfig) -> tuple[Instrument, ...]:
     missing = sorted(set(cfg.universe.signals) - set(perps))
     if missing:
         raise DataError(f"signal symbols not in the instrument snapshot as perps: {missing}")
-    return tuple(sorted((perps[s] for s in cfg.universe.signals), key=lambda i: i.symbol))
+    instruments = tuple(sorted((perps[s] for s in cfg.universe.signals), key=lambda i: i.symbol))
+    _check_quote_currency(instruments, cfg.run.base_currency)
+    return instruments
 
 
 def _open_interest_notes(feed: ParquetFeed) -> tuple[str, ...]:
@@ -121,12 +134,17 @@ def _open_interest_notes(feed: ParquetFeed) -> tuple[str, ...]:
     )
 
 
-def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
-    """BTCUSDT spot if it is in the snapshot and its klines file exists, else None."""
+def _benchmark_instrument(catalog: Catalog, run: RunSection) -> Instrument | None:
+    """BTCUSDT spot if its quote is compatible and its klines file exists."""
     all_insts, _ = catalog.read_instruments()
     for i in all_insts:
         usable = i.kind.value == "spot" and i.venue_symbol == BENCHMARK_SYMBOL
-        if usable and catalog.klines_path("spot", tf, BENCHMARK_SYMBOL).is_file():
+        compatible = run.base_currency is None or i.quote == run.base_currency
+        if (
+            usable
+            and compatible
+            and catalog.klines_path("spot", run.timeframe, BENCHMARK_SYMBOL).is_file()
+        ):
             return i
     return None
 
@@ -382,7 +400,7 @@ def run_backtest(
     start = datetime.combine(cfg.run.start, time(0), UTC)
     end = datetime.combine(cfg.run.end + timedelta(days=1), time(0), UTC)  # end is inclusive
 
-    bench = _benchmark_instrument(catalog, tf)
+    bench = _benchmark_instrument(catalog, cfg.run)
     fp_insts = (*insts, *signals)
     if bench is not None and bench.symbol not in {i.symbol for i in insts}:
         fp_insts = (*fp_insts, bench)

@@ -19,8 +19,8 @@ from bt.core.errors import ConfigError, DataError, InvariantError, ResearchError
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import ParquetFeed
-from bt.data.validate import Timeframe
 from bt.engine.backtest import (
+    _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
     _book_metrics,  # pyright: ignore[reportPrivateUsage]
     _check_perp_margin,  # pyright: ignore[reportPrivateUsage]
     _engine_pass,  # pyright: ignore[reportPrivateUsage]
@@ -107,15 +107,6 @@ def _check_scenario(s: StressScenario) -> None:
 def _scale_fees(inst: Instrument, s: StressScenario) -> Instrument:
     maker = inst.taker_fee if s.taker_only else inst.maker_fee
     return replace(inst, maker_fee=maker * s.fee_mult, taker_fee=inst.taker_fee * s.fee_mult)
-
-
-def _benchmark_instrument(catalog: Catalog, tf: Timeframe) -> Instrument | None:
-    all_insts, _ = catalog.read_instruments()
-    for i in all_insts:
-        usable = i.kind.value == "spot" and i.venue_symbol == BENCHMARK_SYMBOL
-        if usable and catalog.klines_path("spot", tf, BENCHMARK_SYMBOL).is_file():
-            return i
-    return None
 
 
 def _window(cfg: RunConfig) -> tuple[datetime, datetime]:
@@ -267,7 +258,7 @@ def simulate(
     )
     metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
-    bench = _benchmark_instrument(catalog, tf)
+    bench = _benchmark_instrument(catalog, cfg.run)
     bars = _bench_bars(catalog, cfg, bench)
     if bench is not None and bars is not None:
         curve = _bench_curve(bars, bench, cfg, scenario, initial)
@@ -358,7 +349,7 @@ def benchmark_curve(
     )
     cfg = resolve_config(config)
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
-    bench = _benchmark_instrument(catalog, cfg.run.timeframe)
+    bench = _benchmark_instrument(catalog, cfg.run)
     bars = _bench_bars(catalog, cfg, bench)
     if bench is None or bars is None:
         return None
