@@ -4,7 +4,7 @@ import json
 import math
 import sys
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from shutil import copytree
 from typing import cast
@@ -18,6 +18,7 @@ from bt.cli.main import app
 from bt.core.errors import StrategyError
 from bt.data.catalog import Catalog
 from bt.research.simulate import simulate
+from bt.runs.frames import EQUITY_SCHEMA
 from bt.runs.reader import read_run
 from bt.runs.writer import RUN_FILES
 from bt.strategy.registry import get_strategy
@@ -132,7 +133,30 @@ def test_base_currency_is_optional(cfg_file: Path, tmp_path: Path) -> None:
     data = read_run(matching_dir)
     assert data.config.run.base_currency == "EUR"
     assert data.meta.hash8 != old.meta.hash8
-    assert data.equity.equals(old.equity)
+    # Five units cost 5 * 10.01 and return 5 * 9.99 at the final close. Fees and tax are zero.
+    # While held, the five units mark at 50. Buying and selling each cost 0.05 in slippage.
+    marked_equity = [1000.0, *([999.95] * 4), 999.90]
+    expected = {
+        "equity_pre_tax": marked_equity,
+        "equity_after_tax": marked_equity,
+        "cash": [1000.0, *([949.95] * 4), 999.90],
+        "gross_exposure": [0.0, *([50.0] * 4), 0.0],
+        "net_exposure": [0.0, *([50.0] * 4), 0.0],
+        "drawdown": [0.0, *([-0.00005] * 4), -0.0001],
+        "realized_pnl": [*([0.0] * 5), -0.10],
+        "fees_paid": [0.0] * 6,
+        "slippage_paid": [0.0, *([0.05] * 4), 0.10],
+        "funding_paid": [0.0] * 6,
+        "tax_paid": [0.0] * 6,
+        "withheld_held": [0.0] * 6,
+    }
+    start = datetime(2024, 3, 1, tzinfo=UTC)
+    for equity in (old.equity, data.equity):
+        assert dict(equity.schema) == dict(EQUITY_SCHEMA)
+        assert equity["ts"].to_list() == [start + timedelta(days=i) for i in range(6)]
+        assert equity["close_ts"].to_list() == [start + timedelta(days=i) for i in range(1, 7)]
+        for column, values in expected.items():
+            assert equity[column].to_list() == pytest.approx(values, rel=0, abs=TOL), column
     assert math.isnan(data.metrics["benchmark_total_return"])
     assert math.isnan(
         simulate(data.config, data_dir=data_dir, access="validation").metrics[

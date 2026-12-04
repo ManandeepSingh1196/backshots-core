@@ -2,10 +2,13 @@
 
 import datetime as dt
 import math
+from dataclasses import replace
 from pathlib import Path
+from shutil import copytree
 
 import pytest
 
+from bt.data.catalog import Catalog
 from bt.research.curves import stitch_curves
 from bt.research.gate_run import GatePlan, plan_runs, run_gate
 from bt.research.grid import ParamGrid, grid_index
@@ -112,6 +115,27 @@ def test_workers_parity(tmp_path: Path) -> None:
     assert fa.keys() == fb.keys()
     assert {"gate.parquet", "report.txt", "summary.json"} <= fa.keys()
     assert fa == fb
+
+
+def test_gate_reports_incompatible_benchmark_quote(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    copytree(CROSSCHECK_DIR, data)
+    catalog = Catalog(data)
+    instruments, fetched_at = catalog.read_instruments()
+    catalog.write_instruments(
+        tuple(replace(i, quote="EUR") if i.symbol == "ETHUSDT" else i for i in instruments),
+        fetched_at,
+    )
+    config = load_config(None, [*BASE, 'universe.symbols=["ETHUSDT"]', "run.base_currency=EUR"])
+    gate = run_gate(
+        config, GRID, prior_trials=1, access="design", plan=PLAN, data_dir=data,
+        research_dir=tmp_path / "research",
+    )  # fmt: skip
+    benchmark = next(item for item in gate.result.items if item.id == "btc_relative")
+    assert benchmark.status == gate.result.verdict == "fail"
+    assert benchmark.note == "BTCUSDT quote 'USDT' does not match run.base_currency 'EUR'"
+    assert gate.run_dir is not None
+    assert benchmark.note in (gate.run_dir / "report.txt").read_text()
 
 
 def test_perp_gate_with_tax_runs_end_to_end(tmp_path: Path) -> None:

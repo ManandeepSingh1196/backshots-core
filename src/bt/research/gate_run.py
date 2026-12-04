@@ -10,10 +10,14 @@ from pathlib import Path
 import polars as pl
 from pydantic import JsonValue
 
-from bt.analytics.benchmark import benchmark_metrics
+from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics
 from bt.analytics.metrics import PERIODS_PER_YEAR, daily_points
 from bt.core.errors import ConfigError, ResearchError
+from bt.data.catalog import Catalog, resolve_source
 from bt.data.validate import Timeframe
+from bt.engine.backtest import (
+    _benchmark_instrument,  # pyright: ignore[reportPrivateUsage]
+)
 from bt.research.curves import RegimeRow, regime_table
 from bt.research.deflated import DeflatedSharpe, deflated_sharpe
 from bt.research.gate import (
@@ -272,9 +276,19 @@ def run_gate(
         raise ResearchError(f"stress scenario {GATE_SCENARIO!r} missing from the stress curves")
     span = _in_window(base, test_start, folds[-1].test_end)
     bcurve = benchmark_curve(span, data_dir=data_dir, access=access)
+    benchmark_note = ""
     if bcurve is None:
         nan = math.nan
         btc_sharpe, corr_pre, corr_post = nan, nan, nan
+        if span.run.base_currency is not None:
+            catalog = Catalog(data_dir, resolve_source(data_dir, span.data.source))
+            unfiltered_run = span.run.model_copy(update={"base_currency": None})
+            benchmark = _benchmark_instrument(catalog, unfiltered_run)
+            if benchmark is not None and benchmark.quote != span.run.base_currency:
+                benchmark_note = (
+                    f"{BENCHMARK_SYMBOL} quote {benchmark.quote!r} does not match "
+                    f"run.base_currency {span.run.base_currency!r}"
+                )
     else:
         bm_pre = benchmark_metrics(fixed.ts, fixed.equity_pre_tax, bcurve[0], bcurve[1], tf)
         bm_post = benchmark_metrics(fixed.ts, fixed.equity_after_tax, bcurve[0], bcurve[1], tf)
@@ -334,6 +348,14 @@ def run_gate(
         regime_returns=tuple(Measure(r.return_pre_tax, r.return_after_tax) for r in regimes),
     )
     result = evaluate_gate(evidence, thresholds)
+    if benchmark_note:
+        result = replace(
+            result,
+            items=tuple(
+                replace(item, note=benchmark_note) if item.id == "btc_relative" else item
+                for item in result.items
+            ),
+        )
     draft = GateRun(
         run_dir=None,
         access=access,
