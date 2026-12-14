@@ -126,7 +126,9 @@ def test_report_has_no_window_warning(tmp_path: Path) -> None:
     _catalog(tmp_path / "data", TRADING)
     res = run_backtest(_cfg(True), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
     block = read_run(res.run_dir).report.split("Warnings\n")[1]
-    assert [ln for ln in block.splitlines() if "working tree was dirty" not in ln] == []
+    # the dirty-tree line depends on the checkout, not the run
+    other = [ln for ln in block.splitlines() if "working tree was dirty" not in ln]
+    assert other in ([], ["No warnings."])
 
 
 def test_last_bar_of_a_session_may_run_past_the_close(tmp_path: Path) -> None:
