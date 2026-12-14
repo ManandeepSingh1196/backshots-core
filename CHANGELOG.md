@@ -5,7 +5,7 @@
 ### Added
 
 - `run.base_currency` (optional). When it's set, every traded and signal instrument must quote in that currency, or the run stops with a config error naming the instrument. The BTC benchmark is left out if it quotes in another currency, and `bt gate` says why its BTC-relative check fails. Left unset, runs and run hashes are unchanged. Thanks to @mystic-06 (#9).
-- Trading calendars. An optional `[market.calendar]` section gives a timezone, weekly sessions, holidays and half days. With it, a bar outside a session (or running past its close) is a `DataError` naming the symbol and timestamp, and daily sampling for Sharpe and correlation uses trading days in the calendar's timezone. Without it nothing changes: runs are 24/7 on UTC days, and run hashes are the same as before. New `bt.core.calendar` with `Calendar`, `AlwaysOpen` and `SessionCalendar`; `periods_per_year` is there but not used by the metrics yet.
+- Trading calendars. An optional `[market.calendar]` section gives a timezone, weekly sessions, holidays and half days. With it, a bar that does not open inside a session is a `DataError` naming the symbol and timestamp, and daily sampling for Sharpe and correlation uses trading days in the calendar's timezone. Without it nothing changes: runs are 24/7 on UTC days, and run hashes are the same as before. New `bt.core.calendar` with `Calendar`, `AlwaysOpen` and `SessionCalendar`; `periods_per_year` is there but not used by the metrics yet.
 
 ## 0.3.0
 

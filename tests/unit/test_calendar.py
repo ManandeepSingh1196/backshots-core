@@ -1,14 +1,16 @@
 """Trading calendars (T110): sessions, DST, holidays, periods a year, config section."""
 
 import datetime as dt
-from typing import get_args
 from zoneinfo import ZoneInfo
 
+import polars as pl
 import pytest
 
 from bt.analytics.metrics import daily_points
-from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar
-from bt.core.errors import ConfigError
+from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, daily_bar_day
+from bt.core.errors import ConfigError, DataError
+from bt.core.types import Instrument, InstrumentKind
+from bt.data.feed import ParquetFeed
 from bt.runs.config import CalendarSection, calendar_of, config_to_toml, load_config
 
 NY = ZoneInfo("America/New_York")
@@ -77,10 +79,48 @@ def test_periods_per_year_ny() -> None:
     # 5 weekdays x 365.2425 / 7 = 260.8875, less the one 2025 holiday on a weekday = 259.8875.
     days = 5 * 365.2425 / 7 - 1
     assert CAL.periods_per_year("1d") == pytest.approx(days, abs=1e-9)
-    # 09:30-16:00 holds 6 whole 1h bars, 13 of 30m bars, 1 of 4h.
-    assert CAL.periods_per_year("1h") == pytest.approx(days * 6, abs=1e-9)
+    # 09:30-16:00 is 6.5 hours: 7 1h bars (the last is the 15:30 stub), 13 of 30m, 2 of 4h.
+    assert CAL.periods_per_year("1h") == pytest.approx(days * 7, abs=1e-9)
     assert CAL.periods_per_year("30m") == pytest.approx(days * 13, abs=1e-9)
-    assert CAL.periods_per_year("4h") == pytest.approx(days, abs=1e-9)
+    assert CAL.periods_per_year("4h") == pytest.approx(days * 2, abs=1e-9)
+
+
+def test_periods_per_year_averages_holidays_over_the_year_span() -> None:
+    # holidays in 2024 and 2026 (a Thursday and a Friday): 3 years from first to last, 2 lost.
+    cal = SessionCalendar(NY, WEEK, frozenset({D(2024, 7, 4), D(2026, 12, 25)}), {})
+    assert cal.periods_per_year("1d") == pytest.approx(5 * 365.2425 / 7 - 2 / 3, abs=1e-9)
+    # a holiday on a weekend costs nothing
+    sat = SessionCalendar(NY, WEEK, frozenset({D(2025, 7, 5)}), {})
+    assert sat.periods_per_year("1d") == pytest.approx(5 * 365.2425 / 7, abs=1e-9)
+
+
+def test_timeframes_are_shared_with_the_data_layer() -> None:
+    from bt.core import calendar as c
+    from bt.data import validate as v
+
+    assert v.TIMEFRAME_DELTA is c.TIMEFRAME_DELTA
+
+
+def test_daily_bar_day_rule() -> None:
+    tokyo = SessionCalendar(ZoneInfo("Asia/Tokyo"), {}, frozenset(), {})
+    kolkata = SessionCalendar(ZoneInfo("Asia/Kolkata"), {}, frozenset(), {})
+    assert daily_bar_day(tokyo, _utc(2025, 1, 5, 15)) == D(2025, 1, 6)  # Tokyo midnight
+    assert daily_bar_day(kolkata, _utc(2025, 1, 5, 18, 30)) == D(2025, 1, 6)  # Kolkata midnight
+    assert daily_bar_day(CAL, _utc(2025, 1, 6)) == D(2025, 1, 6)  # date-only data, 00:00 UTC
+    assert daily_bar_day(CAL, _utc(2025, 1, 6, 5)) == D(2025, 1, 6)  # NY local midnight
+
+
+def test_config_weekday_order_and_holiday_half_day_clash() -> None:
+    a = load_config(None, [*_BASE, *_RAW[:2], 'market.calendar.weekdays=["fri", "mon"]'])
+    b = load_config(None, [*_BASE, *_RAW[:2], 'market.calendar.weekdays=["mon", "fri"]'])
+    assert a == b
+    assert a.market.calendar is not None
+    assert a.market.calendar.weekdays == ("mon", "fri")
+    with pytest.raises(ConfigError, match="both a holiday and a half day"):
+        load_config(
+            None,
+            [*_BASE, *_RAW[:2], 'market.calendar.holidays=["2025-11-28"]', _RAW[3]],
+        )
 
 
 def test_daily_points_use_calendar_tz() -> None:
@@ -147,9 +187,20 @@ def test_config_section_requires_tz_and_sessions() -> None:
     )  # fmt: skip
 
 
-def test_calendar_timeframes_mirror_the_data_layer() -> None:
-    from bt.core import calendar as c
-    from bt.data import validate as v
-
-    assert dict(c.TIMEFRAME_DELTA) == dict(v.TIMEFRAME_DELTA)
-    assert get_args(c.Timeframe) == get_args(v.Timeframe)
+@pytest.mark.parametrize(
+    ("tz", "stamp", "sunday"),
+    [
+        ("Asia/Tokyo", _utc(2025, 1, 5, 15), _utc(2025, 1, 11, 15)),  # local midnight Mon / Sun
+        ("Asia/Kolkata", _utc(2025, 1, 5, 18, 30), _utc(2025, 1, 11, 18, 30)),
+        ("America/New_York", _utc(2025, 1, 6), _utc(2025, 1, 5)),  # date-only data
+    ],
+)
+def test_feed_accepts_daily_stamps_per_rule_and_rejects_sunday(
+    tz: str, stamp: dt.datetime, sunday: dt.datetime
+) -> None:
+    cal = SessionCalendar(ZoneInfo(tz), {wd: ((T(9), T(15)),) for wd in range(5)}, frozenset(), {})
+    inst = Instrument("X", "X", InstrumentKind.SPOT, "X", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0, 0.0)
+    check = ParquetFeed._check_sessions  # pyright: ignore[reportPrivateUsage]
+    check(inst, pl.DataFrame({"ts": [stamp]}), "1d", cal)  # Monday: accepted
+    with pytest.raises(DataError, match="outside the calendar"):
+        check(inst, pl.DataFrame({"ts": [sunday]}), "1d", cal)

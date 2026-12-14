@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
+from types import MappingProxyType
 from typing import Final, Literal, Protocol
 from zoneinfo import ZoneInfo
 
@@ -14,18 +15,18 @@ _YEAR_DAYS: Final = 365.2425  # Gregorian mean year
 _SEARCH_DAYS: Final = 3660  # next_trading_day gives up after ten years without a session
 _UTC: Final = ZoneInfo("UTC")
 
-# bt.core may not import bt.data, so these mirror bt.data.validate.Timeframe and TIMEFRAME_DELTA
-# (a test keeps them equal).
 Timeframe = Literal["1d", "4h", "1h", "30m", "15m", "5m", "1m"]
-TIMEFRAME_DELTA: Final[Mapping[Timeframe, timedelta]] = {
-    "1d": _DAY,
-    "4h": timedelta(hours=4),
-    "1h": timedelta(hours=1),
-    "30m": timedelta(minutes=30),
-    "15m": timedelta(minutes=15),
-    "5m": timedelta(minutes=5),
-    "1m": timedelta(minutes=1),
-}
+TIMEFRAME_DELTA: Final[Mapping[Timeframe, timedelta]] = MappingProxyType(
+    {
+        "1d": _DAY,
+        "4h": timedelta(hours=4),
+        "1h": timedelta(hours=1),
+        "30m": timedelta(minutes=30),
+        "15m": timedelta(minutes=15),
+        "5m": timedelta(minutes=5),
+        "1m": timedelta(minutes=1),
+    }
+)
 
 
 class Calendar(Protocol):
@@ -93,13 +94,15 @@ class SessionCalendar:
     not overlap (else ConfigError at construction); weekday 0 is Monday. A day's sessions are
     [] on a holiday (a holiday wins over a half day), else the half day's parts, else the weekly
     parts of its weekday; a half day on a weekday without weekly sessions is a trading day.
-    Local times are converted to UTC with the tz's rules, so DST is respected.
+    Local times are converted to UTC with the tz's rules, so DST is respected; a part that starts
+    or ends inside a DST gap resolves with fold=0 (the time before the clock change).
 
-    periods_per_year(tf): trading days a year x whole bars per average trading day.
+    periods_per_year(tf): trading days a year x bars per average trading day.
     Trading days a year = weekdays with sessions x 365.2425 / 7, minus the holidays that fall on
-    a weekday with sessions, per distinct year the holidays span (at least 1). Bars per day =
-    the mean over the weekly weekdays of the sum, over a day's parts, of whole bars of `tf` in
-    the part (a bar must fit inside its part); for 1d it is 1. Half days are ignored.
+    a weekday with sessions, averaged over every year from the first to the last holiday year
+    inclusive (at least 1 year). Bars per day = the mean over the weekly weekdays of the sum,
+    over a day's parts, of ceil(part length / bar length), since a bar opening inside a part
+    may run past its close (the last bar of the part); for 1d it is 1. Half days are ignored.
     """
 
     tz: ZoneInfo
@@ -141,7 +144,11 @@ class SessionCalendar:
         days = [wd for wd, parts in self.weekly.items() if parts]
         if not days:
             return 0.0
-        years = len({h.year for h in self.holidays}) or 1
+        years = (
+            max(h.year for h in self.holidays) - min(h.year for h in self.holidays) + 1
+            if self.holidays
+            else 1
+        )
         lost = sum(1 for h in self.holidays if self.weekly.get(h.weekday())) / years
         trading_days = len(days) * _YEAR_DAYS / 7 - lost
         if timeframe == "1d":
@@ -151,10 +158,19 @@ class SessionCalendar:
 
         def bars(parts: Parts) -> int:
             return sum(
-                (datetime.combine(d0, c) - datetime.combine(d0, o)) // delta for o, c in parts
+                -(-(datetime.combine(d0, c) - datetime.combine(d0, o)) // delta) for o, c in parts
             )
 
         return trading_days * sum(bars(self.weekly[wd]) for wd in days) / len(days)
+
+
+def daily_bar_day(calendar: Calendar, ts: datetime) -> date:
+    """The trading day a `1d` bar stamped `ts` (UTC) belongs to: its UTC date when the stamp is
+    exactly 00:00 UTC (date-only data), else its date in the calendar's timezone (a local-midnight
+    or session-open stamp)."""
+    if ts.hour == ts.minute == ts.second == ts.microsecond == 0:
+        return ts.date()
+    return ts.astimezone(calendar.tz).date()
 
 
 ALWAYS_OPEN: Final = AlwaysOpen()

@@ -625,7 +625,8 @@ class CalendarSection(BaseModel):
 
     Invariants: frozen; tz is an IANA name; `sessions` is non-empty "HH:MM-HH:MM" local parts
     that do not overlap and do not cross midnight; `weekdays` are three-letter names (default
-    mon-fri); holidays are sorted; half_days replace that day's sessions."""
+    mon-fri), stored in Monday-first order; holidays are sorted and never also half days;
+    half_days replace that day's sessions."""
 
     model_config = _MODEL
 
@@ -634,6 +635,13 @@ class CalendarSection(BaseModel):
     weekdays: tuple[str, ...] = _WEEKDAYS[:5]
     holidays: tuple[_Day, ...] = ()
     half_days: dict[str, tuple[str, ...]] = {}
+
+    @field_validator("weekdays")
+    @classmethod
+    def _sort_weekdays(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(
+            sorted(v, key=lambda w: _WEEKDAYS.index(w) if w in _WEEKDAYS else 7)
+        )  # build() rejects unknown
 
     @field_validator("holidays")
     @classmethod
@@ -666,6 +674,9 @@ class CalendarSection(BaseModel):
                 half[date.fromisoformat(k)] = _parts(v, f"market.calendar.half_days.{k}")
             except ValueError as exc:
                 raise ConfigError(f"market.calendar.half_days: bad date {k!r}") from exc
+        both = sorted(set(self.holidays) & set(half))
+        if both:
+            raise ConfigError(f"market.calendar: {both[0]} is both a holiday and a half day")
         return SessionCalendar(tz, weekly, frozenset(self.holidays), half)
 
 

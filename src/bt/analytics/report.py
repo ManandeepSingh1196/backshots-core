@@ -12,10 +12,11 @@ import plotext  # pyright: ignore[reportMissingTypeStubs]
 import polars as pl
 
 from bt.analytics.metrics import yearly_returns
+from bt.core.calendar import AlwaysOpen, daily_bar_day
 from bt.core.events import DelistRecord, TransferRecord
 from bt.data.validate import TIMEFRAME_DELTA
 from bt.research.splits import Splits, splits_lines
-from bt.runs.config import RunConfig, universe_symbols
+from bt.runs.config import RunConfig, calendar_of, universe_symbols
 from bt.runs.meta import RunMeta
 
 SURVIVORSHIP_NOTE: Final = (
@@ -493,6 +494,27 @@ def _short_stamp(t: datetime) -> str:
     return t.strftime("%Y-%m-%d") if t.time() == time(0) else _stamp(t)
 
 
+def _window_short(config: RunConfig, ts: Sequence[datetime]) -> bool:
+    """True when the curve does not span the configured window (the calendar's sessions count)."""
+    run = config.run
+    cal = calendar_of(config)
+    if isinstance(cal, AlwaysOpen):
+        first_ok = _midnight(run.start)
+        last_ok = _midnight(run.end) + _DAY - TIMEFRAME_DELTA[run.timeframe]
+        return ts[0] != first_ok or ts[-1] < last_ok
+    days = [run.start + timedelta(days=k) for k in range((run.end - run.start).days + 1)]
+    trading = [d for d in days if cal.is_trading_day(d)]
+    if not trading:
+        return True
+    if run.timeframe == "1d":
+        return daily_bar_day(cal, ts[0]) != trading[0] or daily_bar_day(cal, ts[-1]) < trading[-1]
+    delta = TIMEFRAME_DELTA[run.timeframe]
+    first_ok = cal.sessions(trading[0])[0][0]
+    o, c = cal.sessions(trading[-1])[-1]
+    last_ok = o + (-(-(c - o) // delta) - 1) * delta  # open of the session's last bar
+    return ts[0] != first_ok or ts[-1] < last_ok
+
+
 def _midnight(d: date) -> datetime:
     return datetime(d.year, d.month, d.day, tzinfo=UTC)
 
@@ -544,9 +566,7 @@ def _warnings(
             f"{_count(gaps)} funding event(s) missing from the data; funding costs are understated."
         )
     run = config.run
-    first_ok = _midnight(run.start)
-    last_ok = _midnight(run.end) + _DAY - TIMEFRAME_DELTA[run.timeframe]
-    if ts and (ts[0] != first_ok or ts[-1] < last_ok):
+    if ts and _window_short(config, ts):
         msgs.append(
             f"data covers {_short_stamp(ts[0])} → {_short_stamp(ts[-1])}, "
             f"not the configured window {run.start} → {run.end}."

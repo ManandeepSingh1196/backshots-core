@@ -208,7 +208,9 @@ half_days = { "2025-11-28" = ["09:30-13:00"] } # replaces that day's sessions
 
 `sessions` is required. A part must close after it opens (none may cross midnight) and the parts of a day must not overlap. A holiday wins over a half day. A bad timezone, time, date or weekday name, or an unknown key, is a `ConfigError`.
 
-With a calendar, every bar's open must lie inside a session and its close must not pass the session's close (DST is handled by the timezone), otherwise the run stops with a `DataError`. For `1d` bars the UTC date of the bar must be a trading day. Time between sessions, weekends and holidays are not counted as missing bars. Daily sampling takes the last bar of each trading day, with days read in `tz`.
+With a calendar, every intraday bar must open inside a session part (`[open, close)`). It may run past the part's close only as the part's last bar, so hourly data for `09:30-16:00` has a final 15:30 bar. Anything else stops the run with a `DataError`. A `1d` bar belongs to the trading day given by its UTC date when it is stamped exactly 00:00 UTC (date-only data), and otherwise by its date in `tz` (a local-midnight stamp). Time between sessions, weekends and holidays are not counted as missing bars, and the report's "data covers..." warning compares against the first and last session bars of the window. Daily sampling takes the last bar of each trading day, with days read in `tz`.
+
+A date may not be both a holiday and a half day. `weekdays` are saved in Monday-first order. A session part that starts inside a DST gap resolves to the time before the clock change.
 
 ## [research]
 

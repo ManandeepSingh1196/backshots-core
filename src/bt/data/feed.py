@@ -9,7 +9,7 @@ from typing import Protocol
 import numpy as np
 import polars as pl
 
-from bt.core.calendar import AlwaysOpen, Calendar
+from bt.core.calendar import AlwaysOpen, Calendar, daily_bar_day
 from bt.core.clock import ensure_utc
 from bt.core.errors import DataError, InvariantError, LookAheadError, TimezoneError
 from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
@@ -142,8 +142,9 @@ class ParquetFeed:
     Every symbol has at least one bar in the window but need not have one at every step: a step
     holds only the symbols with a bar at its ts, and history() of a symbol before its first
     bar holds only its warmup rows (normally none). With a calendar other than AlwaysOpen, every
-    kept bar (warmup included) must lie inside a session of a trading day, close included (a 1d
-    bar: its UTC date must be a trading day), else DataError at construction.
+    kept bar (warmup included) must open inside a session part [open, close) of a trading day (it
+    may run past the close only as the last bar of the part); a 1d bar's trading day is given by
+    bt.core.calendar.daily_bar_day. Anything else is a DataError at construction.
     """
 
     def __init__(
@@ -312,17 +313,16 @@ class ParquetFeed:
     ) -> None:
         if calendar is None or isinstance(calendar, AlwaysOpen):
             return
-        delta = TIMEFRAME_DELTA[timeframe]
         by_day: dict[date, list[tuple[datetime, datetime]]] = {}
         for ts in kept["ts"].to_list():
             ts = ensure_utc(ts, "kline ts")
             if timeframe == "1d":
-                ok = calendar.is_trading_day(ts.date())
+                ok = calendar.is_trading_day(daily_bar_day(calendar, ts))
             else:
                 day = ts.astimezone(calendar.tz).date()
                 if day not in by_day:
                     by_day[day] = calendar.sessions(day)
-                ok = any(o <= ts and ts + delta <= c for o, c in by_day[day])
+                ok = any(o <= ts < c for o, c in by_day[day])
             if not ok:
                 raise DataError(
                     f"{inst.symbol} bar at {ts.isoformat()} is outside the calendar's sessions"

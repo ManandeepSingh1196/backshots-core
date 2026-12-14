@@ -120,3 +120,63 @@ def test_no_calendar_is_always_open(tmp_path: Path) -> None:
     assert calendar_of(_cfg(False)) is ALWAYS_OPEN
     res = run_backtest(_cfg(False), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
     assert "market" not in (res.run_dir / "config.toml").read_text()
+
+
+def test_report_has_no_window_warning(tmp_path: Path) -> None:
+    _catalog(tmp_path / "data", TRADING)
+    res = run_backtest(_cfg(True), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
+    block = read_run(res.run_dir).report.split("Warnings\n")[1]
+    assert [ln for ln in block.splitlines() if "working tree was dirty" not in ln] == []
+
+
+def test_last_bar_of_a_session_may_run_past_the_close(tmp_path: Path) -> None:
+    _catalog(tmp_path / "data", TRADING)  # six bars a day, 10:00 .. 15:00 local
+    res = run_backtest(
+        _cfg(True, "10:00-15:30"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
+    )  # the 15:00 bar is the 30-minute stub of the session
+    assert res.metrics["n_bars"] == 9 * 6
+    assert "not the configured window" not in read_run(res.run_dir).report
+
+
+def _daily_catalog(root: Path, days: list[dt.date]) -> None:
+    cat = Catalog(root)
+    for i, (sym, p0) in enumerate(SYMBOLS.items()):
+        df = _bars(days, 90 + i, p0).filter(pl.col("ts").dt.hour() == 14)
+        df = df.with_columns(pl.col("ts").dt.truncate("1d"))
+        cat.write_klines("spot", "1d", sym, df, ("synthetic",), {}, INGESTED_AT)
+    cat.write_instruments(tuple(_inst(s) for s in SYMBOLS), INGESTED_AT)
+
+
+def _daily_cfg(end: str) -> RunConfig:
+    return load_config(
+        None,
+        [
+            "run.strategy=buy_hold",
+            "run.start=2025-06-30",
+            f"run.end={end}",
+            "run.timeframe=1d",
+            f"universe.symbols={list(SYMBOLS)!r}".replace("'", '"'),
+            "universe.kind=spot",
+            "costs.tax.model=none",
+            "market.calendar.tz=America/New_York",
+            'market.calendar.sessions=["09:30-16:00"]',
+            f'market.calendar.holidays=["{HOLIDAY}"]',
+        ],
+    )
+
+
+def test_daily_bars_on_trading_days_only(tmp_path: Path) -> None:
+    _daily_catalog(tmp_path / "data", TRADING)
+    res = run_backtest(
+        _daily_cfg("2025-07-11"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
+    )
+    assert res.metrics["missing_bars"] == 0.0
+    assert "not the configured window" not in read_run(res.run_dir).report
+
+
+def test_daily_bar_on_a_sunday_is_a_data_error(tmp_path: Path) -> None:
+    _daily_catalog(tmp_path / "data", sorted([*TRADING, dt.date(2025, 7, 6)]))
+    with pytest.raises(DataError, match="outside the calendar"):
+        run_backtest(
+            _daily_cfg("2025-07-11"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
+        )
