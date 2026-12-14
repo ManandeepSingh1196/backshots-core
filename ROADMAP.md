@@ -4,7 +4,7 @@ backshots backtests crypto today: spot and USDT perps, bars from 1m to 1d. The p
 
 The engine itself stays country-neutral. It learns how to apply a trading calendar, a fee schedule or a set of tax rules, but the rules of a particular exchange or country live in plugins outside this repo. [docs/multi-market.md](docs/multi-market.md) has the design. Read it before picking something up.
 
-Each item below will become an issue. Comment on the issue to claim it before you start, and see [CONTRIBUTING.md](CONTRIBUTING.md) for the rest.
+Each item below will become an issue. Comment on the issue to claim it before you start. Items marked **Done** are merged and ones marked **In progress** are taken. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rest.
 
 ## Phase 0: foundations
 
@@ -12,10 +12,10 @@ Everything later builds on this, so it comes first. None of it may change the re
 
 | # | Item | Needs |
 | --- | --- | --- |
-| 0.1 | Base currency: an optional `run.base_currency`. When it's set, every instrument's quote currency must match it. When it isn't, the run behaves exactly as today, including configs whose instruments quote in something other than USDT | — |
+| 0.1 | **Done** (#9). Base currency: an optional `run.base_currency`. When it's set, every instrument's quote currency must match it. When it isn't, the run behaves exactly as today, including configs whose instruments quote in something other than USDT | — |
 | 0.2 | Trading calendars: timezone, sessions, holidays, half days. Bars only exist inside sessions, and daily sampling uses trading days | — |
 | 0.3 | Annualisation from the calendar: periods per year from trading days and session length for each timeframe, and CAGR from the first and last timestamps | 0.2 |
-| 0.4 | A generic tax year: start date and timezone come from the tax rules instead of being fixed in code | — |
+| 0.4 | **Done** in 0.3.0 (`tax_year_start`, `tax_year_tz`). A generic tax year: start date and timezone come from the tax rules instead of being fixed in code | — |
 | 0.5 | Config layers with provenance: engine defaults, then a market pack, then a user profile, then the run config, then `--set`. The saved config records which layer set each value | — |
 | 0.6 | Market packs: loading a pack from an installed package or a local folder, plus `bt packs list / show / check` | 0.5 |
 | 0.7 | User profiles: loading and validating the personal settings file | 0.5 |

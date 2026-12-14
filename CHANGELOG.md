@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `run.base_currency` (optional). When it's set, every traded and signal instrument must quote in that currency, or the run stops with a config error naming the instrument. The BTC benchmark is left out if it quotes in another currency, and `bt gate` says why its BTC-relative check fails. Left unset, runs and run hashes are unchanged. Thanks to @mystic-06 (#9).
+
 ## 0.3.0
 
 Core is now country-neutral: the two tax models of 0.2 became two general models with the same maths, and the tax year is a setting. This is a deliberate breaking change. Tax results are numerically identical when you use the settings shown below.
