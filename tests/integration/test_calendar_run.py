@@ -66,7 +66,7 @@ def _catalog(root: Path, days: list[dt.date]) -> None:
     cat.write_instruments(tuple(_inst(s) for s in SYMBOLS), INGESTED_AT)
 
 
-def _cfg(calendar: bool) -> RunConfig:
+def _cfg(calendar: bool, session: str = "10:00-16:00") -> RunConfig:
     sets = [
         "run.strategy=ma_cross",
         f'run.strategies=["{EXAMPLES_SOURCE}"]',
@@ -83,7 +83,7 @@ def _cfg(calendar: bool) -> RunConfig:
     if calendar:
         sets += [
             "market.calendar.tz=America/New_York",
-            'market.calendar.sessions=["10:00-16:00"]',
+            f'market.calendar.sessions=["{session}"]',
             f'market.calendar.holidays=["{HOLIDAY}"]',
         ]
     return load_config(None, sets)
@@ -110,18 +110,7 @@ def test_bar_on_the_holiday_is_a_data_error(tmp_path: Path) -> None:
 
 def test_bar_outside_the_session_is_a_data_error(tmp_path: Path) -> None:
     _catalog(tmp_path / "data", TRADING)
-    cfg = _cfg(True)
-    shifted = cfg.model_copy(
-        update={
-            "market": cfg.market.model_copy(
-                update={
-                    "calendar": cfg.market.calendar.model_copy(
-                        update={"sessions": ("10:00-15:00",)}
-                    )  # pyright: ignore[reportOptionalMemberAccess]
-                }
-            )
-        }
-    )  # the 15:00-16:00 bar now runs past the close
+    shifted = _cfg(True, "10:00-15:00")  # the 15:00-16:00 bar now runs past the close
     with pytest.raises(DataError, match="outside the calendar"):
         run_backtest(shifted, data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
 

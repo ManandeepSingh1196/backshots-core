@@ -4,16 +4,28 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from bt.core.errors import ConfigError
-from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 
 _DAY: Final = timedelta(days=1)
 _YEAR_DAYS: Final = 365.2425  # Gregorian mean year
 _SEARCH_DAYS: Final = 3660  # next_trading_day gives up after ten years without a session
 _UTC: Final = ZoneInfo("UTC")
+
+# bt.core may not import bt.data, so these mirror bt.data.validate.Timeframe and TIMEFRAME_DELTA
+# (a test keeps them equal).
+Timeframe = Literal["1d", "4h", "1h", "30m", "15m", "5m", "1m"]
+TIMEFRAME_DELTA: Final[Mapping[Timeframe, timedelta]] = {
+    "1d": _DAY,
+    "4h": timedelta(hours=4),
+    "1h": timedelta(hours=1),
+    "30m": timedelta(minutes=30),
+    "15m": timedelta(minutes=15),
+    "5m": timedelta(minutes=5),
+    "1m": timedelta(minutes=1),
+}
 
 
 class Calendar(Protocol):

@@ -1,6 +1,7 @@
 """Trading calendars (T110): sessions, DST, holidays, periods a year, config section."""
 
 import datetime as dt
+from typing import get_args
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -144,3 +145,11 @@ def test_config_section_requires_tz_and_sessions() -> None:
     assert CalendarSection(tz="UTC", sessions=("00:00-23:59",)).weekdays == (
         "mon", "tue", "wed", "thu", "fri",
     )  # fmt: skip
+
+
+def test_calendar_timeframes_mirror_the_data_layer() -> None:
+    from bt.core import calendar as c
+    from bt.data import validate as v
+
+    assert dict(c.TIMEFRAME_DELTA) == dict(v.TIMEFRAME_DELTA)
+    assert get_args(c.Timeframe) == get_args(v.Timeframe)
