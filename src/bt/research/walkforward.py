@@ -35,7 +35,7 @@ from bt.research.splits import (
     walk_forward_folds,
 )
 from bt.research.store import write_research
-from bt.runs.config import RunConfig, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, calendar_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import canonical_json, data_fingerprint
 
 SELECTION_METRIC: Final = "sharpe_after_tax"
@@ -204,8 +204,9 @@ def run_walkforward(
     ts, pre = stitch_curves([(t.ts, t.equity_pre_tax) for t in tests])
     _, post = stitch_curves([(t.ts, t.equity_after_tax) for t in tests])
     tf = base.run.timeframe
-    stats_pre = curve_stats(ts, pre, tf)
-    stats_post = curve_stats(ts, post, tf)
+    cal = calendar_of(base)
+    stats_pre = curve_stats(ts, pre, tf, cal)
+    stats_post = curve_stats(ts, post, tf, cal)
 
     span = _in_window(base, folds[0].test_start, folds[-1].test_end)
     bcurve = benchmark_curve(span, data_dir=data_dir, access=access)
@@ -213,7 +214,7 @@ def run_walkforward(
     if bcurve is None:
         bench_stats = dict.fromkeys(BENCHMARK_KEYS, math.nan)
     else:
-        bench_stats = benchmark_metrics(ts, post, bcurve[0], bcurve[1], tf)
+        bench_stats = benchmark_metrics(ts, post, bcurve[0], bcurve[1], tf, cal)
 
     sims = [*train, *tests]
     draft = WalkForwardResult(

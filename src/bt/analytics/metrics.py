@@ -11,6 +11,7 @@ from itertools import pairwise
 from typing import Final
 from zoneinfo import ZoneInfo
 
+from bt.core.calendar import ALWAYS_OPEN, Calendar
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.margin import split_close
@@ -112,15 +113,17 @@ def _validate(
     return stamps, values
 
 
-def daily_points(ts: Sequence[datetime], timeframe: Timeframe) -> list[int]:
-    """Row indices of the daily sample: row 0 plus the last row of each UTC closing day.
+def daily_points(
+    ts: Sequence[datetime], timeframe: Timeframe, calendar: Calendar = ALWAYS_OPEN
+) -> list[int]:
+    """Row indices of the daily sample: row 0 plus the last row of each closing trading day.
 
-    A bar's day is the UTC date of its close (ts + delta - 1 microsecond). On 1d bars every
-    index is kept."""
+    A bar's day is the date, in the calendar's timezone, of its close (ts + delta - 1
+    microsecond); for AlwaysOpen that is the UTC date. On 1d bars every index is kept."""
     delta = TIMEFRAME_DELTA[timeframe]
     last: dict[date, int] = {}
     for i, t in enumerate(_utc_stamps(ts, "daily_points ts")):
-        last[(t + delta - _MICROSECOND).date()] = i
+        last[(t + delta - _MICROSECOND).astimezone(calendar.tz).date()] = i
     return sorted({0, *last.values()}) if len(ts) else []
 
 
@@ -162,7 +165,10 @@ def _max_dd_days(stamps: Sequence[datetime], e: Sequence[float]) -> float:
 
 
 def curve_stats(
-    ts: Sequence[datetime], equity: Sequence[float], timeframe: Timeframe
+    ts: Sequence[datetime],
+    equity: Sequence[float],
+    timeframe: Timeframe,
+    calendar: Calendar = ALWAYS_OPEN,
 ) -> CurveStats:
     """Compute CurveStats for one curve; raises InvariantError on malformed input."""
     stamps, e = _validate(ts, equity)
@@ -176,7 +182,7 @@ def curve_stats(
     else:
         cagr = (e[-1] / e[0]) ** (1.0 / years) - 1.0
 
-    r = _returns([e[i] for i in daily_points(stamps, timeframe)])
+    r = _returns([e[i] for i in daily_points(stamps, timeframe, calendar)])
     vol = sharpe = sortino = _NAN
     if len(r) >= 2:
         sd = _std(r)
@@ -401,6 +407,7 @@ def compute_metrics(
     *,
     pre_tax: EngineResult | None = None,
     ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
+    calendar: Calendar = ALWAYS_OPEN,
 ) -> dict[str, float]:
     """Return every metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
@@ -410,7 +417,7 @@ def compute_metrics(
     m: dict[str, float] = {}
 
     for sfx, curve in (("pre_tax", pre), ("after_tax", after)):
-        st = curve_stats(ts, curve, timeframe)
+        st = curve_stats(ts, curve, timeframe, calendar)
         for fld in fields(st):
             m[f"{fld.name}_{sfx}"] = float(getattr(st, fld.name))
         m[f"final_equity_usdt_{sfx}"] = float(curve[-1])

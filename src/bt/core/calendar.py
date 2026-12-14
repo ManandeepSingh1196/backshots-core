@@ -1,0 +1,148 @@
+"""Trading calendars: which days trade, when the sessions are, and how many periods a year."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
+from typing import Final, Protocol
+from zoneinfo import ZoneInfo
+
+from bt.core.errors import ConfigError
+from bt.data.validate import TIMEFRAME_DELTA, Timeframe
+
+_DAY: Final = timedelta(days=1)
+_YEAR_DAYS: Final = 365.2425  # Gregorian mean year
+_SEARCH_DAYS: Final = 3660  # next_trading_day gives up after ten years without a session
+_UTC: Final = ZoneInfo("UTC")
+
+
+class Calendar(Protocol):
+    """Which days trade and when. Sessions are UTC, half-open [open, close), sorted."""
+
+    @property
+    def tz(self) -> ZoneInfo: ...
+
+    def is_trading_day(self, d: date) -> bool: ...
+
+    def sessions(self, d: date) -> list[tuple[datetime, datetime]]:
+        """The sessions of local date `d`, as UTC instants; [] on a non-trading day."""
+        ...
+
+    def next_trading_day(self, d: date) -> date:
+        """The first trading day strictly after `d`."""
+        ...
+
+    def periods_per_year(self, timeframe: Timeframe) -> float: ...
+
+
+@dataclass(frozen=True)
+class AlwaysOpen:
+    """The 24/7 calendar every run without `market.calendar` uses.
+
+    Invariants: tz is UTC; every day trades; the one session of a day is 00:00-24:00 UTC;
+    periods_per_year is 365 * bars per day (1d -> 365, 1h -> 8760)."""
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return _UTC
+
+    def is_trading_day(self, d: date) -> bool:
+        return True
+
+    def sessions(self, d: date) -> list[tuple[datetime, datetime]]:
+        start = datetime(d.year, d.month, d.day, tzinfo=UTC)
+        return [(start, start + _DAY)]
+
+    def next_trading_day(self, d: date) -> date:
+        return d + _DAY
+
+    def periods_per_year(self, timeframe: Timeframe) -> float:
+        return 365.0 * (_DAY // TIMEFRAME_DELTA[timeframe])
+
+
+Parts = tuple[tuple[time, time], ...]
+
+
+def _check_parts(parts: Parts, where: str) -> None:
+    for o, c in parts:
+        if c <= o:
+            raise ConfigError(f"{where}: close {c} must be after open {o} (no midnight crossing)")
+    ordered = sorted(parts)
+    for (_, c1), (o2, _) in pairwise(ordered):
+        if o2 < c1:
+            raise ConfigError(f"{where}: session parts overlap")
+
+
+@dataclass(frozen=True)
+class SessionCalendar:
+    """Weekly sessions in a timezone, minus holidays, with half days.
+
+    Invariants: every part has close > open (none crosses midnight) and the parts of a day do
+    not overlap (else ConfigError at construction); weekday 0 is Monday. A day's sessions are
+    [] on a holiday (a holiday wins over a half day), else the half day's parts, else the weekly
+    parts of its weekday; a half day on a weekday without weekly sessions is a trading day.
+    Local times are converted to UTC with the tz's rules, so DST is respected.
+
+    periods_per_year(tf): trading days a year x whole bars per average trading day.
+    Trading days a year = weekdays with sessions x 365.2425 / 7, minus the holidays that fall on
+    a weekday with sessions, per distinct year the holidays span (at least 1). Bars per day =
+    the mean over the weekly weekdays of the sum, over a day's parts, of whole bars of `tf` in
+    the part (a bar must fit inside its part); for 1d it is 1. Half days are ignored.
+    """
+
+    tz: ZoneInfo
+    weekly: Mapping[int, Parts]
+    holidays: frozenset[date]
+    half_days: Mapping[date, Parts]
+
+    def __post_init__(self) -> None:
+        for wd, parts in self.weekly.items():
+            if not 0 <= wd <= 6:
+                raise ConfigError(f"weekday must be 0-6, got {wd}")
+            _check_parts(parts, f"weekday {wd}")
+        for d, parts in self.half_days.items():
+            _check_parts(parts, f"half day {d}")
+
+    def _parts(self, d: date) -> Parts:
+        if d in self.holidays:
+            return ()
+        if d in self.half_days:
+            return self.half_days[d]
+        return self.weekly.get(d.weekday(), ())
+
+    def is_trading_day(self, d: date) -> bool:
+        return bool(self._parts(d))
+
+    def sessions(self, d: date) -> list[tuple[datetime, datetime]]:
+        def utc(t: time) -> datetime:
+            return datetime.combine(d, t, tzinfo=self.tz).astimezone(UTC)
+
+        return sorted((utc(o), utc(c)) for o, c in self._parts(d))
+
+    def next_trading_day(self, d: date) -> date:
+        for k in range(1, _SEARCH_DAYS + 1):
+            if self.is_trading_day(d + k * _DAY):
+                return d + k * _DAY
+        raise ConfigError(f"no trading day within {_SEARCH_DAYS} days after {d}")
+
+    def periods_per_year(self, timeframe: Timeframe) -> float:
+        days = [wd for wd, parts in self.weekly.items() if parts]
+        if not days:
+            return 0.0
+        years = len({h.year for h in self.holidays}) or 1
+        lost = sum(1 for h in self.holidays if self.weekly.get(h.weekday())) / years
+        trading_days = len(days) * _YEAR_DAYS / 7 - lost
+        if timeframe == "1d":
+            return trading_days
+        delta = TIMEFRAME_DELTA[timeframe]
+        d0 = date(2000, 1, 1)
+
+        def bars(parts: Parts) -> int:
+            return sum(
+                (datetime.combine(d0, c) - datetime.combine(d0, o)) // delta for o, c in parts
+            )
+
+        return trading_days * sum(bars(self.weekly[wd]) for wd in days) / len(days)
+
+
+ALWAYS_OPEN: Final = AlwaysOpen()

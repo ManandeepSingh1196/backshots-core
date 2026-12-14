@@ -2,13 +2,14 @@
 
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from typing import Protocol
 
 import numpy as np
 import polars as pl
 
+from bt.core.calendar import AlwaysOpen, Calendar
 from bt.core.clock import ensure_utc
 from bt.core.errors import DataError, InvariantError, LookAheadError, TimezoneError
 from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
@@ -140,7 +141,9 @@ class ParquetFeed:
     LookAheadError until steps() has been fully consumed; the step sequence is deterministic.
     Every symbol has at least one bar in the window but need not have one at every step: a step
     holds only the symbols with a bar at its ts, and history() of a symbol before its first
-    bar holds only its warmup rows (normally none).
+    bar holds only its warmup rows (normally none). With a calendar other than AlwaysOpen, every
+    kept bar (warmup included) must lie inside a session of a trading day, close included (a 1d
+    bar: its UTC date must be a trading day), else DataError at construction.
     """
 
     def __init__(
@@ -152,6 +155,7 @@ class ParquetFeed:
         end: datetime,
         warmup_bars: int = 0,
         signals: Sequence[Instrument] = (),
+        calendar: Calendar | None = None,
     ) -> None:
         start = ensure_utc(start, "start")
         end = ensure_utc(end, "end")
@@ -191,6 +195,7 @@ class ParquetFeed:
                 warmup_bars=warmup_bars,
             )
             kept, n_warm[inst.symbol] = self._load_bars(inst, df, start, end, warmup_bars)
+            self._check_sessions(inst, kept, timeframe, calendar)
             del df
             self._series[inst.symbol] = _Series(kept)
             del kept
@@ -208,6 +213,7 @@ class ParquetFeed:
                 warmup_bars=warmup_bars,
             )
             kept, _ = self._load_bars(inst, df, start, end, warmup_bars)
+            self._check_sessions(inst, kept, timeframe, calendar)
             del df
             self._series[inst.symbol] = _Series(kept)
             del kept
@@ -299,6 +305,28 @@ class ParquetFeed:
             # gains or changes a rule, update the mask too.
             raise DataError(f"bad bar for {inst.symbol} at {ts.isoformat()}")
         return kept, lo - first
+
+    @staticmethod
+    def _check_sessions(
+        inst: Instrument, kept: pl.DataFrame, timeframe: Timeframe, calendar: Calendar | None
+    ) -> None:
+        if calendar is None or isinstance(calendar, AlwaysOpen):
+            return
+        delta = TIMEFRAME_DELTA[timeframe]
+        by_day: dict[date, list[tuple[datetime, datetime]]] = {}
+        for ts in kept["ts"].to_list():
+            ts = ensure_utc(ts, "kline ts")
+            if timeframe == "1d":
+                ok = calendar.is_trading_day(ts.date())
+            else:
+                day = ts.astimezone(calendar.tz).date()
+                if day not in by_day:
+                    by_day[day] = calendar.sessions(day)
+                ok = any(o <= ts and ts + delta <= c for o, c in by_day[day])
+            if not ok:
+                raise DataError(
+                    f"{inst.symbol} bar at {ts.isoformat()} is outside the calendar's sessions"
+                )
 
     @staticmethod
     def _load_funding(

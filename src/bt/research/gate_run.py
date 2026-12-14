@@ -12,6 +12,7 @@ from pydantic import JsonValue
 
 from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics
 from bt.analytics.metrics import PERIODS_PER_YEAR, daily_points
+from bt.core.calendar import ALWAYS_OPEN, Calendar
 from bt.core.errors import ConfigError, ResearchError
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.validate import Timeframe
@@ -67,7 +68,7 @@ from bt.research.walkforward import (
     _in_window,  # pyright: ignore[reportPrivateUsage]
     run_walkforward,
 )
-from bt.runs.config import RunConfig, regimes_of, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, calendar_of, regimes_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import canonical_json
 
 _KIND = "gate"
@@ -132,9 +133,11 @@ def _score(r: SimResult, key: str) -> float:
     return float(r.metrics.get(key, math.nan))
 
 
-def _daily_returns(ts: Sequence[datetime], equity: Sequence[float], tf: Timeframe) -> list[float]:
+def _daily_returns(
+    ts: Sequence[datetime], equity: Sequence[float], tf: Timeframe, cal: Calendar = ALWAYS_OPEN
+) -> list[float]:
     """Simple returns between the daily points of the curve (one per UTC closing day)."""
-    daily = [equity[i] for i in daily_points(ts, tf)]
+    daily = [equity[i] for i in daily_points(ts, tf, cal)]
     return [b / a - 1.0 if a > 0.0 else 0.0 for a, b in itertools.pairwise(daily)]
 
 
@@ -240,6 +243,7 @@ def run_gate(
     check_slice_coverage(config, access, data_dir)
     started_at = _utcnow()
     tf = base.run.timeframe
+    cal = calendar_of(base)
 
     # step 4: walk-forward, the selection check
     wf = run_walkforward(
@@ -290,8 +294,8 @@ def run_gate(
                     f"run.base_currency {span.run.base_currency!r}"
                 )
     else:
-        bm_pre = benchmark_metrics(fixed.ts, fixed.equity_pre_tax, bcurve[0], bcurve[1], tf)
-        bm_post = benchmark_metrics(fixed.ts, fixed.equity_after_tax, bcurve[0], bcurve[1], tf)
+        bm_pre = benchmark_metrics(fixed.ts, fixed.equity_pre_tax, bcurve[0], bcurve[1], tf, cal)
+        bm_post = benchmark_metrics(fixed.ts, fixed.equity_after_tax, bcurve[0], bcurve[1], tf, cal)
         btc_sharpe = bm_post["benchmark_sharpe"]
         corr_pre, corr_post = bm_pre["benchmark_correlation"], bm_post["benchmark_correlation"]
 
@@ -307,7 +311,7 @@ def run_gate(
     # step 8: deflated Sharpe of the fixed config, after-tax
     n_trials = prior_trials + grid.size
     dsr = deflated_sharpe(
-        _daily_returns(fixed.ts, fixed.equity_after_tax, tf),
+        _daily_returns(fixed.ts, fixed.equity_after_tax, tf, cal),
         post_scores,
         n_trials,
         PERIODS_PER_YEAR["1d"],

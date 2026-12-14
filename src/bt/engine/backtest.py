@@ -38,7 +38,7 @@ from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import Splits, check_window
-from bt.runs.config import RunConfig, RunSection, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, RunSection, calendar_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import (
     DataFingerprint,
     canonical_json,
@@ -392,6 +392,7 @@ def run_backtest(
             [i for i in insts if i.kind == InstrumentKind.PERP], cfg.engine.perp_leverage
         )
     market, tf = universe_symbols(cfg)[0][0], cfg.run.timeframe
+    cal = calendar_of(cfg)
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
@@ -427,7 +428,9 @@ def run_backtest(
 
     def one_pass(p: _TaxParts | None) -> EngineResult:
         # Fresh strategy and feed per pass: both are stateful.
-        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals)
+        feed = ParquetFeed(
+            catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals, calendar=cal
+        )
         out = _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
         oi_notes[:] = [_open_interest_notes(feed)]
         return out
@@ -437,7 +440,13 @@ def run_backtest(
     result = one_pass(parts)
 
     metrics = compute_metrics(
-        result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+        result,
+        tf,
+        initial,
+        cfg.run.report_fx,
+        pre_tax=pre_tax,
+        ramp=_ramp_fractions(cfg),
+        calendar=cal,
     )
     metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
@@ -461,6 +470,7 @@ def run_backtest(
                         bars["ts"].to_list(),
                         curve,
                         tf,
+                        cal,
                     )
                 )
             except InvariantError as exc:

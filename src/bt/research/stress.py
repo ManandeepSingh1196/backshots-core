@@ -33,7 +33,7 @@ from bt.research.simulate import (
 )
 from bt.research.splits import ResearchAccess, Splits, check_research_access
 from bt.research.store import write_research
-from bt.runs.config import RunConfig, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, calendar_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import data_fingerprint
 
 _KIND = "stress"
@@ -210,6 +210,7 @@ def run_stress(
 
 def _stitched(scenario: str, runs: Sequence[SimResult], config: RunConfig) -> StressedCurve:
     tf = config.run.timeframe
+    cal = calendar_of(config)
     ts, pre = stitch_curves([(r.ts, r.equity_pre_tax) for r in runs])
     ts_a, post = stitch_curves([(r.ts, r.equity_after_tax) for r in runs])
     if ts != ts_a:
@@ -220,8 +221,8 @@ def _stitched(scenario: str, runs: Sequence[SimResult], config: RunConfig) -> St
         ts=tuple(ts),
         equity_pre_tax=tuple(pre),
         equity_after_tax=tuple(post),
-        stats_pre_tax=curve_stats(ts, pre, tf),
-        stats_after_tax=curve_stats(ts, post, tf),
+        stats_pre_tax=curve_stats(ts, pre, tf, cal),
+        stats_after_tax=curve_stats(ts, post, tf, cal),
         costs=costs,
         n_runs=len(runs),
         n_liquidated=sum(r.liquidated for r in runs),

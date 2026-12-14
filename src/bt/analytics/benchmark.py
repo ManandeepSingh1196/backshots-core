@@ -11,6 +11,7 @@ from bt.analytics.metrics import (
     curve_stats,
     daily_points,
 )
+from bt.core.calendar import ALWAYS_OPEN, Calendar
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.rounding import floor_to_step
 from bt.core.types import Instrument
@@ -93,13 +94,14 @@ def benchmark_metrics(
     bench_ts: Sequence[datetime],
     bench_equity: Sequence[float],
     timeframe: Timeframe,
+    calendar: Calendar = ALWAYS_OPEN,
 ) -> dict[str, float]:
     """Return exactly BENCHMARK_KEYS as floats; correlation uses daily points of the shared ts."""
     if len(run_ts) != len(run_equity):
         raise InvariantError(
             f"run ts and equity lengths differ: {len(run_ts)} vs {len(run_equity)}"
         )
-    stats = curve_stats(bench_ts, bench_equity, timeframe)
+    stats = curve_stats(bench_ts, bench_equity, timeframe, calendar)
     try:
         run_stamps = _utc_stamps(run_ts, "benchmark run ts")
         bench_stamps = _utc_stamps(bench_ts, "benchmark ts")
@@ -108,7 +110,7 @@ def benchmark_metrics(
     run_by_ts = {t: float(e) for t, e in zip(run_stamps, run_equity, strict=True)}
     bench_by_ts = {t: float(e) for t, e in zip(bench_stamps, bench_equity, strict=True)}
     shared = sorted(run_by_ts.keys() & bench_by_ts.keys())
-    keep = daily_points(shared, timeframe)
+    keep = daily_points(shared, timeframe, calendar)
     corr = _correlation(
         [run_by_ts[shared[i]] for i in keep], [bench_by_ts[shared[i]] for i in keep]
     )
