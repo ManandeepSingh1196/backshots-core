@@ -193,6 +193,23 @@ Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
 source = "binance"             # which source in the data folder; can be left out if there's only one
 ```
 
+## [market.calendar]
+
+Optional. Leave it out and a run trades 24/7 on UTC days, as before (and the section is not saved to the run's config or hashed).
+
+```toml
+[market.calendar]
+tz = "America/New_York"                        # IANA name
+sessions = ["09:30-16:00"]                     # local times; several parts a day are allowed
+weekdays = ["mon", "tue", "wed", "thu", "fri"] # the default
+holidays = ["2025-01-01", "2025-07-04"]
+half_days = { "2025-11-28" = ["09:30-13:00"] } # replaces that day's sessions
+```
+
+`sessions` is required. A part must close after it opens (none may cross midnight) and the parts of a day must not overlap. A holiday wins over a half day. A bad timezone, time, date or weekday name, or an unknown key, is a `ConfigError`.
+
+With a calendar, every bar's open must lie inside a session and its close must not pass the session's close (DST is handled by the timezone), otherwise the run stops with a `DataError`. For `1d` bars the UTC date of the bar must be a trading day. Time between sessions, weekends and holidays are not counted as missing bars. Daily sampling takes the last bar of each trading day, with days read in `tz`.
+
 ## [research]
 
 These settings are used by `sweep`, `walkforward`, `stress` and `gate`.
