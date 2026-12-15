@@ -1,0 +1,192 @@
+"""Market packs: loading, layers, ids, `bt packs` (ticket T113)."""
+
+import importlib.metadata
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from bt.cli.main import app
+from bt.core.errors import ConfigError
+from bt.runs.config import config_to_toml, load_config, load_config_layers, load_run_layers
+from bt.runs.packs import check_pack, find_pack, installed_packs, load_pack
+
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "packs" / "example"
+BASE = ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"]
+runner = CliRunner()
+
+
+def _copy(tmp_path: Path, name: str = "p") -> Path:
+    dst = tmp_path / name
+    shutil.copytree(FIXTURE, dst)
+    return dst
+
+
+class _EP:
+    def __init__(self, name: str, module: str) -> None:
+        self.name, self.value, self._module = name, module, module
+
+    def load(self) -> object:
+        import importlib
+
+        return importlib.import_module(self._module)
+
+
+@pytest.fixture
+def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pkg = tmp_path / "site" / "fakepack"
+    shutil.copytree(FIXTURE, pkg)
+    (pkg / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda **_: [_EP("example", "fakepack")],
+    )
+    sys.modules.pop("fakepack", None)
+
+
+def test_local_pack_layers_and_sources() -> None:
+    cfg, src = load_config_layers(None, [*BASE, f"market.pack={FIXTURE}"])
+    assert cfg.run.base_currency == "USD"
+    assert cfg.market.calendar is not None
+    assert cfg.market.calendar.tz == "America/New_York"
+    assert cfg.market.pack is None
+    assert cfg.market.pack_id is not None
+    assert src["run.base_currency"] == "pack"
+    assert src["market.calendar.tz"] == "pack"
+    assert src["market.pack_id"] == "set"
+    cfg2, src2 = load_config_layers(
+        None, [*BASE, f"market.pack={FIXTURE}", "run.base_currency=EUR"]
+    )
+    assert cfg2.run.base_currency == "EUR"
+    assert src2["run.base_currency"] == "set"
+
+
+def test_pack_named_in_config_file(tmp_path: Path) -> None:
+    f = tmp_path / "c.toml"
+    f.write_text(f'[market]\npack = "{FIXTURE}"\n[run]\nbase_currency = "EUR"\n')
+    cfg, src, pack = load_run_layers(f, BASE[:1] + BASE[1:])
+    assert pack is not None
+    assert pack.name == "example"
+    assert (src["run.base_currency"], src["market.pack_id"], src["market.calendar.tz"]) == (
+        "config",
+        "config",
+        "pack",
+    )
+    assert cfg.run.base_currency == "EUR"
+
+
+def test_installed_pack_by_name(installed: None) -> None:
+    assert [n for n, _ in installed_packs()] == ["example"]
+    assert load_pack("example").version == "1.2.0"
+    assert find_pack("example").name == "fakepack"
+    cfg = load_config(None, [*BASE, "market.pack=example"])
+    assert cfg.market.pack_id is not None
+    assert cfg.market.pack_id.startswith("example 1.2.0 sha256:")
+    with pytest.raises(ConfigError, match="nosuch"):
+        load_pack("nosuch")
+
+
+def test_unknown_name_without_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [])
+    with pytest.raises(ConfigError, match="nosuch"):
+        load_config(None, [*BASE, "market.pack=nosuch"])
+
+
+def test_pack_id_is_saved_hashed_and_reloadable(tmp_path: Path) -> None:
+    pack = _copy(tmp_path)
+    cfg = load_config(None, [*BASE, f"market.pack={pack}"])
+    toml = config_to_toml(cfg)
+    assert f"pack_id = {cfg.market.pack_id!r}".replace("'", '"') in toml
+    assert str(pack) not in toml
+    saved = tmp_path / "config.toml"
+    saved.write_text(toml)
+    again = load_config(saved)  # no pack needed
+    assert again == cfg
+    assert again.model_dump_json() == cfg.model_dump_json()
+    (pack / "SOURCES.md").write_bytes((pack / "SOURCES.md").read_bytes() + b"x")
+    changed = load_config(None, [*BASE, f"market.pack={pack}"])
+    assert changed.market.pack_id != cfg.market.pack_id
+    assert changed.model_dump_json() != cfg.model_dump_json()
+
+
+def test_no_pack_dump_unchanged() -> None:
+    cfg = load_config(
+        None, [*BASE, 'market.calendar.tz="UTC"', 'market.calendar.sessions=["00:00-23:59"]']
+    )
+    assert set(cfg.model_dump(mode="json")["market"]) == {"calendar"}
+    assert "market" not in load_config(None, BASE).model_dump(mode="json")
+
+
+def test_pack_may_not_set_market_pack(tmp_path: Path) -> None:
+    pack = _copy(tmp_path)
+    (pack / "calendar.toml").write_text('pack = "x"\ntz = "UTC"\nsessions = ["00:00-23:59"]\n')
+    with pytest.raises(ConfigError, match=r"market\.pack"):
+        load_pack(str(pack))
+    for bad in ("market.pack=3", "market.pack=true"):
+        with pytest.raises(ConfigError, match=r"market\.pack"):
+            load_config(None, [*BASE, bad])
+
+
+def test_check_ok_and_broken(tmp_path: Path) -> None:
+    assert check_pack(FIXTURE) == []
+    p = _copy(tmp_path, "a")
+    (p / "SOURCES.md").unlink()
+    assert check_pack(p) == ["SOURCES.md is missing"]
+    p = _copy(tmp_path, "b")
+    (p / "pack.toml").write_text((p / "pack.toml").read_text().replace("1.2.0", "1.2"))
+    assert any("semver" in x for x in check_pack(p))
+    p = _copy(tmp_path, "c")
+    (p / "pack.toml").write_text((p / "pack.toml").read_text() + "color = 1\n")
+    assert any("unknown key" in x and "color" in x for x in check_pack(p))
+    p = _copy(tmp_path, "d")
+    (p / "calendar.toml").write_text('tz = "Nowhere/Land"\nsessions = ["09:30-16:00"]\n')
+    assert any("calendar.toml" in x and "Nowhere" in x for x in check_pack(p))
+    p = _copy(tmp_path, "e")
+    (p / "pack.toml").write_text(
+        (p / "pack.toml").read_text().replace("2025-01-31", '"2025-01-31"')
+    )
+    assert any("last_reviewed" in x for x in check_pack(p))
+
+
+def test_cli_check_list_show(tmp_path: Path, installed: None) -> None:
+    res = runner.invoke(app, ["packs", "check", str(FIXTURE)])
+    assert res.exit_code == 0
+    assert res.output.strip() == "ok"
+    assert runner.invoke(app, ["packs", "check"]).output.strip() == "ok"  # all installed
+    broken = _copy(tmp_path)
+    (broken / "SOURCES.md").unlink()
+    (broken / "calendar.toml").write_text('tz = "Nowhere/Land"\nsessions = ["09:30-16:00"]\n')
+    res = runner.invoke(app, ["packs", "check", str(broken)])
+    assert res.exit_code == 1
+    assert "SOURCES.md is missing" in res.output
+    assert "Nowhere" in res.output
+    res = runner.invoke(app, ["packs", "list"])
+    assert res.exit_code == 0
+    assert res.output.split()[:2] == ["example", "1.2.0"]
+    res = runner.invoke(app, ["packs", "show", "example"])
+    assert res.exit_code == 0
+    for line in (
+        "name: example",
+        "version: 1.2.0",
+        "base_currency: USD",
+        "files: SOURCES.md, calendar.toml, pack.toml".replace(
+            "SOURCES.md, calendar.toml, pack.toml", "SOURCES.md, calendar.toml, pack.toml"
+        ),
+        "[market.calendar]",
+        'tz = "America/New_York"',
+        'sessions = ["09:30-16:00"]',
+        "holidays = [2025-07-04]",
+    ):
+        assert line in res.output
+    assert runner.invoke(app, ["packs", "show", "nosuch"]).exit_code == 2
+
+
+def test_list_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [])
+    res = runner.invoke(app, ["packs", "list"])
+    assert res.exit_code == 0
+    assert "no packs installed" in res.output
