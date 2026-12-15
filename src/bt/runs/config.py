@@ -19,6 +19,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -684,20 +685,23 @@ class CalendarSection(BaseModel):
 
 class MarketSection(BaseModel):
     """Market description. Invariants: frozen; `calendar` None means 24/7 UTC days (AlwaysOpen);
-    `pack` is the ref a config names and is never saved; `pack_id` is set by loading a pack,
-    saved and hashed, and is what a saved config keeps instead of the ref."""
+    `pack` and `profile` are refs a config names and are never saved; `pack_id` is set by loading
+    a pack, saved and hashed, and is what a saved config keeps instead of the ref."""
 
     model_config = _MODEL
 
     calendar: CalendarSection | None = None
     pack: str | None = Field(default=None, exclude=True)
     pack_id: str | None = None
+    profile: str | None = Field(default=None, exclude=True)
 
-    @field_validator("pack")
+    @field_validator("pack", "profile")
     @classmethod
-    def _pack_is_loaded(cls, v: str | None) -> str | None:
+    def _ref_is_loaded(cls, v: str | None, info: ValidationInfo) -> str | None:
         if v is not None:
-            raise ConfigError("market.pack must be loaded by load_config_layers before validation")
+            raise ConfigError(
+                f"market.{info.field_name} must be loaded by load_config_layers before validation"
+            )
         return v
 
     @model_serializer(mode="wrap")
@@ -941,22 +945,22 @@ def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[
     return out
 
 
-def _named_pack(
-    file_raw: Mapping[str, object], overrides: Sequence[str]
+def _named_ref(
+    file_raw: Mapping[str, object], overrides: Sequence[str], key: str
 ) -> tuple[str, Layer] | None:
-    """The `market.pack` ref the file and overrides name (the last one wins) and who named it."""
+    """The `market.<key>` ref the file and overrides name (the last one wins) and who named it."""
     probe = cast("dict[str, object]", _plain(file_raw))
     for o in overrides:
         keys, value = parse_override(o)
         _apply(probe, keys, value)
     market = probe.get("market")
-    if not isinstance(market, dict) or "pack" not in market:
+    if not isinstance(market, dict) or key not in market:
         return None
-    ref = cast("dict[str, object]", market)["pack"]
+    ref = cast("dict[str, object]", market)[key]
     if not isinstance(ref, str) or not ref:
-        raise ConfigError("market.pack must be a non-empty string")
+        raise ConfigError(f"market.{key} must be a non-empty string")
     by_set = any(
-        keys == ("market",) or keys[:2] == ("market", "pack")
+        keys == ("market",) or keys[:2] == ("market", key)
         for keys in (parse_override(o)[0] for o in overrides)
     )
     return ref, "set" if by_set else "config"
@@ -981,7 +985,8 @@ def _load_layers(
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
     loaded: Pack | None = None
-    named = _named_pack(file_raw, overrides)
+    named = _named_ref(file_raw, overrides, "pack")
+    named_profile = _named_ref(file_raw, overrides, "profile")
     if pack is not None and named is not None:
         raise ConfigError("pass either a pack= layer or a market.pack ref, not both")
     if named is not None:
@@ -989,6 +994,12 @@ def _load_layers(
 
         loaded = load_pack(named[0])
         pack = loaded.layer
+    if profile is not None and named_profile is not None:
+        raise ConfigError("pass either a profile= layer or a market.profile ref, not both")
+    if named_profile is not None:
+        from bt.runs.profile import load_profile  # profile is a sibling of this module
+
+        profile = load_profile(Path(named_profile[0]).expanduser())
     raw: dict[str, object] = {}
     touched: list[tuple[Layer, set[str]]] = []
     for layer, table in (("pack", pack), ("profile", profile), ("config", file_raw)):
@@ -1009,6 +1020,8 @@ def _load_layers(
         market.pop("pack")  # the ref is never saved; the pack_id replaces it
         market["pack_id"] = loaded.pack_id
         touched.append((named[1], {"market.pack_id"}))
+    if named_profile is not None:
+        cast("dict[str, object]", raw["market"]).pop("profile")  # the path is never saved
     try:
         config = RunConfig.model_validate(raw)
     except ValidationError as exc:
@@ -1033,7 +1046,8 @@ def load_config_layers(
 
     The sources map each dotted leaf key of the saved config to the last layer that set it,
     else "default"; a list or inline-table value is one leaf. Without `pack`, a `market.pack`
-    ref in the file or overrides is loaded as the pack layer and replaced by `market.pack_id`."""
+    ref in the file or overrides is loaded as the pack layer and replaced by `market.pack_id`;
+    likewise a `market.profile` path is read as the profile layer and dropped."""
     return _load_layers(path, overrides, pack, profile)[:2]
 
 
