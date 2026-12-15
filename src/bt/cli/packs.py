@@ -1,7 +1,7 @@
 """`bt packs list / show / check`: inspect market packs. No network."""
 
 import json
-from datetime import date
+from datetime import date, time
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -17,14 +17,18 @@ packs_app = typer.Typer(no_args_is_help=True)
 
 def _value(v: object) -> str:
     """A TOML literal for a value read from a pack's TOML."""
-    if isinstance(v, date):
+    if isinstance(v, date | time):
         return v.isoformat()
     if isinstance(v, list):
         return "[" + ", ".join(_value(x) for x in cast("list[object]", v)) + "]"
     if isinstance(v, dict):
         items = cast("dict[str, object]", v).items()
-        return "{ " + ", ".join(f"{json.dumps(k)} = {_value(x)}" for k, x in items) + " }"
-    return json.dumps(v)
+        return (
+            "{ "
+            + ", ".join(f"{json.dumps(k, ensure_ascii=False)} = {_value(x)}" for k, x in items)
+            + " }"
+        )
+    return json.dumps(v, ensure_ascii=False)  # TOML has no surrogate escapes
 
 
 def _out(console: Console, line: str) -> None:

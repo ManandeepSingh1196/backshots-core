@@ -1,9 +1,12 @@
 """Market packs: loading, layers, ids, `bt packs` (ticket T113)."""
 
 import importlib.metadata
+import importlib.resources
 import shutil
 import sys
+import tomllib
 from dataclasses import replace
+from datetime import time
 from pathlib import Path
 
 import pytest
@@ -19,8 +22,8 @@ from bt.runs.config import (
     load_run_layers,
 )
 from bt.runs.fingerprint import DataFingerprint
-from bt.runs.packs import check_pack, find_pack, installed_packs, load_pack
-from bt.runs.writer import run_hash, write_run
+from bt.runs.packs import Pack, check_pack, find_pack, installed_packs, load_pack
+from bt.runs.writer import RunArtifacts, run_hash, write_run
 from tests.golden.test_golden_spot import run_golden
 from tests.unit.test_run_writer import RID, make_artifacts
 
@@ -208,10 +211,23 @@ def test_list_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "no packs installed" in res.output
 
 
+def _with_pack(arts: RunArtifacts, pack: Pack, pack_id: str | None = None) -> RunArtifacts:
+    market = arts.config.market.model_copy(update={"pack_id": pack_id or pack.pack_id})
+    return replace(arts, config=arts.config.model_copy(update={"market": market}), pack=pack)
+
+
+def test_pack_not_matching_the_config_is_a_run_error(tmp_path: Path) -> None:
+    pack = load_pack(str(_copy(tmp_path)))
+    arts = _with_pack(make_artifacts(run_golden()), pack, "other 1.0.0 sha256:" + "0" * 64)
+    with pytest.raises(RunError, match=r"not the config's market\.pack_id"):
+        write_run(tmp_path / "runs", RID, arts)
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
 def test_pack_changed_after_load_is_a_run_error(tmp_path: Path) -> None:
     pack = load_pack(str(_copy(tmp_path)))
     (pack.root / "SOURCES.md").write_bytes(b"edited")
-    arts = replace(make_artifacts(run_golden()), pack=pack)
+    arts = _with_pack(make_artifacts(run_golden()), pack)
     with pytest.raises(RunError, match="changed since it was loaded"):
         write_run(tmp_path / "runs", RID, arts)
     assert list((tmp_path / "runs").iterdir()) == []  # no run dir, no temp dir
@@ -253,3 +269,39 @@ def test_list_survives_a_broken_entry_point(
     assert res.exit_code == 1
     assert "broken" in res.output
     assert "example  1.2.0" in res.output
+
+
+@pytest.mark.parametrize(
+    ("version", "ok"),
+    [
+        ("1.2.3-alpha.1+001", True),
+        ("0.0.0-0.x-y", True),
+        ("01.2.3", False),
+        ("1.2.3-01", False),
+        ("1.2.3-alpha..1", False),
+        ("1.2.3+", False),
+    ],
+)
+def test_semver_grammar(tmp_path: Path, version: str, ok: bool) -> None:
+    p = _copy(tmp_path)
+    (p / "pack.toml").write_text((p / "pack.toml").read_text().replace("1.2.0", version))
+    assert (not any("semver" in x for x in check_pack(p))) == ok
+
+
+def test_show_prints_valid_toml_for_any_value(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    (p / "pack.toml").write_text((p / "pack.toml").read_text().replace('"USD"', '"\U0001fa99"'))
+    (p / "calendar.toml").write_text('tz = "UTC"\nsessions = [09:30:00]\n')
+    res = runner.invoke(app, ["packs", "show", str(p)])
+    assert res.exit_code == 0
+    body = res.output[res.output.index("[run]") :]
+    assert tomllib.loads(body) == {
+        "run": {"base_currency": "\U0001fa99"},
+        "market": {"calendar": {"tz": "UTC", "sessions": [time(9, 30)]}},
+    }
+
+
+def test_namespace_package_is_refused(installed: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.resources, "files", lambda _: object())
+    with pytest.raises(ConfigError, match="regular package folder"):
+        load_pack("example")

@@ -21,7 +21,11 @@ from pydantic import ValidationError
 from bt.core.errors import ConfigError
 
 ENTRY_POINT_GROUP: Final = "backshots.packs"
-_SEMVER: Final = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+_NUM = r"(0|[1-9]\d*)"
+_PRE = r"(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER: Final = re.compile(  # semver.org 2.0.0
+    rf"{_NUM}\.{_NUM}\.{_NUM}(-{_PRE}(\.{_PRE})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
+)
 _NAME: Final = re.compile(r"[A-Za-z0-9_.-]+")
 _REQUIRED: Final = ("name", "version", "markets", "last_reviewed", "maintainers")
 _KEYS: Final = (*_REQUIRED, "base_currency")
@@ -54,9 +58,14 @@ class Pack:
 
 def _entry_folder(ep: importlib.metadata.EntryPoint) -> Path:
     try:
-        return Path(str(importlib.resources.files(ep.load())))
+        folder = importlib.resources.files(ep.load())
     except Exception as exc:  # an entry point can fail in any way on import
         raise ConfigError(f"pack {ep.name!r}: cannot load entry point {ep.value!r}: {exc}") from exc
+    if not isinstance(folder, Path):  # a namespace or zipped package has no single folder
+        raise ConfigError(
+            f"pack {ep.name!r}: {ep.value!r} must be a regular package folder (with __init__.py)"
+        )
+    return folder
 
 
 def installed_pack_results() -> list[tuple[str, Path | ConfigError]]:

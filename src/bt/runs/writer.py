@@ -167,6 +167,11 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
             text = json.dumps(dict(artifacts.sources), sort_keys=True, indent=2) + "\n"
             (tmp / "sources.json").write_bytes(text.encode("utf-8"))
         if artifacts.pack is not None:
+            if artifacts.pack.pack_id != artifacts.config.market.pack_id:
+                raise RunError(
+                    f"pack {artifacts.pack.pack_id!r} is not the config's market.pack_id "
+                    f"{artifacts.config.market.pack_id!r}"
+                )
             _write_pack_copy(artifacts.pack, tmp / "pack")
         if final.exists():  # os.rename would silently replace an empty directory
             raise RunError(f"run directory already exists: {final}")
