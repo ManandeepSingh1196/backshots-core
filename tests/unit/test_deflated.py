@@ -124,3 +124,11 @@ def test_dsr_non_increasing_in_trials(n1: int, n2: int) -> None:
     a = deflated_sharpe(R, [1.0, 1.5, 2.0], lo, 365)
     b = deflated_sharpe(R, [1.0, 1.5, 2.0], hi, 365)
     assert b.dsr <= a.dsr + 1e-12
+
+
+def test_float_periods_per_year() -> None:
+    out = deflated_sharpe(R, [1.0, 1.5, 2.0], 3, 251.5)
+    assert out.sharpe_annual == pytest.approx(
+        deflated_sharpe(R, [1.0, 1.5, 2.0], 3, 365).sharpe_annual * math.sqrt(251.5 / 365),
+        rel=1e-12,
+    )
