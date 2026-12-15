@@ -24,7 +24,7 @@ last_reviewed = 2025-01-31     # a TOML date
 maintainers = ["someone"]
 ```
 
-An unknown key in `[pack]` is a config error. A pack can't set `market.pack`.
+`name` may only use letters, digits, `_`, `.` and `-`. An unknown key in `[pack]` is a config error. A pack can't set `market.pack`.
 
 Other `*.toml` files (`charges.toml`, `tax.toml`, `contracts.toml`) are allowed, copied and hashed with the pack, but nothing reads them yet.
 
@@ -42,3 +42,5 @@ Other `*.toml` files (`charges.toml`, `tax.toml`, `contracts.toml`) are allowed,
 - `bt packs list`: installed packs, with version and folder.
 - `bt packs show <ref>`: metadata, files, and the config values the pack sets.
 - `bt packs check [<ref>...]`: required keys and types, semver, `last_reviewed`, that the calendar builds, and that `SOURCES.md` exists. No refs checks every installed pack. Exit 1 if any problem.
+
+A table-valued `--set`, such as `--set 'market={pack="./mine"}'`, replaces the whole `[market]` table, so it drops what an earlier layer put there, including the pack's calendar. Set single keys (`--set market.pack=./mine`) instead.

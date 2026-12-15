@@ -1,5 +1,6 @@
 """`bt run` with a market pack (ticket T113)."""
 
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from typer.testing import CliRunner
 
 from bt.cli.main import app
 from bt.runs.config import load_config
+from bt.runs.fingerprint import canonical_json
 from bt.runs.reader import read_run
 from tests.integration.test_calendar_run import TRADING, _catalog  # pyright: ignore[reportPrivateUsage]
 from tests.support.examples import EXAMPLES_SOURCE
@@ -67,6 +69,8 @@ def test_run_copies_pack_and_reproduces_from_saved_config(tmp_path: Path) -> Non
     # the saved config alone gives the same hash input
     again = load_config(run_dir / "config.toml")
     assert again.model_dump_json() == data.config.model_dump_json()
+    digest = hashlib.sha256(canonical_json(again.model_dump(mode="json")).encode()).hexdigest()
+    assert digest == data.meta.config_sha256  # meta.json's hash input, from the saved config alone
 
 
 def test_run_without_pack_has_no_pack_dir(tmp_path: Path) -> None:

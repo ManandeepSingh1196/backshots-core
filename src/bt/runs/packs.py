@@ -22,6 +22,7 @@ from bt.core.errors import ConfigError
 
 ENTRY_POINT_GROUP: Final = "backshots.packs"
 _SEMVER: Final = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+_NAME: Final = re.compile(r"[A-Za-z0-9_.-]+")
 _REQUIRED: Final = ("name", "version", "markets", "last_reviewed", "maintainers")
 _KEYS: Final = (*_REQUIRED, "base_currency")
 
@@ -58,10 +59,25 @@ def _entry_folder(ep: importlib.metadata.EntryPoint) -> Path:
         raise ConfigError(f"pack {ep.name!r}: cannot load entry point {ep.value!r}: {exc}") from exc
 
 
+def installed_pack_results() -> list[tuple[str, Path | ConfigError]]:
+    """(entry-point name, folder or the error loading it) of every installed pack, sorted."""
+    out: list[tuple[str, Path | ConfigError]] = []
+    for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP):
+        try:
+            out.append((ep.name, _entry_folder(ep)))
+        except ConfigError as exc:
+            out.append((ep.name, exc))
+    return sorted(out, key=lambda t: t[0])
+
+
 def installed_packs() -> list[tuple[str, Path]]:
-    """(entry-point name, folder) of every installed pack, sorted."""
-    eps = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
-    return sorted(((ep.name, _entry_folder(ep)) for ep in eps), key=lambda t: t[0])
+    """(entry-point name, folder) of every installed pack, sorted; a broken one raises."""
+    out: list[tuple[str, Path]] = []
+    for name, folder in installed_pack_results():
+        if isinstance(folder, ConfigError):
+            raise folder
+        out.append((name, folder))
+    return out
 
 
 def find_pack(ref: str) -> Path:
@@ -78,13 +94,29 @@ def find_pack(ref: str) -> Path:
     raise ConfigError(f"pack {ref!r}: no installed pack with that name")
 
 
+def _parse(name: str, data: bytes | None, ref: str) -> dict[str, object]:
+    if data is None:
+        raise ConfigError(f"pack {ref!r}: no {name}")
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"pack {ref!r}: bad {name}: {exc}") from exc
+
+
 def _toml(path: Path, ref: str) -> dict[str, object]:
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ConfigError(f"pack {ref!r}: no {path.name}") from exc
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"pack {ref!r}: bad {path.name}: {exc}") from exc
+        data = path.read_bytes()
+    except FileNotFoundError:
+        data = None
+    except OSError as exc:
+        raise ConfigError(f"pack {ref!r}: cannot read {path.name}: {exc}") from exc
+    return _parse(path.name, data, ref)
+
+
+def files_digest(contents: Mapping[str, bytes]) -> str:
+    """The pack hash: sha256 over sorted `name sha256(bytes)` lines."""
+    lines = [f"{f} {hashlib.sha256(contents[f]).hexdigest()}" for f in sorted(contents)]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
 def _strs(v: object, key: str, ref: str) -> tuple[str, ...]:
@@ -99,7 +131,14 @@ def load_pack(ref: str) -> Pack:
 
 
 def _load_root(root: Path, ref: str) -> Pack:
-    doc = _toml(root / "pack.toml", ref)
+    try:  # every file is read once: the hash, the parsed values and the run's copy agree
+        names = [p.name for p in root.iterdir() if p.is_file() and p.suffix == ".toml"]
+        has_sources = (root / "SOURCES.md").is_file()
+        files = tuple(sorted(names + (["SOURCES.md"] if has_sources else [])))
+        contents = {f: (root / f).read_bytes() for f in files}
+    except OSError as exc:
+        raise ConfigError(f"pack {ref!r}: cannot read files: {exc}") from exc
+    doc = _parse("pack.toml", contents.get("pack.toml"), ref)
     meta = doc.get("pack")
     if not isinstance(meta, dict) or set(doc) != {"pack"}:
         raise ConfigError(f"pack {ref!r}: pack.toml must hold exactly one [pack] table")
@@ -111,8 +150,8 @@ def _load_root(root: Path, ref: str) -> Pack:
     if missing:
         raise ConfigError(f"pack {ref!r}: [pack] is missing {missing}")
     name, version, base = m["name"], m["version"], m.get("base_currency")
-    if not isinstance(name, str) or not name:
-        raise ConfigError(f"pack {ref!r}: pack.name must be a non-empty string")
+    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+        raise ConfigError(f"pack {ref!r}: pack.name must match [A-Za-z0-9_.-]+")
     if not isinstance(version, str) or _SEMVER.fullmatch(version) is None:
         raise ConfigError(f"pack {ref!r}: pack.version {version!r} is not semver (1.2.3)")
     if base is not None and (not isinstance(base, str) or not base):
@@ -123,17 +162,11 @@ def _load_root(root: Path, ref: str) -> Pack:
     layer: dict[str, object] = {}
     if base is not None:
         layer["run"] = {"base_currency": base}
-    if (root / "calendar.toml").is_file():
-        cal = _toml(root / "calendar.toml", ref)
+    if "calendar.toml" in contents:
+        cal = _parse("calendar.toml", contents["calendar.toml"], ref)
         if "pack" in cal:
             raise ConfigError(f"pack {ref!r}: a pack cannot set market.pack")
         layer["market"] = {"calendar": cal}
-    names = [p.name for p in root.iterdir() if p.is_file() and p.suffix == ".toml"]
-    files = tuple(sorted(names + (["SOURCES.md"] if (root / "SOURCES.md").is_file() else [])))
-    try:
-        digests = [f"{f} {hashlib.sha256((root / f).read_bytes()).hexdigest()}" for f in files]
-    except OSError as exc:
-        raise ConfigError(f"pack {ref!r}: cannot read files: {exc}") from exc
     return Pack(
         name=name,
         version=version,
@@ -143,7 +176,7 @@ def _load_root(root: Path, ref: str) -> Pack:
         maintainers=_strs(m["maintainers"], "maintainers", ref),
         root=root,
         files=files,
-        sha256=hashlib.sha256("\n".join(digests).encode()).hexdigest(),
+        sha256=files_digest(contents),
         layer=layer,
     )
 

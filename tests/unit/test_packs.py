@@ -3,19 +3,31 @@
 import importlib.metadata
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from bt.cli.main import app
-from bt.core.errors import ConfigError
-from bt.runs.config import config_to_toml, load_config, load_config_layers, load_run_layers
+from bt.core.errors import ConfigError, RunError
+from bt.runs.config import (
+    RunConfig,
+    config_to_toml,
+    load_config,
+    load_config_layers,
+    load_run_layers,
+)
+from bt.runs.fingerprint import DataFingerprint
 from bt.runs.packs import check_pack, find_pack, installed_packs, load_pack
+from bt.runs.writer import run_hash, write_run
+from tests.golden.test_golden_spot import run_golden
+from tests.unit.test_run_writer import RID, make_artifacts
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "packs" / "example"
 BASE = ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"]
 runner = CliRunner()
+_FP = DataFingerprint(files=(), instruments=(), sha256="d" * 64)
 
 
 def _copy(tmp_path: Path, name: str = "p") -> Path:
@@ -72,7 +84,7 @@ def test_local_pack_layers_and_sources() -> None:
 def test_pack_named_in_config_file(tmp_path: Path) -> None:
     f = tmp_path / "c.toml"
     f.write_text(f'[market]\npack = "{FIXTURE}"\n[run]\nbase_currency = "EUR"\n')
-    cfg, src, pack = load_run_layers(f, BASE[:1] + BASE[1:])
+    cfg, src, pack = load_run_layers(f, BASE)
     assert pack is not None
     assert pack.name == "example"
     assert (src["run.base_currency"], src["market.pack_id"], src["market.calendar.tz"]) == (
@@ -115,6 +127,8 @@ def test_pack_id_is_saved_hashed_and_reloadable(tmp_path: Path) -> None:
     changed = load_config(None, [*BASE, f"market.pack={pack}"])
     assert changed.market.pack_id != cfg.market.pack_id
     assert changed.model_dump_json() != cfg.model_dump_json()
+    assert run_hash(changed, _FP) != run_hash(cfg, _FP)
+    assert run_hash(again, _FP) == run_hash(cfg, _FP)
 
 
 def test_no_pack_dump_unchanged() -> None:
@@ -177,16 +191,14 @@ def test_cli_check_list_show(tmp_path: Path, installed: None) -> None:
         "name: example",
         "version: 1.2.0",
         "base_currency: USD",
-        "files: SOURCES.md, calendar.toml, pack.toml".replace(
-            "SOURCES.md, calendar.toml, pack.toml", "SOURCES.md, calendar.toml, pack.toml"
-        ),
+        "files: SOURCES.md, calendar.toml, pack.toml",
         "[market.calendar]",
         'tz = "America/New_York"',
         'sessions = ["09:30-16:00"]',
         "holidays = [2025-07-04]",
     ):
         assert line in res.output
-    assert runner.invoke(app, ["packs", "show", "nosuch"]).exit_code == 2
+    assert runner.invoke(app, ["packs", "show", "nosuch"]).exit_code == 1
 
 
 def test_list_empty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,3 +206,50 @@ def test_list_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     res = runner.invoke(app, ["packs", "list"])
     assert res.exit_code == 0
     assert "no packs installed" in res.output
+
+
+def test_pack_changed_after_load_is_a_run_error(tmp_path: Path) -> None:
+    pack = load_pack(str(_copy(tmp_path)))
+    (pack.root / "SOURCES.md").write_bytes(b"edited")
+    arts = replace(make_artifacts(run_golden()), pack=pack)
+    with pytest.raises(RunError, match="changed since it was loaded"):
+        write_run(tmp_path / "runs", RID, arts)
+    assert list((tmp_path / "runs").iterdir()) == []  # no run dir, no temp dir
+
+
+def test_explicit_pack_layer_with_a_pack_ref_is_refused() -> None:
+    with pytest.raises(ConfigError, match=r"market\.pack"):
+        load_config_layers(None, [*BASE, f"market.pack={FIXTURE}"], pack={})
+    with pytest.raises(ConfigError, match=r"market\.pack"):
+        RunConfig.model_validate(
+            {
+                "run": {"strategy": "x", "start": "2022-01-01", "end": "2022-02-01"},
+                "market": {"pack": "x"},
+            }
+        )
+
+
+def test_pack_name_charset(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    (p / "pack.toml").write_text((p / "pack.toml").read_text().replace('"example"', '"a b/c"'))
+    assert any("pack.name" in x for x in check_pack(p))
+
+
+def test_check_with_nothing_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "entry_points", _no_entry_points)
+    res = runner.invoke(app, ["packs", "check"])
+    assert res.exit_code == 0
+    assert "no packs installed" in res.output
+
+
+def test_list_survives_a_broken_entry_point(
+    tmp_path: Path, installed: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def two(**_: object) -> list[_EP]:
+        return [_EP("broken", "no_such_module_xyz"), _EP("example", "fakepack")]
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", two)
+    res = runner.invoke(app, ["packs", "list"])
+    assert res.exit_code == 1
+    assert "broken" in res.output
+    assert "example  1.2.0" in res.output

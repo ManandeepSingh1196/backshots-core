@@ -693,6 +693,13 @@ class MarketSection(BaseModel):
     pack: str | None = Field(default=None, exclude=True)
     pack_id: str | None = None
 
+    @field_validator("pack")
+    @classmethod
+    def _pack_is_loaded(cls, v: str | None) -> str | None:
+        if v is not None:
+            raise ConfigError("market.pack must be loaded by load_config_layers before validation")
+        return v
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         out = cast("dict[str, object]", handler(self))
