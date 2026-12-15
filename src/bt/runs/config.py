@@ -853,7 +853,7 @@ def _merge(base: dict[str, object], top: Mapping[str, object]) -> None:
         if isinstance(v, dict) and isinstance(cur, dict):
             _merge(cast("dict[str, object]", cur), cast("dict[str, object]", v))
         else:
-            base[k] = copy.deepcopy(v)
+            base[k] = copy.deepcopy(cast("object", v))
 
 
 def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
