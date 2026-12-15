@@ -35,6 +35,7 @@ from bt.runs.frames import (
     TRADES_SCHEMA,
 )
 from bt.runs.meta import RunMeta, meta_to_json
+from bt.runs.packs import Pack
 
 RUN_FILES: Final[tuple[str, ...]] = (
     "config.toml",
@@ -70,6 +71,7 @@ class RunArtifacts:
     messages: pl.DataFrame
     report: str
     sources: Mapping[str, Layer] | None = None  # optional sources.json; not hashed
+    pack: Pack | None = None  # copied to pack/; not hashed (config.market.pack_id is)
 
 
 def run_hash(config: RunConfig, data: DataFingerprint) -> str:
@@ -154,6 +156,10 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
         if artifacts.sources is not None:
             text = json.dumps(dict(artifacts.sources), sort_keys=True, indent=2) + "\n"
             (tmp / "sources.json").write_bytes(text.encode("utf-8"))
+        if artifacts.pack is not None:
+            (tmp / "pack").mkdir()
+            for f in artifacts.pack.files:
+                shutil.copyfile(artifacts.pack.root / f, tmp / "pack" / f)
         if final.exists():  # os.rename would silently replace an empty directory
             raise RunError(f"run directory already exists: {final}")
         os.rename(tmp, final)

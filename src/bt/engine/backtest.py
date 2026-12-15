@@ -62,6 +62,7 @@ from bt.runs.meta import (
     strategy_file_entries,
     tax_plugin_file,
 )
+from bt.runs.packs import Pack
 from bt.runs.writer import RunArtifacts, next_run_id, run_hash, write_run
 from bt.strategy.base import Strategy
 from bt.strategy.registry import (
@@ -376,6 +377,7 @@ def run_backtest(
     runs_dir: Path = Path("runs"),
     allow_holdout: bool = False,
     sources: Mapping[str, Layer] | None = None,
+    pack: Pack | None = None,
 ) -> RunResult:
     """Run one backtest and write its run directory; BtErrors propagate, nothing is written then.
 
@@ -533,6 +535,7 @@ def run_backtest(
         messages=messages_frame(result),
         report=report,
         sources=saved,
+        pack=pack,
     )
     run_dir = write_run(runs_dir, run_id, artifacts)
     return RunResult(run_dir, dict(metrics), result.liquidated)

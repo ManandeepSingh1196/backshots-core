@@ -37,6 +37,7 @@ from bt.strategy.registry import STRATEGY_NAME_PATTERN, build_params, get_strate
 
 if TYPE_CHECKING:
     from bt.research.gate_run import GatePlan
+    from bt.runs.packs import Pack
 
 ParamValue = JsonValue
 
@@ -682,11 +683,23 @@ class CalendarSection(BaseModel):
 
 
 class MarketSection(BaseModel):
-    """Market description. Invariants: frozen; `calendar` None means 24/7 UTC days (AlwaysOpen)."""
+    """Market description. Invariants: frozen; `calendar` None means 24/7 UTC days (AlwaysOpen);
+    `pack` is the ref a config names and is never saved; `pack_id` is set by loading a pack,
+    saved and hashed, and is what a saved config keeps instead of the ref."""
 
     model_config = _MODEL
 
     calendar: CalendarSection | None = None
+    pack: str | None = Field(default=None, exclude=True)
+    pack_id: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        for k in ("calendar", "pack_id"):
+            if out.get(k) is None:
+                out.pop(k, None)  # keeps hashes of runs without them unchanged
+        return out
 
 
 def calendar_of(config: "RunConfig") -> Calendar:
@@ -718,8 +731,8 @@ class RunConfig(BaseModel):
         out = cast("dict[str, object]", handler(self))
         if self.data.source is None:
             out.pop("data", None)  # keeps hashes of runs without a named source unchanged
-        if self.market.calendar is None:
-            out.pop("market", None)  # likewise for runs without a calendar
+        if self.market.calendar is None and self.market.pack_id is None:
+            out.pop("market", None)  # likewise for runs without a calendar or pack
         return out
 
     @field_validator("params", mode="before")
@@ -921,17 +934,33 @@ def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[
     return out
 
 
-def load_config_layers(
-    path: Path | None = None,
-    overrides: Sequence[str] = (),
-    *,
-    pack: Mapping[str, object] | None = None,
-    profile: Mapping[str, object] | None = None,
-) -> tuple[RunConfig, dict[str, Layer]]:
-    """Merge pack, profile, file, overrides (later wins), validate once, and say who set what.
+def _named_pack(
+    file_raw: Mapping[str, object], overrides: Sequence[str]
+) -> tuple[str, Layer] | None:
+    """The `market.pack` ref the file and overrides name (the last one wins) and who named it."""
+    probe = cast("dict[str, object]", _plain(file_raw))
+    for o in overrides:
+        keys, value = parse_override(o)
+        _apply(probe, keys, value)
+    market = probe.get("market")
+    if not isinstance(market, dict) or "pack" not in market:
+        return None
+    ref = cast("dict[str, object]", market)["pack"]
+    if not isinstance(ref, str) or not ref:
+        raise ConfigError("market.pack must be a non-empty string")
+    by_set = any(
+        keys == ("market",) or keys[:2] == ("market", "pack")
+        for keys in (parse_override(o)[0] for o in overrides)
+    )
+    return ref, "set" if by_set else "config"
 
-    The sources map each dotted leaf key of the saved config to the last layer that set it,
-    else "default"; a list or inline-table value is one leaf."""
+
+def _load_layers(
+    path: Path | None,
+    overrides: Sequence[str],
+    pack: Mapping[str, object] | None,
+    profile: Mapping[str, object] | None,
+) -> tuple[RunConfig, dict[str, Layer], "Pack | None"]:
     file_raw: dict[str, object] = {}
     if path is not None:
         try:
@@ -944,6 +973,13 @@ def load_config_layers(
             file_raw = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
+    loaded: Pack | None = None
+    named: tuple[str, Layer] | None = None
+    if pack is None and (named := _named_pack(file_raw, overrides)) is not None:
+        from bt.runs.packs import load_pack  # packs imports this module
+
+        loaded = load_pack(named[0])
+        pack = loaded.layer
     raw: dict[str, object] = {}
     touched: list[tuple[Layer, set[str]]] = []
     for layer, table in (("pack", pack), ("profile", profile), ("config", file_raw)):
@@ -959,6 +995,11 @@ def load_config_layers(
         touched = [(ly, {p for p in ps if not p.startswith(under)}) for ly, ps in touched]
         set_paths |= _paths(value, keys)
     touched.append(("set", set_paths))
+    if loaded is not None and named is not None:
+        market = cast("dict[str, object]", raw["market"])
+        market.pop("pack")  # the ref is never saved; the pack_id replaces it
+        market["pack_id"] = loaded.pack_id
+        touched.append((named[1], {"market.pack_id"}))
     try:
         config = RunConfig.model_validate(raw)
     except ValidationError as exc:
@@ -969,7 +1010,29 @@ def load_config_layers(
         for layer, paths in touched:
             if any(_touches(leaf, p) for p in paths):
                 sources[leaf] = layer
-    return config, sources
+    return config, sources, loaded
+
+
+def load_config_layers(
+    path: Path | None = None,
+    overrides: Sequence[str] = (),
+    *,
+    pack: Mapping[str, object] | None = None,
+    profile: Mapping[str, object] | None = None,
+) -> tuple[RunConfig, dict[str, Layer]]:
+    """Merge pack, profile, file, overrides (later wins), validate once, and say who set what.
+
+    The sources map each dotted leaf key of the saved config to the last layer that set it,
+    else "default"; a list or inline-table value is one leaf. Without `pack`, a `market.pack`
+    ref in the file or overrides is loaded as the pack layer and replaced by `market.pack_id`."""
+    return _load_layers(path, overrides, pack, profile)[:2]
+
+
+def load_run_layers(
+    path: Path | None = None, overrides: Sequence[str] = ()
+) -> tuple[RunConfig, dict[str, Layer], "Pack | None"]:
+    """`load_config_layers`, also returning the pack `market.pack` named (for `bt run`'s copy)."""
+    return _load_layers(path, overrides, None, None)
 
 
 def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunConfig:
@@ -1117,9 +1180,13 @@ def config_to_toml(config: RunConfig) -> str:
         lines = [f"[{name}]"] + [f"{_key(k)} = {_fmt(v, sort)}" for k, v in body.items()]
         sections.append("\n".join(lines))
     if "market" in data:
-        cal: dict[str, object] = data["market"]["calendar"]
-        lines = ["[market.calendar]"] + [f"{_key(k)} = {_fmt(v, True)}" for k, v in cal.items()]
-        sections.append("\n".join(lines))
+        market: dict[str, object] = data["market"]
+        if "pack_id" in market:
+            sections.append(f"[market]\npack_id = {_fmt(market['pack_id'])}")
+        if "calendar" in market:
+            cal = cast("dict[str, object]", market["calendar"])
+            lines = ["[market.calendar]"] + [f"{_key(k)} = {_fmt(v, True)}" for k, v in cal.items()]
+            sections.append("\n".join(lines))
     research: dict[str, object] = data["research"]
     sections.append(f"[research]\nregimes = {_fmt(research['regimes'])}")
     for sub in ("splits", "walk", "gate"):
