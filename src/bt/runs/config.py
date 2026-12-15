@@ -867,18 +867,18 @@ def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
 
 
 # the [a.b] sub-tables config_to_toml writes; every other value is one leaf
-SUBTABLES: Final = frozenset(
+_SUBTABLES: Final = frozenset(
     (("research", "splits"), ("research", "walk"), ("research", "gate"), ("market", "calendar"))
 )
 
 
-def saved_leaves(config: RunConfig) -> list[str]:
+def _saved_leaves(config: RunConfig) -> list[str]:
     """Dotted leaf keys of config_to_toml's table: lists and inline tables are one leaf."""
     doc = tomllib.loads(config_to_toml(config))
     out: list[str] = []
     for sec, body in doc.items():
         for k, v in cast("dict[str, object]", body).items():
-            if (sec, k) in SUBTABLES:
+            if (sec, k) in _SUBTABLES:
                 out += [f"{sec}.{k}.{x}" for x in cast("dict[str, object]", v)]
             else:
                 out.append(f"{sec}.{k}")
@@ -892,12 +892,13 @@ def _touches(leaf: str, path: str) -> bool:
 _LAYER_ORDER: Final[tuple[Layer, ...]] = get_args(Layer)
 
 
-def project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[str, Layer]:
-    """`sources` re-keyed to the leaves config.toml saves once resolve_config has run: filled-in
-    params take the layer that set `params`, a moved universe list keeps its layer."""
-    leaves = saved_leaves(resolved)
+def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[str, Layer]:  # pyright: ignore[reportUnusedFunction]  (used by engine.backtest)
+    """`sources` re-keyed to the leaves config.toml saves once resolve_config has run.
+
+    Params filled in from the strategy's defaults are "default"; a universe.spot/perp list moved
+    to universe.symbols/kind keeps its layer (the later one if both were set)."""
+    leaves = _saved_leaves(resolved)
     moved: list[Layer] = [sources[k] for k in ("universe.spot", "universe.perp") if k in sources]
-    params: list[Layer] = [v for k, v in sources.items() if k.startswith("params.")]
     out: dict[str, Layer] = {}
     for leaf in leaves:
         if (
@@ -908,8 +909,6 @@ def project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[s
             out[leaf] = max(moved, key=_LAYER_ORDER.index)
         elif leaf in sources:
             out[leaf] = sources[leaf]
-        elif leaf.startswith("params.") and params:
-            out[leaf] = max(params, key=_LAYER_ORDER.index)
         else:
             out[leaf] = "default"
     return out
@@ -958,7 +957,7 @@ def load_config_layers(
     except ValidationError as exc:
         raise ConfigError(_describe_errors(exc)) from exc
     sources: dict[str, Layer] = {}
-    for leaf in saved_leaves(config):
+    for leaf in _saved_leaves(config):
         sources[leaf] = "default"
         for layer, paths in touched:
             if any(_touches(leaf, p) for p in paths):

@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from bt.core.errors import ConfigError
-from bt.runs.config import SUBTABLES, config_to_toml, load_config, load_config_layers
+from bt.runs.config import (
+    _SUBTABLES,  # pyright: ignore[reportPrivateUsage]
+    config_to_toml,
+    load_config,
+    load_config_layers,
+)
 
 BASE = ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"]
 
@@ -122,4 +127,4 @@ def test_subtables_match_config_to_toml_headers() -> None:
         for line in config_to_toml(cfg).splitlines()
         if line.startswith("[") and line.count(".") == 1
     }
-    assert headers == SUBTABLES
+    assert headers == _SUBTABLES

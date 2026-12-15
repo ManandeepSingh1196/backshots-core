@@ -18,7 +18,7 @@ from bt.cli.main import app
 from bt.core.errors import RunError, StrategyError
 from bt.data.catalog import Catalog
 from bt.research.simulate import simulate
-from bt.runs.config import saved_leaves
+from bt.runs.config import _saved_leaves  # pyright: ignore[reportPrivateUsage]
 from bt.runs.frames import EQUITY_SCHEMA
 from bt.runs.reader import read_run
 from bt.runs.writer import RUN_FILES
@@ -600,13 +600,13 @@ def test_sources_match_saved_config_after_resolve(tmp_path: Path) -> None:
     (run_dir,) = visible(tmp_path / "runs")
     data = read_run(run_dir)
     assert data.sources is not None
-    assert set(data.sources) == set(saved_leaves(data.config))
+    assert set(data.sources) == set(_saved_leaves(data.config))
     assert "universe.spot" not in data.sources
     assert data.sources["universe.symbols"] == "config"
     assert data.sources["universe.kind"] == "config"
     assert data.sources["params.fast"] == "config"
     assert data.sources["params.slow"] == "set"
-    assert data.sources["params.alloc"] == "set"  # filled in by resolve_config
+    assert data.sources["params.alloc"] == "default"  # filled in from the strategy default
 
 
 def test_strategies_flag_marks_run_strategies_set(tmp_path: Path, fresh_registry: Path) -> None:

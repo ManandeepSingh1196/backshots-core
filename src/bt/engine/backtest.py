@@ -42,8 +42,8 @@ from bt.runs.config import (
     Layer,
     RunConfig,
     RunSection,
+    _project_sources,  # pyright: ignore[reportPrivateUsage]
     calendar_of,
-    project_sources,
     resolve_config,
     universe_symbols,
 )
@@ -382,7 +382,7 @@ def run_backtest(
     The window is checked against the data split before any data is read: it may not reach the
     holdout set unless `allow_holdout` is True."""
     cfg = resolve_config(config)
-    saved = None if sources is None else project_sources(sources, cfg)
+    saved = None if sources is None else _project_sources(sources, cfg)
     check_window(
         cfg.run.start,
         cfg.run.end,
