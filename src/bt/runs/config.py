@@ -7,7 +7,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast, get_args
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -887,6 +887,32 @@ def saved_leaves(config: RunConfig) -> list[str]:
 
 def _touches(leaf: str, path: str) -> bool:
     return leaf == path or leaf.startswith(path + ".") or path.startswith(leaf + ".")
+
+
+_LAYER_ORDER: Final[tuple[Layer, ...]] = get_args(Layer)
+
+
+def project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[str, Layer]:
+    """`sources` re-keyed to the leaves config.toml saves once resolve_config has run: filled-in
+    params take the layer that set `params`, a moved universe list keeps its layer."""
+    leaves = saved_leaves(resolved)
+    moved: list[Layer] = [sources[k] for k in ("universe.spot", "universe.perp") if k in sources]
+    params: list[Layer] = [v for k, v in sources.items() if k.startswith("params.")]
+    out: dict[str, Layer] = {}
+    for leaf in leaves:
+        if (
+            leaf in ("universe.symbols", "universe.kind")
+            and moved
+            and "universe.spot" not in leaves
+        ):
+            out[leaf] = max(moved, key=_LAYER_ORDER.index)
+        elif leaf in sources:
+            out[leaf] = sources[leaf]
+        elif leaf.startswith("params.") and params:
+            out[leaf] = max(params, key=_LAYER_ORDER.index)
+        else:
+            out[leaf] = "default"
+    return out
 
 
 def load_config_layers(
