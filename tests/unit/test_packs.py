@@ -34,17 +34,21 @@ class _EP:
         return importlib.import_module(self._module)
 
 
+def _no_entry_points(**_: object) -> list[_EP]:
+    return []
+
+
 @pytest.fixture
 def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pkg = tmp_path / "site" / "fakepack"
     shutil.copytree(FIXTURE, pkg)
     (pkg / "__init__.py").write_text("")
-    monkeypatch.syspath_prepend(str(tmp_path / "site"))
-    monkeypatch.setattr(
-        importlib.metadata,
-        "entry_points",
-        lambda **_: [_EP("example", "fakepack")],
-    )
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "site"), *sys.path])
+
+    def one(**_: object) -> list[_EP]:
+        return [_EP("example", "fakepack")]
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", one)
     sys.modules.pop("fakepack", None)
 
 
@@ -91,7 +95,7 @@ def test_installed_pack_by_name(installed: None) -> None:
 
 
 def test_unknown_name_without_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [])
+    monkeypatch.setattr(importlib.metadata, "entry_points", _no_entry_points)
     with pytest.raises(ConfigError, match="nosuch"):
         load_config(None, [*BASE, "market.pack=nosuch"])
 
@@ -186,7 +190,7 @@ def test_cli_check_list_show(tmp_path: Path, installed: None) -> None:
 
 
 def test_list_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [])
+    monkeypatch.setattr(importlib.metadata, "entry_points", _no_entry_points)
     res = runner.invoke(app, ["packs", "list"])
     assert res.exit_code == 0
     assert "no packs installed" in res.output
