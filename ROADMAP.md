@@ -16,7 +16,7 @@ Everything later builds on this, so it comes first. None of it may change the re
 | 0.2 | **Done.** Trading calendars: timezone, sessions, holidays, half days. Bars only exist inside sessions, and daily sampling uses trading days | — |
 | 0.3 | **Done** in Unreleased. Annualisation from the calendar: periods per year from trading days and session length for each timeframe, and CAGR from the first and last timestamps | 0.2 |
 | 0.4 | **Done** in 0.3.0 (`tax_year_start`, `tax_year_tz`). A generic tax year: start date and timezone come from the tax rules instead of being fixed in code | — |
-| 0.5 | Config layers with provenance: engine defaults, then a market pack, then a user profile, then the run config, then `--set`. The saved config records which layer set each value | — |
+| 0.5 | **Done.** Config layers with provenance: engine defaults, then a market pack, then a user profile, then the run config, then `--set`. The saved config records which layer set each value | — |
 | 0.6 | Market packs: loading a pack from an installed package or a local folder, plus `bt packs list / show / check` | 0.5 |
 | 0.7 | User profiles: loading and validating the personal settings file | 0.5 |
 | 0.8 | Charge lines: a cost model built from dated charge rows (per fill, per order, per day, and charges on other charges), next to the existing fee model | 0.6 |

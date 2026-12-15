@@ -1,12 +1,13 @@
 """Run configuration: validated TOML schema, dotted overrides, resolution, TOML writer."""
 
+import copy
 import math
 import re
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast, get_args
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -842,9 +843,96 @@ def _apply(raw: dict[str, object], path: tuple[str, ...], value: object) -> None
     node[path[-1]] = value
 
 
-def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunConfig:
-    """Load a TOML file (or start empty), apply `a.b=v` overrides in order, validate once."""
-    raw: dict[str, object] = {}
+Layer = Literal["default", "pack", "profile", "config", "set"]
+
+
+def _merge(base: dict[str, object], top: Mapping[str, object]) -> None:
+    """Deep-merge `top` into `base`: tables merge, anything else (lists included) replaces."""
+    for k, v in top.items():
+        cur = base.get(k)
+        if isinstance(v, Mapping) and isinstance(cur, dict):
+            _merge(cast("dict[str, object]", cur), cast("Mapping[str, object]", v))
+        else:
+            base[k] = _plain(cast("object", v))
+
+
+def _plain(v: object) -> object:
+    """A deep copy with every Mapping (a MappingProxyType too) turned into a dict."""
+    if isinstance(v, Mapping):
+        return {k: _plain(x) for k, x in cast("Mapping[str, object]", v).items()}
+    return copy.deepcopy(v)
+
+
+def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
+    """Dotted paths of every non-table value in `raw` (an empty table has none)."""
+    if isinstance(raw, Mapping):
+        out: set[str] = set()
+        for k, v in cast("Mapping[str, object]", raw).items():
+            out |= _paths(v, (*prefix, k))
+        return out
+    return {".".join(prefix)}
+
+
+# the [a.b] sub-tables config_to_toml writes; every other value is one leaf
+_SUBTABLES: Final = frozenset(
+    (("research", "splits"), ("research", "walk"), ("research", "gate"), ("market", "calendar"))
+)
+
+
+def _saved_leaves(config: RunConfig) -> list[str]:
+    """Dotted leaf keys of config_to_toml's table: lists and inline tables are one leaf."""
+    doc = tomllib.loads(config_to_toml(config))
+    out: list[str] = []
+    for sec, body in doc.items():
+        for k, v in cast("dict[str, object]", body).items():
+            if (sec, k) in _SUBTABLES:
+                out += [f"{sec}.{k}.{x}" for x in cast("dict[str, object]", v)]
+            else:
+                out.append(f"{sec}.{k}")
+    return out
+
+
+def _touches(leaf: str, path: str) -> bool:
+    return leaf == path or leaf.startswith(path + ".") or path.startswith(leaf + ".")
+
+
+_LAYER_ORDER: Final[tuple[Layer, ...]] = get_args(Layer)
+
+
+def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[str, Layer]:  # pyright: ignore[reportUnusedFunction]  (used by engine.backtest)
+    """`sources` re-keyed to the leaves config.toml saves once resolve_config has run.
+
+    Params filled in from the strategy's defaults are "default"; a universe.spot/perp list moved
+    to universe.symbols/kind keeps its layer (the later one if both were set)."""
+    leaves = _saved_leaves(resolved)
+    moved: list[Layer] = [sources[k] for k in ("universe.spot", "universe.perp") if k in sources]
+    out: dict[str, Layer] = {}
+    for leaf in leaves:
+        if (
+            leaf in ("universe.symbols", "universe.kind")
+            and moved
+            and "universe.spot" not in leaves
+        ):
+            out[leaf] = max(moved, key=_LAYER_ORDER.index)
+        elif leaf in sources:
+            out[leaf] = sources[leaf]
+        else:
+            out[leaf] = "default"
+    return out
+
+
+def load_config_layers(
+    path: Path | None = None,
+    overrides: Sequence[str] = (),
+    *,
+    pack: Mapping[str, object] | None = None,
+    profile: Mapping[str, object] | None = None,
+) -> tuple[RunConfig, dict[str, Layer]]:
+    """Merge pack, profile, file, overrides (later wins), validate once, and say who set what.
+
+    The sources map each dotted leaf key of the saved config to the last layer that set it,
+    else "default"; a list or inline-table value is one leaf."""
+    file_raw: dict[str, object] = {}
     if path is not None:
         try:
             text = path.read_text(encoding="utf-8")
@@ -853,16 +941,40 @@ def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunC
         except (OSError, UnicodeDecodeError) as exc:
             raise ConfigError(f"cannot read config {path}: {exc}") from exc
         try:
-            raw = tomllib.loads(text)
+            file_raw = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
+    raw: dict[str, object] = {}
+    touched: list[tuple[Layer, set[str]]] = []
+    for layer, table in (("pack", pack), ("profile", profile), ("config", file_raw)):
+        if table:
+            _merge(raw, table)
+            touched.append((cast("Layer", layer), _paths(table)))
+    set_paths: set[str] = set()
     for o in overrides:
         keys, value = parse_override(o)
         _apply(raw, keys, value)
+        under = ".".join(keys) + "."  # the value replaced whatever tables sat below this key
+        set_paths = {p for p in set_paths if not p.startswith(under)}
+        touched = [(ly, {p for p in ps if not p.startswith(under)}) for ly, ps in touched]
+        set_paths |= _paths(value, keys)
+    touched.append(("set", set_paths))
     try:
-        return RunConfig.model_validate(raw)
+        config = RunConfig.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(_describe_errors(exc)) from exc
+    sources: dict[str, Layer] = {}
+    for leaf in _saved_leaves(config):
+        sources[leaf] = "default"
+        for layer, paths in touched:
+            if any(_touches(leaf, p) for p in paths):
+                sources[leaf] = layer
+    return config, sources
+
+
+def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunConfig:
+    """Load a TOML file (or start empty), apply `a.b=v` overrides in order, validate once."""
+    return load_config_layers(path, overrides)[0]
 
 
 _SET_EXAMPLES: Final = {

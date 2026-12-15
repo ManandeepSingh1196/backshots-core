@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 import polars as pl
 
@@ -17,7 +17,7 @@ from bt.core._renamed import (
     upgrade_archived_tax_table,
 )
 from bt.core.errors import BtError, RunError
-from bt.runs.config import RunConfig
+from bt.runs.config import Layer, RunConfig
 from bt.runs.frames import (
     EQUITY_SCHEMA,
     MESSAGES_SCHEMA,
@@ -46,6 +46,7 @@ class RunData:
     orders: pl.DataFrame
     messages: pl.DataFrame
     report: str
+    sources: Mapping[str, Layer] | None = None  # sources.json, if the run wrote one
 
 
 def _text(run_dir: Path, name: str) -> str:
@@ -106,6 +107,21 @@ def _upgraded(raw: dict[str, object]) -> dict[str, object]:
     return raw
 
 
+def _sources(run_dir: Path) -> dict[str, Layer] | None:
+    if not (run_dir / "sources.json").is_file():
+        return None
+    try:
+        raw: object = json.loads(_text(run_dir, "sources.json"))
+        if not isinstance(raw, dict):
+            raise TypeError("must be a JSON object")
+        out = cast("dict[str, Layer]", raw)
+        if not all(v in get_args(Layer) for v in out.values()):
+            raise ValueError("values must be layer names")
+        return out
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise RunError(f"cannot parse sources.json in {run_dir}: {exc}") from exc
+
+
 def read_run(run_dir: Path) -> RunData:
     """Parse a run directory; any missing or malformed file raises RunError."""
     for name in RUN_FILES:
@@ -125,6 +141,7 @@ def read_run(run_dir: Path) -> RunData:
         orders=_frame(run_dir, "orders.parquet", ORDERS_SCHEMA),
         messages=_frame(run_dir, "messages.parquet", MESSAGES_SCHEMA),
         report=_text(run_dir, "report.txt"),
+        sources=_sources(run_dir),
     )
 
 
