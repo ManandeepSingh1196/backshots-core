@@ -302,6 +302,9 @@ def test_show_prints_valid_toml_for_any_value(tmp_path: Path) -> None:
 
 
 def test_namespace_package_is_refused(installed: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(importlib.resources, "files", lambda _: object())
+    def no_folder(_: object) -> object:
+        return object()  # what a namespace or zipped package gives: not a Path
+
+    monkeypatch.setattr(importlib.resources, "files", no_folder)
     with pytest.raises(ConfigError, match="regular package folder"):
         load_pack("example")
