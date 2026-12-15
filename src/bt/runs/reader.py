@@ -118,7 +118,7 @@ def _sources(run_dir: Path) -> dict[str, Layer] | None:
         if not all(v in get_args(Layer) for v in out.values()):
             raise ValueError("values must be layer names")
         return out
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise RunError(f"cannot parse sources.json in {run_dir}: {exc}") from exc
 
 

@@ -850,17 +850,24 @@ def _merge(base: dict[str, object], top: Mapping[str, object]) -> None:
     """Deep-merge `top` into `base`: tables merge, anything else (lists included) replaces."""
     for k, v in top.items():
         cur = base.get(k)
-        if isinstance(v, dict) and isinstance(cur, dict):
-            _merge(cast("dict[str, object]", cur), cast("dict[str, object]", v))
+        if isinstance(v, Mapping) and isinstance(cur, dict):
+            _merge(cast("dict[str, object]", cur), cast("Mapping[str, object]", v))
         else:
-            base[k] = copy.deepcopy(cast("object", v))
+            base[k] = _plain(cast("object", v))
+
+
+def _plain(v: object) -> object:
+    """A deep copy with every Mapping (a MappingProxyType too) turned into a dict."""
+    if isinstance(v, Mapping):
+        return {k: _plain(x) for k, x in cast("Mapping[str, object]", v).items()}
+    return copy.deepcopy(v)
 
 
 def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
     """Dotted paths of every non-table value in `raw` (an empty table has none)."""
-    if isinstance(raw, dict):
+    if isinstance(raw, Mapping):
         out: set[str] = set()
-        for k, v in cast("dict[str, object]", raw).items():
+        for k, v in cast("Mapping[str, object]", raw).items():
             out |= _paths(v, (*prefix, k))
         return out
     return {".".join(prefix)}

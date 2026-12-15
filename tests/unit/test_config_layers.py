@@ -1,6 +1,7 @@
 """Config layers with provenance (ticket T112)."""
 
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -24,7 +25,8 @@ def test_four_layers_overlap_by_hand(tmp_path: Path) -> None:
         pack={"run": {"seed": 1, "timeframe": "1h"}, "engine": {"rebalance_band": 0.1}},
         profile={"run": {"seed": 2, "end": "2022-02-01"}, "engine": {"rebalance_band": 0.2}},
     )
-    assert (cfg.run.seed, cfg.run.timeframe, cfg.engine.rebalance_band) == (3, "1h", 0.2)
+    assert (cfg.run.seed, cfg.run.timeframe) == (3, "1h")
+    assert cfg.engine.rebalance_band == pytest.approx(0.2, rel=0, abs=1e-12)
     assert cfg.engine.order_ttl_bars == 9
     assert src["run.seed"] == "config"  # pack 1 < profile 2 < file 3
     assert src["run.timeframe"] == "pack"
@@ -128,3 +130,11 @@ def test_subtables_match_config_to_toml_headers() -> None:
         if line.startswith("[") and line.count(".") == 1
     }
     assert headers == _SUBTABLES
+
+
+def test_mapping_layers_get_provenance() -> None:
+    pack = MappingProxyType({"run": MappingProxyType({"seed": 1})})
+    _, src = load_config_layers(
+        None, ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"], pack=pack
+    )
+    assert src["run.seed"] == "pack"
