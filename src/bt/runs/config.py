@@ -1,9 +1,10 @@
 """Run configuration: validated TOML schema, dotted overrides, resolution, TOML writer."""
 
+import copy
 import math
 import re
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
@@ -842,9 +843,64 @@ def _apply(raw: dict[str, object], path: tuple[str, ...], value: object) -> None
     node[path[-1]] = value
 
 
-def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunConfig:
-    """Load a TOML file (or start empty), apply `a.b=v` overrides in order, validate once."""
-    raw: dict[str, object] = {}
+Layer = Literal["default", "pack", "profile", "config", "set"]
+
+
+def _merge(base: dict[str, object], top: Mapping[str, object]) -> None:
+    """Deep-merge `top` into `base`: tables merge, anything else (lists included) replaces."""
+    for k, v in top.items():
+        cur = base.get(k)
+        if isinstance(v, dict) and isinstance(cur, dict):
+            _merge(cast("dict[str, object]", cur), cast("dict[str, object]", v))
+        else:
+            base[k] = copy.deepcopy(v)
+
+
+def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
+    """Dotted paths of every non-table value in `raw` (an empty table has none)."""
+    if isinstance(raw, dict):
+        out: set[str] = set()
+        for k, v in cast("dict[str, object]", raw).items():
+            out |= _paths(v, (*prefix, k))
+        return out
+    return {".".join(prefix)}
+
+
+def _saved_leaves(config: RunConfig) -> list[str]:
+    """Dotted leaf keys of config_to_toml's table: lists and inline tables are one leaf."""
+    doc = tomllib.loads(config_to_toml(config))
+    tables = {
+        ("research", "splits"),
+        ("research", "walk"),
+        ("research", "gate"),
+        ("market", "calendar"),
+    }
+    out: list[str] = []
+    for sec, body in doc.items():
+        for k, v in cast("dict[str, object]", body).items():
+            if (sec, k) in tables:
+                out += [f"{sec}.{k}.{x}" for x in cast("dict[str, object]", v)]
+            else:
+                out.append(f"{sec}.{k}")
+    return out
+
+
+def _touches(leaf: str, path: str) -> bool:
+    return leaf == path or leaf.startswith(path + ".") or path.startswith(leaf + ".")
+
+
+def load_config_layers(
+    path: Path | None = None,
+    overrides: Sequence[str] = (),
+    *,
+    pack: Mapping[str, object] | None = None,
+    profile: Mapping[str, object] | None = None,
+) -> tuple[RunConfig, dict[str, Layer]]:
+    """Merge pack, profile, file, overrides (later wins), validate once, and say who set what.
+
+    The sources map each dotted leaf key of the saved config to the last layer that set it,
+    else "default"; a list or inline-table value is one leaf."""
+    file_raw: dict[str, object] = {}
     if path is not None:
         try:
             text = path.read_text(encoding="utf-8")
@@ -853,16 +909,37 @@ def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunC
         except (OSError, UnicodeDecodeError) as exc:
             raise ConfigError(f"cannot read config {path}: {exc}") from exc
         try:
-            raw = tomllib.loads(text)
+            file_raw = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
+    raw: dict[str, object] = {}
+    touched: list[tuple[Layer, set[str]]] = []
+    for layer, table in (("pack", pack), ("profile", profile), ("config", file_raw)):
+        if table:
+            _merge(raw, table)
+            touched.append((cast("Layer", layer), _paths(table)))
+    set_paths: set[str] = set()
     for o in overrides:
         keys, value = parse_override(o)
         _apply(raw, keys, value)
+        set_paths |= _paths(value, keys)
+    touched.append(("set", set_paths))
     try:
-        return RunConfig.model_validate(raw)
+        config = RunConfig.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(_describe_errors(exc)) from exc
+    sources: dict[str, Layer] = {}
+    for leaf in _saved_leaves(config):
+        sources[leaf] = "default"
+        for layer, paths in touched:
+            if any(_touches(leaf, p) for p in paths):
+                sources[leaf] = layer
+    return config, sources
+
+
+def load_config(path: Path | None = None, overrides: Sequence[str] = ()) -> RunConfig:
+    """Load a TOML file (or start empty), apply `a.b=v` overrides in order, validate once."""
+    return load_config_layers(path, overrides)[0]
 
 
 _SET_EXAMPLES: Final = {
