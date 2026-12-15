@@ -11,6 +11,7 @@ from itertools import pairwise
 from typing import Final
 from zoneinfo import ZoneInfo
 
+from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, Calendar, bar_day
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.margin import split_close
@@ -112,16 +113,32 @@ def _validate(
     return stamps, values
 
 
-def daily_points(ts: Sequence[datetime], timeframe: Timeframe) -> list[int]:
-    """Row indices of the daily sample: row 0 plus the last row of each UTC closing day.
+def daily_points(
+    ts: Sequence[datetime], timeframe: Timeframe, calendar: Calendar = ALWAYS_OPEN
+) -> list[int]:
+    """Row indices of the daily sample: the first row plus the last row of each trading day.
 
-    A bar's day is the UTC date of its close (ts + delta - 1 microsecond). On 1d bars every
-    index is kept."""
-    delta = TIMEFRAME_DELTA[timeframe]
+    Without a calendar a bar's day is the UTC date of its close (ts + delta - 1 microsecond), so on
+    1d bars every index is kept. With a session calendar it is bar_day: rows outside the sessions
+    or on non-trading days (a 24/7 benchmark's) are skipped, and a session's last bar stays in its
+    session's day even when it closes after local midnight. The first row is row 0, or with a
+    session calendar the first in-session row, so a 24/7 benchmark's first sampled return does
+    not include the hours before the first session."""
+    stamps = _utc_stamps(ts, "daily_points ts")
     last: dict[date, int] = {}
-    for i, t in enumerate(_utc_stamps(ts, "daily_points ts")):
-        last[(t + delta - _MICROSECOND).date()] = i
-    return sorted({0, *last.values()}) if len(ts) else []
+    first: int | None = None
+    if isinstance(calendar, AlwaysOpen):
+        delta = TIMEFRAME_DELTA[timeframe]
+        for i, t in enumerate(stamps):
+            last[(t + delta - _MICROSECOND).date()] = i
+    else:
+        cache: dict[date, list[tuple[datetime, datetime]]] = {}
+        for i, t in enumerate(stamps):
+            d = bar_day(calendar, t, timeframe, cache)
+            if d is not None:
+                last[d] = i
+                first = i if first is None else first
+    return sorted({first or 0, *last.values()}) if len(ts) else []
 
 
 def _returns(e: Sequence[float]) -> list[float]:
@@ -162,7 +179,10 @@ def _max_dd_days(stamps: Sequence[datetime], e: Sequence[float]) -> float:
 
 
 def curve_stats(
-    ts: Sequence[datetime], equity: Sequence[float], timeframe: Timeframe
+    ts: Sequence[datetime],
+    equity: Sequence[float],
+    timeframe: Timeframe,
+    calendar: Calendar = ALWAYS_OPEN,
 ) -> CurveStats:
     """Compute CurveStats for one curve; raises InvariantError on malformed input."""
     stamps, e = _validate(ts, equity)
@@ -176,7 +196,10 @@ def curve_stats(
     else:
         cagr = (e[-1] / e[0]) ** (1.0 / years) - 1.0
 
-    r = _returns([e[i] for i in daily_points(stamps, timeframe)])
+    pts = [e[i] for i in daily_points(stamps, timeframe, calendar)]
+    if pts[0] <= 0:  # wiped out before the first session: sample the loss from row 0
+        pts = [e[0], *pts]
+    r = _returns(pts)
     vol = sharpe = sortino = _NAN
     if len(r) >= 2:
         sd = _std(r)
@@ -401,6 +424,7 @@ def compute_metrics(
     *,
     pre_tax: EngineResult | None = None,
     ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
+    calendar: Calendar = ALWAYS_OPEN,
 ) -> dict[str, float]:
     """Return every metric as a flat dict of floats (NaN when undefined)."""
     snaps = result.equity
@@ -410,7 +434,7 @@ def compute_metrics(
     m: dict[str, float] = {}
 
     for sfx, curve in (("pre_tax", pre), ("after_tax", after)):
-        st = curve_stats(ts, curve, timeframe)
+        st = curve_stats(ts, curve, timeframe, calendar)
         for fld in fields(st):
             m[f"{fld.name}_{sfx}"] = float(getattr(st, fld.name))
         m[f"final_equity_usdt_{sfx}"] = float(curve[-1])

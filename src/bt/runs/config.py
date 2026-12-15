@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     BaseModel,
@@ -23,6 +24,7 @@ from pydantic import (
 )
 
 from bt.core._renamed import RENAMED_TAX_KEYS, RENAMED_TAX_MODELS
+from bt.core.calendar import ALWAYS_OPEN, Calendar, Parts, SessionCalendar
 from bt.core.errors import ConfigError, DataError
 from bt.core.tax import TaxYear
 from bt.costs.tax import TAX_TARGET_PATTERN
@@ -603,6 +605,95 @@ class DataSection(BaseModel):
         return v
 
 
+_WEEKDAYS: Final = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_SESSION = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _parts(raw: Sequence[str], where: str) -> Parts:
+    out: list[tuple[time, time]] = []
+    for r in raw:
+        m = _SESSION.fullmatch(r)
+        if m is None:
+            raise ConfigError(f"{where}: bad session {r!r}, expected HH:MM-HH:MM")
+        h1, m1, h2, m2 = (int(g) for g in m.groups())
+        out.append((time(h1, m1), time(h2, m2)))
+    return tuple(out)
+
+
+class CalendarSection(BaseModel):
+    """`market.calendar`: weekly sessions in a timezone with holidays and half days.
+
+    Invariants: frozen; tz is an IANA name; `sessions` is non-empty "HH:MM-HH:MM" local parts
+    that do not overlap and do not cross midnight; `weekdays` are three-letter names (default
+    mon-fri), stored in Monday-first order; holidays are sorted and never also half days;
+    half_days replace that day's sessions."""
+
+    model_config = _MODEL
+
+    tz: str
+    sessions: tuple[str, ...]
+    weekdays: tuple[str, ...] = _WEEKDAYS[:5]
+    holidays: tuple[_Day, ...] = ()
+    half_days: dict[str, tuple[str, ...]] = {}
+
+    @field_validator("weekdays")
+    @classmethod
+    def _sort_weekdays(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(
+            sorted(v, key=lambda w: _WEEKDAYS.index(w) if w in _WEEKDAYS else 7)
+        )  # build() rejects unknown
+
+    @field_validator("holidays")
+    @classmethod
+    def _sort_holidays(cls, v: tuple[date, ...]) -> tuple[date, ...]:
+        return tuple(sorted(set(v)))
+
+    @model_validator(mode="after")
+    def _check(self) -> "CalendarSection":
+        self.build()
+        return self
+
+    def build(self) -> SessionCalendar:
+        """The calendar; every invalid value is a ConfigError."""
+        try:
+            tz = ZoneInfo(self.tz)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ConfigError(f"market.calendar.tz: unknown timezone {self.tz!r}") from exc
+        if not self.sessions:
+            raise ConfigError("market.calendar.sessions must not be empty")
+        if not self.weekdays or len(set(self.weekdays)) != len(self.weekdays):
+            raise ConfigError("market.calendar.weekdays must be non-empty and unique")
+        bad = [w for w in self.weekdays if w not in _WEEKDAYS]
+        if bad:
+            raise ConfigError(f"market.calendar.weekdays: unknown {bad}, use {list(_WEEKDAYS)}")
+        parts = _parts(self.sessions, "market.calendar.sessions")
+        weekly = {_WEEKDAYS.index(w): parts for w in self.weekdays}
+        half: dict[date, Parts] = {}
+        for k, v in self.half_days.items():
+            try:
+                half[date.fromisoformat(k)] = _parts(v, f"market.calendar.half_days.{k}")
+            except ValueError as exc:
+                raise ConfigError(f"market.calendar.half_days: bad date {k!r}") from exc
+        both = sorted(set(self.holidays) & set(half))
+        if both:
+            raise ConfigError(f"market.calendar: {both[0]} is both a holiday and a half day")
+        return SessionCalendar(tz, weekly, frozenset(self.holidays), half)
+
+
+class MarketSection(BaseModel):
+    """Market description. Invariants: frozen; `calendar` None means 24/7 UTC days (AlwaysOpen)."""
+
+    model_config = _MODEL
+
+    calendar: CalendarSection | None = None
+
+
+def calendar_of(config: "RunConfig") -> Calendar:
+    """The run's calendar: AlwaysOpen without `market.calendar`."""
+    cal = config.market.calendar
+    return ALWAYS_OPEN if cal is None else cal.build()
+
+
 class RunConfig(BaseModel):
     """A complete, validated run description.
 
@@ -619,12 +710,15 @@ class RunConfig(BaseModel):
     engine: EngineSection = EngineSection()
     data: DataSection = DataSection()
     research: ResearchSection = ResearchSection()
+    market: MarketSection = MarketSection()
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         out = cast("dict[str, object]", handler(self))
         if self.data.source is None:
             out.pop("data", None)  # keeps hashes of runs without a named source unchanged
+        if self.market.calendar is None:
+            out.pop("market", None)  # likewise for runs without a calendar
         return out
 
     @field_validator("params", mode="before")
@@ -909,6 +1003,10 @@ def config_to_toml(config: RunConfig) -> str:
         body: dict[str, object] = data[name]
         sort = name == "params"
         lines = [f"[{name}]"] + [f"{_key(k)} = {_fmt(v, sort)}" for k, v in body.items()]
+        sections.append("\n".join(lines))
+    if "market" in data:
+        cal: dict[str, object] = data["market"]["calendar"]
+        lines = ["[market.calendar]"] + [f"{_key(k)} = {_fmt(v, True)}" for k, v in cal.items()]
         sections.append("\n".join(lines))
     research: dict[str, object] = data["research"]
     sections.append(f"[research]\nregimes = {_fmt(research['regimes'])}")

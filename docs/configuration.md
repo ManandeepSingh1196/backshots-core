@@ -193,6 +193,25 @@ Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
 source = "binance"             # which source in the data folder; can be left out if there's only one
 ```
 
+## [market.calendar]
+
+Optional. Leave it out and a run trades 24/7 on UTC days, as before (and the section is not saved to the run's config or hashed).
+
+```toml
+[market.calendar]
+tz = "America/New_York"                        # IANA name
+sessions = ["09:30-16:00"]                     # local times; several parts a day are allowed
+weekdays = ["mon", "tue", "wed", "thu", "fri"] # the default
+holidays = ["2025-01-01", "2025-07-04"]
+half_days = { "2025-11-28" = ["09:30-13:00"] } # replaces that day's sessions
+```
+
+`sessions` is required. A part must close after it opens (none may cross midnight) and the parts of a day must not overlap. A holiday wins over a half day. A bad timezone, time, date or weekday name, or an unknown key, is a `ConfigError`.
+
+With a calendar, every intraday bar must open inside a session part (`[open, close)`). It may run past the part's close only as the part's last bar. Bars are stored on the UTC timeframe grid, so hourly data for a `09:30-16:00` New York session opens on the UTC hour, at 10:00 through 15:00 local; the hour from 09:00 starts before the open and stops the run with a `DataError`, like any other bar outside the sessions. Use 30-minute bars to keep the first half hour. Daily bars are stamped 00:00 UTC and belong to the trading day of their UTC date. Time between sessions, weekends and holidays are not counted as missing bars. The run window is still `run.start` to `run.end` in UTC dates, and the report's "data covers..." warning compares against the first and last grid bars of the sessions inside it. Daily sampling (Sharpe, volatility, correlation) takes the last in-session bar of each trading day, for the benchmark too, and a session's last bar counts for its session's day even if it closes after midnight.
+
+A date may not be both a holiday and a half day. `weekdays` are saved in Monday-first order. A session part that starts inside a DST gap resolves to the time before the clock change.
+
 ## [research]
 
 These settings are used by `sweep`, `walkforward`, `stress` and `gate`.

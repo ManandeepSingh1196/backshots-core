@@ -37,7 +37,7 @@ from bt.engine.delay import DelayedStrategy as DelayedStrategy
 from bt.engine.loop import EngineConfig, EngineResult
 from bt.execution.slippage import FixedBps, SlippageModel, SqrtImpact
 from bt.research.splits import ResearchAccess, Splits, check_research_access
-from bt.runs.config import RunConfig, resolve_config, universe_symbols
+from bt.runs.config import RunConfig, calendar_of, resolve_config, universe_symbols
 from bt.runs.fingerprint import funding_gaps, window_coverage
 from bt.runs.frames import equity_frame
 from bt.strategy.base import Strategy
@@ -206,6 +206,7 @@ def simulate(
             [i for i in insts if i.kind == InstrumentKind.PERP], cfg.engine.perp_leverage
         )
     market, tf = universe_symbols(cfg)[0][0], cfg.run.timeframe
+    cal = calendar_of(cfg)
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
@@ -233,7 +234,9 @@ def simulate(
     feeds: list[ParquetFeed] = []
 
     def one_pass(p: _TaxParts | None) -> EngineResult:
-        feed = ParquetFeed(catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals)
+        feed = ParquetFeed(
+            catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals, calendar=cal
+        )
         feeds.append(feed)
         model: SlippageModel = SqrtImpact() if scenario.volume_slippage else FixedBps(bps)
         return _engine_pass(
@@ -254,7 +257,13 @@ def simulate(
     result = one_pass(parts)
 
     metrics = compute_metrics(
-        result, tf, initial, cfg.run.report_fx, pre_tax=pre_tax, ramp=_ramp_fractions(cfg)
+        result,
+        tf,
+        initial,
+        cfg.run.report_fx,
+        pre_tax=pre_tax,
+        ramp=_ramp_fractions(cfg),
+        calendar=cal,
     )
     metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
@@ -270,6 +279,7 @@ def simulate(
                     bars["ts"].to_list(),
                     curve,
                     tf,
+                    cal,
                 )
             )
         except InvariantError as exc:
