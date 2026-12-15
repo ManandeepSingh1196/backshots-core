@@ -45,9 +45,17 @@ _NAN: Final = float("nan")
 _DAY: Final = timedelta(days=1)
 _MICROSECOND: Final = timedelta(microseconds=1)
 _DAYS_PER_YEAR: Final = 365.0
+_MEAN_YEAR: Final = timedelta(days=365.2425)  # Gregorian mean year, as in core.calendar
 _TIMEFRAME_DAYS: Final[Mapping[Timeframe, float]] = {
     tf: delta / timedelta(days=1) for tf, delta in TIMEFRAME_DELTA.items()
 }
+
+
+def _years(stamps: Sequence[datetime], timeframe: Timeframe, calendar: Calendar) -> float:
+    """AlwaysOpen: bar count x bar length / 365 days. Session calendar: wall-clock span."""
+    if isinstance(calendar, AlwaysOpen):
+        return (len(stamps) - 1) * _TIMEFRAME_DAYS[timeframe] / _DAYS_PER_YEAR
+    return (stamps[-1] - stamps[0]) / _MEAN_YEAR
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,8 +194,8 @@ def curve_stats(
 ) -> CurveStats:
     """Compute CurveStats for one curve; raises InvariantError on malformed input."""
     stamps, e = _validate(ts, equity)
-    p = float(PERIODS_PER_YEAR["1d"])  # Sharpe, vol and Sortino are on daily returns
-    years = (len(e) - 1) * _TIMEFRAME_DAYS[timeframe] / _DAYS_PER_YEAR
+    p = calendar.periods_per_year("1d")  # Sharpe, vol and Sortino are on daily returns
+    years = _years(stamps, timeframe, calendar)
     total_return = e[-1] / e[0] - 1.0
     if years == 0:
         cagr = _NAN
@@ -201,6 +209,8 @@ def curve_stats(
         pts = [e[0], *pts]
     r = _returns(pts)
     vol = sharpe = sortino = _NAN
+    if p <= 0:  # no trading days a year: annualised ratios are undefined
+        r = []
     if len(r) >= 2:
         sd = _std(r)
         if sd <= _ZERO_SPREAD_REL_TOL * max(abs(_mean(r)), 1e-300):
@@ -441,7 +451,7 @@ def compute_metrics(
         m[f"final_equity_report_{sfx}"] = float(curve[-1] * report_fx)
 
     n = len(snaps)
-    years = (n - 1) * _TIMEFRAME_DAYS[timeframe] / _DAYS_PER_YEAR
+    years = _years(ts, timeframe, calendar)
     m["initial_equity_usdt"] = float(initial_equity)
     m["initial_equity_report"] = float(initial_equity * report_fx)
     m["report_fx"] = float(report_fx)

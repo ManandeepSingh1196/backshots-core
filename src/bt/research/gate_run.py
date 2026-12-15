@@ -11,7 +11,7 @@ import polars as pl
 from pydantic import JsonValue
 
 from bt.analytics.benchmark import BENCHMARK_SYMBOL, benchmark_metrics
-from bt.analytics.metrics import PERIODS_PER_YEAR, daily_points
+from bt.analytics.metrics import daily_points
 from bt.core.calendar import ALWAYS_OPEN, Calendar
 from bt.core.errors import ConfigError, ResearchError
 from bt.data.catalog import Catalog, resolve_source
@@ -314,7 +314,7 @@ def run_gate(
         _daily_returns(fixed.ts, fixed.equity_after_tax, tf, cal),
         post_scores,
         n_trials,
-        PERIODS_PER_YEAR["1d"],
+        cal.periods_per_year("1d"),
     )
 
     # step 9: evidence over every sim, evaluate, write

@@ -6,7 +6,7 @@ Also pins that the BTC benchmark curve is built from bars of the run's own timef
 import datetime as dt
 import itertools
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +17,8 @@ from bt.analytics.metrics import daily_points
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.catalog import Catalog
 from bt.data.validate import KLINE_SCHEMA, TIMEFRAME_DELTA, Timeframe
+from bt.research import gate_run
+from bt.research.deflated import DeflatedSharpe
 from bt.research.gate_run import GatePlan, run_gate
 from bt.research.grid import ParamGrid
 from bt.research.simulate import benchmark_curve, simulate
@@ -126,3 +128,53 @@ def test_benchmark_curve_is_at_the_run_timeframe(tmp_path: Path) -> None:
     assert all(b - a == dt.timedelta(hours=1) for a, b in itertools.pairwise(bts))
     assert len(beq) == len(bts)
     assert len(daily_points(list(bts), "1h")) == 16  # row 0 plus one per UTC day (15 days)
+
+
+def test_gate_deflated_sharpe_uses_the_calendars_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # T111: seven weekly sessions and no holidays -> 7 * 365.2425 / 7 trading days a year
+    _catalog(tmp_path / "data", "1d", 62)
+    cfg = load_config(
+        None,
+        [
+            "run.strategy=ma_cross",
+            f'run.strategies=["{EXAMPLES_SOURCE}"]',
+            "run.start=2023-01-01",
+            f"run.end={END}",
+            "run.timeframe=1d",
+            'universe.symbols=["BTCUSDT", "ETHUSDT"]',
+            "universe.kind=spot",
+            "costs.slippage.model=fixed_bps",
+            "costs.slippage.bps=5",
+            "costs.tax.model=none",
+            "params.fast=5",
+            "params.slow=30",
+            "market.calendar.tz=UTC",
+            'market.calendar.sessions=["00:00-23:59"]',
+            'market.calendar.weekdays=["mon","tue","wed","thu","fri","sat","sun"]',
+        ],
+    )
+    seen: list[float] = []
+    real = gate_run.deflated_sharpe
+
+    def spy(
+        returns: Sequence[float],
+        trial_sharpes: Sequence[float],
+        n_trials: int,
+        periods_per_year: float,
+    ) -> DeflatedSharpe:
+        seen.append(periods_per_year)
+        return real(returns, trial_sharpes, n_trials, periods_per_year)
+
+    monkeypatch.setattr(gate_run, "deflated_sharpe", spy)
+    run_gate(
+        cfg,
+        GRID,
+        prior_trials=1,
+        access="design",
+        plan=PLAN,
+        data_dir=tmp_path / "data",
+        research_dir=tmp_path / "out",
+    )
+    assert seen == [pytest.approx(365.2425, abs=1e-9)]
