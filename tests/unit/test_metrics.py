@@ -3,7 +3,8 @@
 import math
 import pickle
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,6 +21,7 @@ from bt.analytics.metrics import (
     tax_by_fiscal_year,
     yearly_returns,
 )
+from bt.core.calendar import SessionCalendar
 from bt.core.errors import InvariantError
 from bt.core.events import EquitySnapshot, LiquidationRecord, OrderRecord, SkippedOrder
 from bt.core.tax import TaxEvent
@@ -655,3 +657,42 @@ def test_tax_payable_lowers_the_after_tax_and_pre_tax_curves() -> None:
     assert m["final_equity_usdt_after_tax"] == pytest.approx(880.0, abs=1e-9)
     assert m["final_equity_usdt_pre_tax"] == pytest.approx(1000.0 + 300.0 - 120.0, abs=1e-9)
     assert m["tax_payable_end_usdt"] == pytest.approx(120.0, abs=1e-12)
+
+
+# --- T111: annualisation from the calendar ---
+
+_NY_WEEK = {wd: ((time(9, 30), time(16, 0)),) for wd in range(5)}
+_NY = ZoneInfo("America/New_York")
+# One weekday holiday: P = 5 * 365.2425 / 7 - 1 trading days a year.
+_P_NY = 5 * 365.2425 / 7 - 1
+_NY_CAL = SessionCalendar(_NY, _NY_WEEK, frozenset({date(2024, 7, 4)}), {})
+
+
+def test_session_calendar_sharpe_vol_sortino_use_trading_days() -> None:
+    # Mon 2024-01-01 .. Fri 2024-01-05 daily bars; returns +10%, -5%, +10%, -10%.
+    equity = [100.0, 110.0, 104.5, 114.95, 103.455]
+    r = [0.10, 104.5 / 110.0 - 1, 114.95 / 104.5 - 1, 103.455 / 114.95 - 1]
+    mean = sum(r) / 4
+    sd = math.sqrt(sum((x - mean) ** 2 for x in r) / 3)
+    down = math.sqrt(sum(min(x, 0.0) ** 2 for x in r) / 4)
+    st = curve_stats(days(5), equity, "1d", _NY_CAL)
+    assert st.sharpe == pytest.approx(mean / sd * math.sqrt(_P_NY), rel=1e-12)
+    assert st.vol_annual == pytest.approx(sd * math.sqrt(_P_NY), rel=1e-12)
+    assert st.sortino == pytest.approx(mean / down * math.sqrt(_P_NY), rel=1e-12)
+    always = curve_stats(days(5), equity, "1d")
+    assert always.sharpe == pytest.approx(mean / sd * math.sqrt(365.0), rel=1e-12)
+
+
+def test_session_calendar_cagr_spans_wall_clock() -> None:
+    # Two stamps 365.2425 days apart (the mean year); equity doubles -> CAGR 1.0.
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    ts = [t0, t0 + timedelta(days=365.2425)]
+    cal = SessionCalendar(_NY, _NY_WEEK, frozenset(), {})
+    st = curve_stats(ts, [100.0, 200.0], "1d", cal)
+    assert st.cagr == pytest.approx(1.0, abs=1e-12)
+
+
+def test_zero_trading_day_calendar_gives_nan() -> None:
+    cal = SessionCalendar(_NY, {}, frozenset(), {})
+    st = curve_stats(days(5), [100.0, 110.0, 104.5, 114.95, 103.455], "1d", cal)
+    assert all(math.isnan(v) for v in (st.sharpe, st.vol_annual, st.sortino))

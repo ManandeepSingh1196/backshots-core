@@ -38,7 +38,7 @@ def _psr(sr: float, x: float, t: int, g3: float, g4: float) -> float:
     return NormalDist().cdf((sr - x) * math.sqrt(t - 1) / math.sqrt(radicand))
 
 
-def _sr0(finite: list[float], n_trials: int, periods_per_year: int) -> float:
+def _sr0(finite: list[float], n_trials: int, periods_per_year: float) -> float:
     scale = math.sqrt(periods_per_year)
     per = [s / scale for s in finite]
     mean = sum(per) / len(per)
@@ -56,7 +56,7 @@ def deflated_sharpe(
     returns: Sequence[float],
     trial_sharpes: Sequence[float],
     n_trials: int,
-    periods_per_year: int,
+    periods_per_year: float,
 ) -> DeflatedSharpe:
     """Probabilistic and deflated Sharpe of `returns` given `n_trials` tried."""
     finite = [s for s in trial_sharpes if math.isfinite(s)]

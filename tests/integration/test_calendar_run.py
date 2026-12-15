@@ -184,3 +184,12 @@ def test_daily_bar_on_a_sunday_is_a_data_error(tmp_path: Path) -> None:
         run_backtest(
             _daily_cfg("2025-07-11"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
         )
+
+
+def test_years_is_the_wall_clock_span_with_a_calendar(tmp_path: Path) -> None:
+    _catalog(tmp_path / "data", TRADING)
+    res = run_backtest(_cfg(True), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
+    ts = read_run(res.run_dir).equity["ts"].to_list()
+    # first bar Mon 2025-06-30 14:00 UTC, last Fri 2025-07-11 19:00 UTC: 11 days 5 hours
+    assert ts[-1] - ts[0] == dt.timedelta(days=11, hours=5)
+    assert res.metrics["years"] == pytest.approx((11 + 5 / 24) / 365.2425, rel=1e-12)

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import pytest
 
-from bt.analytics.metrics import PERIODS_PER_YEAR, curve_stats, daily_points
+from bt.analytics.metrics import curve_stats, daily_points
 from bt.analytics.report import _window_short  # pyright: ignore[reportPrivateUsage]
 from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, daily_bar_day
 from bt.core.errors import ConfigError, DataError
@@ -147,7 +147,7 @@ def test_curve_wiped_out_before_the_first_session() -> None:
     ts = [_utc(2025, 1, 3) + dt.timedelta(hours=h) for h in range(4 * 24)]
     e = [100.0] + [0.0] * (len(ts) - 1)  # the first in-session row (15) is already zero
     # one daily return of -100%, from row 0, instead of a division by zero
-    p = PERIODS_PER_YEAR["1d"]
+    p = 5 * 365.2425 / 7 - 1  # CAL: five weekly sessions, one weekday holiday a year
     assert curve_stats(ts, e, "1h", CAL).sortino == pytest.approx(-math.sqrt(p), rel=1e-12)
 
 

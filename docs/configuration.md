@@ -210,6 +210,8 @@ half_days = { "2025-11-28" = ["09:30-13:00"] } # replaces that day's sessions
 
 With a calendar, every intraday bar must open inside a session part (`[open, close)`). It may run past the part's close only as the part's last bar. Bars are stored on the UTC timeframe grid, so hourly data for a `09:30-16:00` New York session opens on the UTC hour, at 10:00 through 15:00 local; the hour from 09:00 starts before the open and stops the run with a `DataError`, like any other bar outside the sessions. Use 30-minute bars to keep the first half hour. Daily bars are stamped 00:00 UTC and belong to the trading day of their UTC date. Time between sessions, weekends and holidays are not counted as missing bars. The run window is still `run.start` to `run.end` in UTC dates, and the report's "data covers..." warning compares against the first and last grid bars of the sessions inside it. Daily sampling (Sharpe, volatility, correlation) takes the last in-session bar of each trading day, for the benchmark too, and a session's last bar counts for its session's day even if it closes after midnight.
 
+Annualisation follows the calendar. Sharpe, volatility and Sortino (and the benchmark's Sharpe and the gate's deflated Sharpe) use the square root of the calendar's trading days a year, about 252 for New York, instead of 365. CAGR and the report's `years` come from the wall-clock time between the first and last timestamps. A calendar with no weekly sessions gives NaN for the ratios. Without a calendar everything is as before.
+
 A date may not be both a holiday and a half day. `weekdays` are saved in Monday-first order. A session part that starts inside a DST gap resolves to the time before the clock change.
 
 ## [research]
