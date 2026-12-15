@@ -24,7 +24,7 @@ from pydantic import JsonValue
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import RunError
-from bt.runs.config import RunConfig, config_to_toml
+from bt.runs.config import Layer, RunConfig, config_to_toml
 from bt.runs.fingerprint import DataFingerprint, canonical_json
 from bt.runs.frames import (
     EQUITY_SCHEMA,
@@ -69,6 +69,7 @@ class RunArtifacts:
     orders: pl.DataFrame
     messages: pl.DataFrame
     report: str
+    sources: Mapping[str, Layer] | None = None  # optional sources.json; not hashed
 
 
 def run_hash(config: RunConfig, data: DataFingerprint) -> str:
@@ -150,6 +151,9 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
         _write_parquet(artifacts.orders, tmp / "orders.parquet")
         _write_parquet(artifacts.messages, tmp / "messages.parquet")
         (tmp / "report.txt").write_bytes(artifacts.report.encode("utf-8"))
+        if artifacts.sources is not None:
+            text = json.dumps(dict(artifacts.sources), sort_keys=True, indent=2) + "\n"
+            (tmp / "sources.json").write_bytes(text.encode("utf-8"))
         if final.exists():  # os.rename would silently replace an empty directory
             raise RunError(f"run directory already exists: {final}")
         os.rename(tmp, final)

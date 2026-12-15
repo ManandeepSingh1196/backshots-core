@@ -38,7 +38,14 @@ from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
 from bt.research.splits import Splits, check_window
-from bt.runs.config import RunConfig, RunSection, calendar_of, resolve_config, universe_symbols
+from bt.runs.config import (
+    Layer,
+    RunConfig,
+    RunSection,
+    calendar_of,
+    resolve_config,
+    universe_symbols,
+)
 from bt.runs.fingerprint import (
     DataFingerprint,
     canonical_json,
@@ -367,6 +374,7 @@ def run_backtest(
     data_dir: Path = Path("data"),
     runs_dir: Path = Path("runs"),
     allow_holdout: bool = False,
+    sources: Mapping[str, Layer] | None = None,
 ) -> RunResult:
     """Run one backtest and write its run directory; BtErrors propagate, nothing is written then.
 
@@ -522,6 +530,7 @@ def run_backtest(
         orders=orders_frame(result),
         messages=messages_frame(result),
         report=report,
+        sources=sources,
     )
     run_dir = write_run(runs_dir, run_id, artifacts)
     return RunResult(run_dir, dict(metrics), result.liquidated)

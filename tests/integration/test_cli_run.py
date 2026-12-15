@@ -565,3 +565,24 @@ def test_holdout_error_suggests_flag(tmp_path: Path, fresh_registry: Path) -> No
     res = runner.invoke(app, args)
     assert res.exit_code == 2, res.output
     assert "pass --holdout to `bt run` if you mean it" in " ".join(res.output.split())
+
+
+def test_run_writes_sources(cfg_file: Path, tmp_path: Path) -> None:
+    res = runner.invoke(app, run_args(cfg_file, tmp_path, "--set", "run.seed=5"))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    data = read_run(run_dir)
+    assert data.sources is not None
+    assert data.sources["run.seed"] == "set"
+    assert data.sources["run.start"] == "config"
+    assert data.sources["engine.perp_leverage"] == "default"
+    assert list(json.loads((run_dir / "sources.json").read_text())) == sorted(data.sources)
+    (run_dir / "sources.json").unlink()  # an old run dir still reads
+    assert read_run(run_dir).sources is None
+
+
+def test_run_hash_unchanged_by_sources(cfg_file: Path, tmp_path: Path) -> None:
+    res = runner.invoke(app, run_args(cfg_file, tmp_path))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    assert read_run(run_dir).meta.hash8 == "220dd932"  # same value on main before T112
