@@ -218,7 +218,7 @@ def test_pack_changed_after_load_is_a_run_error(tmp_path: Path) -> None:
 
 
 def test_explicit_pack_layer_with_a_pack_ref_is_refused() -> None:
-    with pytest.raises(ConfigError, match=r"market\.pack"):
+    with pytest.raises(ConfigError, match="not both"):
         load_config_layers(None, [*BASE, f"market.pack={FIXTURE}"], pack={})
     with pytest.raises(ConfigError, match=r"market\.pack"):
         RunConfig.model_validate(

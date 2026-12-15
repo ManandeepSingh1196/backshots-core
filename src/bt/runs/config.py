@@ -981,8 +981,10 @@ def _load_layers(
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
     loaded: Pack | None = None
-    named: tuple[str, Layer] | None = None
-    if pack is None and (named := _named_pack(file_raw, overrides)) is not None:
+    named = _named_pack(file_raw, overrides)
+    if pack is not None and named is not None:
+        raise ConfigError("pass either a pack= layer or a market.pack ref, not both")
+    if named is not None:
         from bt.runs.packs import load_pack  # packs imports this module
 
         loaded = load_pack(named[0])
