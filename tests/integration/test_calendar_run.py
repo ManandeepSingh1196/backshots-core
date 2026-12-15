@@ -92,8 +92,10 @@ def _cfg(calendar: bool, session: str = "10:00-16:00") -> RunConfig:
 def test_calendar_run_end_to_end(tmp_path: Path) -> None:
     _catalog(tmp_path / "data", TRADING)
     res = run_backtest(_cfg(True), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
-    assert res.metrics["missing_bars"] == 0.0  # weekend and holiday are not gaps
-    assert res.metrics["n_bars"] == 9 * 6
+    assert res.metrics["missing_bars"] == pytest.approx(
+        0.0, abs=1e-9
+    )  # weekend and holiday are not gaps
+    assert res.metrics["n_bars"] == pytest.approx(9 * 6, abs=1e-9)
     run = read_run(res.run_dir)
     ts = run.equity["ts"].to_list()
     cal = calendar_of(_cfg(True))
@@ -136,7 +138,7 @@ def test_last_bar_of_a_session_may_run_past_the_close(tmp_path: Path) -> None:
     res = run_backtest(
         _cfg(True, "10:00-15:30"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
     )  # the 15:00 bar is the 30-minute stub of the session
-    assert res.metrics["n_bars"] == 9 * 6
+    assert res.metrics["n_bars"] == pytest.approx(9 * 6, abs=1e-9)
     assert "not the configured window" not in read_run(res.run_dir).report
 
 
@@ -172,7 +174,7 @@ def test_daily_bars_on_trading_days_only(tmp_path: Path) -> None:
     res = run_backtest(
         _daily_cfg("2025-07-11"), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs"
     )
-    assert res.metrics["missing_bars"] == 0.0
+    assert res.metrics["missing_bars"] == pytest.approx(0.0, abs=1e-9)
     assert "not the configured window" not in read_run(res.run_dir).report
 
 
