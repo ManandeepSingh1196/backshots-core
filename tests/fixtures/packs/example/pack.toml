@@ -1,0 +1,7 @@
+[pack]
+name = "example"
+version = "1.2.0"
+base_currency = "USD"
+markets = ["XNYS"]
+last_reviewed = 2025-01-31
+maintainers = ["someone"]

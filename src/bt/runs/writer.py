@@ -35,6 +35,7 @@ from bt.runs.frames import (
     TRADES_SCHEMA,
 )
 from bt.runs.meta import RunMeta, meta_to_json
+from bt.runs.packs import Pack, files_digest
 
 RUN_FILES: Final[tuple[str, ...]] = (
     "config.toml",
@@ -70,6 +71,7 @@ class RunArtifacts:
     messages: pl.DataFrame
     report: str
     sources: Mapping[str, Layer] | None = None  # optional sources.json; not hashed
+    pack: Pack | None = None  # copied to pack/; not hashed (config.market.pack_id is)
 
 
 def run_hash(config: RunConfig, data: DataFingerprint) -> str:
@@ -121,6 +123,16 @@ def _write_parquet(df: pl.DataFrame, path: Path, metadata: Mapping[str, str] | N
     )
 
 
+def _write_pack_copy(pack: Pack, dest: Path) -> None:
+    """Copy the pack's files from fresh reads; RunError if they no longer match `pack.sha256`."""
+    contents = {f: (pack.root / f).read_bytes() for f in pack.files}
+    if files_digest(contents) != pack.sha256:
+        raise RunError(f"pack {pack.name} changed since it was loaded: {pack.root}")
+    dest.mkdir()
+    for f, data in contents.items():
+        (dest / f).write_bytes(data)
+
+
 def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
     """Write all RUN_FILES atomically and return the final directory; never overwrites."""
     if artifacts.meta.run_id != run_id:
@@ -154,6 +166,13 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
         if artifacts.sources is not None:
             text = json.dumps(dict(artifacts.sources), sort_keys=True, indent=2) + "\n"
             (tmp / "sources.json").write_bytes(text.encode("utf-8"))
+        if artifacts.pack is not None:
+            if artifacts.pack.pack_id != artifacts.config.market.pack_id:
+                raise RunError(
+                    f"pack {artifacts.pack.pack_id!r} is not the config's market.pack_id "
+                    f"{artifacts.config.market.pack_id!r}"
+                )
+            _write_pack_copy(artifacts.pack, tmp / "pack")
         if final.exists():  # os.rename would silently replace an empty directory
             raise RunError(f"run directory already exists: {final}")
         os.rename(tmp, final)

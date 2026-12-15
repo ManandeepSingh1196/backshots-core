@@ -10,7 +10,7 @@ uv run bt run --config run.toml --set run.start=2024-01-01 --set params.fast=10
 
 The resolved config, with every default filled in, is saved to each run's folder as `config.toml`. You can rerun it as-is.
 
-Settings come in layers, each overriding the one before: engine defaults, a market pack, a user profile, the config file, then `--set`. Tables merge key by key; a list or a plain value replaces what was there. `bt run` saves which layer set each key in `sources.json` in the run folder (`default`, `pack`, `profile`, `config` or `set`). A list or an inline table such as `costs.tax` counts as one key. Packs and profiles can't be loaded from files yet.
+Settings come in layers, each overriding the one before: engine defaults, a market pack, a user profile, the config file, then `--set`. Tables merge key by key; a list or a plain value replaces what was there. `bt run` saves which layer set each key in `sources.json` in the run folder (`default`, `pack`, `profile`, `config` or `set`). A list or an inline table such as `costs.tax` counts as one key. A market pack is loaded with `market.pack` (see [packs.md](packs.md)); profiles can't be loaded yet.
 
 Here's every section with its defaults.
 
@@ -194,6 +194,13 @@ Slippage (in bps) plus `gap_buffer` is what bots see as `ctx.buy_buffer`.
 [data]
 source = "binance"             # which source in the data folder; can be left out if there's only one
 ```
+
+## [market]
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `pack` | none | A market pack: an installed pack's name, or a folder path (contains `/`, or starts with `.` or `~`). Loaded as the "pack" layer, then dropped. Never saved. See [packs.md](packs.md) |
+| `pack_id` | set by loading | `name version sha256:...` of the pack used. Saved and hashed, so a saved config reproduces the run without the pack |
 
 ## [market.calendar]
 

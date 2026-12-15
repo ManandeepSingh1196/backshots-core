@@ -11,7 +11,7 @@ from bt.analytics.report import WARNING_PREFIX, render_report
 from bt.core.errors import BtError, ConfigError, DataSplitError, RunError, StrategyError
 from bt.engine.backtest import run_backtest
 from bt.research.splits import Splits, check_window
-from bt.runs.config import RunConfig, load_config_layers, resolve_config
+from bt.runs.config import RunConfig, load_run_layers, resolve_config
 from bt.runs.fingerprint import canonical_json
 from bt.runs.reader import read_run, resolve_run_ref
 from bt.strategy.registry import is_example, list_strategies
@@ -82,7 +82,7 @@ def run_cmd(
     console = _console()
     overrides = ([f"run.strategy={strategy}"] if strategy else []) + list(set_values or [])
     try:
-        loaded, sources = load_config_layers(config, overrides)
+        loaded, sources, pack = load_run_layers(config, overrides)
         cfg: RunConfig = with_strategies(loaded, strategies)
         if strategies:  # --strategies is a command-line override too
             sources["run.strategies"] = "set"
@@ -107,7 +107,12 @@ def run_cmd(
         console.print(HOLDOUT_WARNING, style="red", markup=False, soft_wrap=True)
     try:
         result = run_backtest(
-            cfg, data_dir=data_dir, runs_dir=runs_dir, allow_holdout=holdout, sources=sources
+            cfg,
+            data_dir=data_dir,
+            runs_dir=runs_dir,
+            allow_holdout=holdout,
+            sources=sources,
+            pack=pack,
         )
         data = read_run(result.run_dir)
     except ConfigError as e:

@@ -28,7 +28,7 @@ engine defaults
   → command line      --set key=value
 ```
 
-The saved config records which layer set each value, so you can tell a choice you made from a pack default. The pack's name, version and a hash of its contents go into `meta.json` and the run hash. A hash can show that a pack changed but can't bring the old version back, so each run also saves a copy of the pack files it used in its run folder. A run can then be reproduced even after the pack is edited or deleted. The values taken from your profile are saved with the run; the profile's path isn't.
+The saved config records which layer set each value, so you can tell a choice you made from a pack default. The pack's name, version and a hash of its contents (the `pack_id`) are saved under `[market]` in the run's `config.toml`, so they are part of the run hash; they are not in `meta.json`. A hash can show that a pack changed but can't bring the old version back, so each run also saves a copy of the pack files it used in its run folder. A run can then be reproduced even after the pack is edited or deleted. The values taken from your profile are saved with the run; the profile's path isn't.
 
 New keys follow the existing rule. The run hash covers every config field, so each new key has to be dropped from the saved config while it's at its default, the way `EngineSection` does it, and needs a test showing existing run hashes don't change.
 
