@@ -196,7 +196,10 @@ def curve_stats(
     else:
         cagr = (e[-1] / e[0]) ** (1.0 / years) - 1.0
 
-    r = _returns([e[i] for i in daily_points(stamps, timeframe, calendar)])
+    pts = [e[i] for i in daily_points(stamps, timeframe, calendar)]
+    if pts[0] <= 0:  # wiped out before the first session: sample the loss from row 0
+        pts = [e[0], *pts]
+    r = _returns(pts)
     vol = sharpe = sortino = _NAN
     if len(r) >= 2:
         sd = _std(r)

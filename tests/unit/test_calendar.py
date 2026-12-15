@@ -1,12 +1,13 @@
 """Trading calendars (T110): sessions, DST, holidays, periods a year, config section."""
 
 import datetime as dt
+import math
 from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
 
-from bt.analytics.metrics import daily_points
+from bt.analytics.metrics import PERIODS_PER_YEAR, curve_stats, daily_points
 from bt.analytics.report import _window_short  # pyright: ignore[reportPrivateUsage]
 from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, daily_bar_day
 from bt.core.errors import ConfigError, DataError
@@ -140,6 +141,14 @@ def test_daily_points_skip_benchmark_rows_outside_sessions() -> None:
     assert daily_points(ts, "1h", CAL) == [15, 20, 92]
     days = [_utc(2025, 1, d) for d in range(3, 8)]  # daily Fri..Tue
     assert daily_points(days, "1d", CAL) == [0, 3, 4]
+
+
+def test_curve_wiped_out_before_the_first_session() -> None:
+    ts = [_utc(2025, 1, 3) + dt.timedelta(hours=h) for h in range(4 * 24)]
+    e = [100.0] + [0.0] * (len(ts) - 1)  # the first in-session row (15) is already zero
+    # one daily return of -100%, from row 0, instead of a division by zero
+    p = PERIODS_PER_YEAR["1d"]
+    assert curve_stats(ts, e, "1h", CAL).sortino == pytest.approx(-math.sqrt(p), rel=1e-12)
 
 
 def test_daily_points_keep_every_1d_row_over_a_dst_change() -> None:
