@@ -12,13 +12,13 @@ PROFILE_KEYS: Final = frozenset(
 
 
 def _leaves(table: dict[str, object], prefix: str = "") -> list[str]:
-    """Dotted keys down to the first allowed prefix, else down to every leaf."""
+    """Dotted keys down to the first allowed prefix, else every leaf; empty tables add none."""
     out: list[str] = []
     for k, v in table.items():
         key = f"{prefix}{k}"
         if key in PROFILE_KEYS:
             continue
-        if isinstance(v, dict) and v:
+        if isinstance(v, dict):
             out.extend(_leaves(cast("dict[str, object]", v), f"{key}."))
         else:
             out.append(key)

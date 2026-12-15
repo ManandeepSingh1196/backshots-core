@@ -94,3 +94,9 @@ def test_not_saved_and_hash_equal(tmp_path: Path) -> None:
 def test_hash_without_profile_unchanged() -> None:
     cfg = load_config(None, BASE)
     assert "market" not in config_to_toml(cfg)
+
+
+def test_empty_disallowed_table_sets_nothing(tmp_path: Path) -> None:
+    p = tmp_path / "profile.toml"
+    p.write_text("[run]\n[universe]\n", encoding="utf-8")
+    assert load_profile(p) == {"run": {}, "universe": {}}

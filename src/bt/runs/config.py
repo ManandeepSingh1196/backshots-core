@@ -1047,7 +1047,8 @@ def load_config_layers(
     The sources map each dotted leaf key of the saved config to the last layer that set it,
     else "default"; a list or inline-table value is one leaf. Without `pack`, a `market.pack`
     ref in the file or overrides is loaded as the pack layer and replaced by `market.pack_id`;
-    likewise a `market.profile` path is read as the profile layer and dropped."""
+    likewise a `market.profile` path is read as the profile layer and dropped.
+    A `profile=` mapping is trusted as given: only a profile file is held to PROFILE_KEYS."""
     return _load_layers(path, overrides, pack, profile)[:2]
 
 
