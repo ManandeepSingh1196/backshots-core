@@ -95,7 +95,8 @@ class SessionCalendar:
     [] on a holiday (a holiday wins over a half day), else the half day's parts, else the weekly
     parts of its weekday; a half day on a weekday without weekly sessions is a trading day.
     Local times are converted to UTC with the tz's rules, so DST is respected; a part that starts
-    or ends inside a DST gap resolves with fold=0 (the time before the clock change).
+    or ends inside a DST gap resolves with fold=0 (the time before the clock change); a part
+    left empty that day is dropped and parts left overlapping are merged.
 
     periods_per_year(tf): trading days a year x bars per average trading day.
     Trading days a year = weekdays with sessions x 365.2425 / 7, minus the holidays that fall on
@@ -132,7 +133,16 @@ class SessionCalendar:
         def utc(t: time) -> datetime:
             return datetime.combine(d, t, tzinfo=self.tz).astimezone(UTC)
 
-        return sorted((utc(o), utc(c)) for o, c in self._parts(d))
+        # A DST gap can empty or overlap parts once in UTC: drop the empty, merge the overlapping.
+        out: list[tuple[datetime, datetime]] = []
+        for o, c in sorted((utc(o), utc(c)) for o, c in self._parts(d)):
+            if c <= o:
+                continue
+            if out and o < out[-1][1]:
+                out[-1] = (out[-1][0], max(c, out[-1][1]))
+            else:
+                out.append((o, c))
+        return out
 
     def next_trading_day(self, d: date) -> date:
         for k in range(1, _SEARCH_DAYS + 1):
@@ -171,6 +181,28 @@ def daily_bar_day(calendar: Calendar, ts: datetime) -> date:
     if ts.hour == ts.minute == ts.second == ts.microsecond == 0:
         return ts.date()
     return ts.astimezone(calendar.tz).date()
+
+
+def bar_day(
+    calendar: Calendar,
+    ts: datetime,
+    timeframe: Timeframe,
+    cache: dict[date, list[tuple[datetime, datetime]]] | None = None,
+) -> date | None:
+    """The trading day of a bar opening at `ts` (UTC), or None when it is outside the sessions.
+
+    A 1d bar: daily_bar_day, if that is a trading day. An intraday bar: its date in the
+    calendar's timezone, if it opens inside one of that date's sessions ([open, close)).
+    `cache` keeps each day's sessions between calls."""
+    if timeframe == "1d":
+        d = daily_bar_day(calendar, ts)
+        return d if calendar.is_trading_day(d) else None
+    d = ts.astimezone(calendar.tz).date()
+    if cache is None:
+        cache = {}
+    if d not in cache:
+        cache[d] = calendar.sessions(d)
+    return d if any(o <= ts < c for o, c in cache[d]) else None
 
 
 ALWAYS_OPEN: Final = AlwaysOpen()

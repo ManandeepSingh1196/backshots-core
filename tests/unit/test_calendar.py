@@ -7,6 +7,7 @@ import polars as pl
 import pytest
 
 from bt.analytics.metrics import daily_points
+from bt.analytics.report import _window_short  # pyright: ignore[reportPrivateUsage]
 from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, daily_bar_day
 from bt.core.errors import ConfigError, DataError
 from bt.core.types import Instrument, InstrumentKind
@@ -68,9 +69,9 @@ def test_bad_parts_are_config_errors() -> None:
 
 
 def test_periods_per_year_always_open() -> None:
-    assert AlwaysOpen().periods_per_year("1d") == 365.0
-    assert AlwaysOpen().periods_per_year("1h") == 8760.0
-    assert AlwaysOpen().periods_per_year("1m") == 525_600.0
+    assert AlwaysOpen().periods_per_year("1d") == pytest.approx(365.0, abs=1e-9)
+    assert AlwaysOpen().periods_per_year("1h") == pytest.approx(8760.0, abs=1e-9)
+    assert AlwaysOpen().periods_per_year("1m") == pytest.approx(525_600.0, abs=1e-9)
     assert ALWAYS_OPEN.sessions(D(2025, 1, 1)) == [(_utc(2025, 1, 1), _utc(2025, 1, 2))]
     assert ALWAYS_OPEN.next_trading_day(D(2025, 12, 31)) == D(2026, 1, 1)
 
@@ -126,8 +127,56 @@ def test_config_weekday_order_and_holiday_half_day_clash() -> None:
 def test_daily_points_use_calendar_tz() -> None:
     ts = [_utc(2025, 1, 6, h) for h in (13, 14, 15)]  # closes 14:00, 15:00, 16:00 UTC
     assert daily_points(ts, "1h") == [0, 2]
-    tokyo = SessionCalendar(ZoneInfo("Asia/Tokyo"), {}, frozenset(), {})  # 15:00 UTC is Tokyo 00:00
-    assert daily_points(ts, "1h", tokyo) == [0, 1, 2]
+    allday = ((T(0), T(23, 59)),)
+    tokyo = SessionCalendar(ZoneInfo("Asia/Tokyo"), {0: allday, 1: allday}, frozenset(), {})
+    assert daily_points(ts, "1h", tokyo) == [0, 1, 2]  # 15:00 UTC is Tuesday 00:00 in Tokyo
+
+
+def test_daily_points_skip_benchmark_rows_outside_sessions() -> None:
+    # 24/7 hourly rows Fri 3 Jan .. Mon 6 Jan 2025: the last in-session rows are Fri 15:00 and
+    # Mon 15:00 New York (20:00 UTC); weekend and overnight rows are skipped
+    ts = [_utc(2025, 1, 3) + dt.timedelta(hours=h) for h in range(4 * 24)]
+    assert daily_points(ts, "1h", CAL) == [0, 20, 92]
+    days = [_utc(2025, 1, d) for d in range(3, 8)]  # daily Fri..Tue
+    assert daily_points(days, "1d", CAL) == [0, 3, 4]
+
+
+def test_daily_points_keep_every_1d_row_over_a_dst_change() -> None:
+    fri_sun = {wd: ((T(8), T(16)),) for wd in (4, 5, 6)}
+    london = SessionCalendar(ZoneInfo("Europe/London"), fri_sun, frozenset(), {})
+    assert daily_points([_utc(2025, 10, d) for d in (24, 25, 26)], "1d", london) == [0, 1, 2]
+
+
+def test_daily_points_keep_a_last_bar_past_midnight_in_its_day() -> None:
+    week = {wd: ((T(9), T(23, 59)),) for wd in range(5)}
+    kolkata = SessionCalendar(ZoneInfo("Asia/Kolkata"), week, frozenset(), {})
+    ts = [_utc(2025, 1, 3, h) for h in (16, 17, 18)]  # Fri 21:30, 22:30, 23:30 local
+    assert daily_points(ts, "1h", kolkata) == [0, 2]
+
+
+def test_sessions_in_a_dst_gap_are_dropped_or_merged() -> None:
+    gap = SessionCalendar(NY, {6: ((T(2, 30), T(3)),)}, frozenset(), {})
+    assert gap.sessions(D(2025, 3, 9)) == []
+    assert gap.sessions(D(2025, 3, 2)) == [(_utc(2025, 3, 2, 7, 30), _utc(2025, 3, 2, 8))]
+    split = SessionCalendar(NY, {6: ((T(2), T(2, 30)), (T(3), T(3, 30)))}, frozenset(), {})
+    assert split.sessions(D(2025, 3, 9)) == [(_utc(2025, 3, 9, 7), _utc(2025, 3, 9, 7, 30))]
+
+
+def _short(sets: list[str], hours: range, day: tuple[int, int, int]) -> bool:
+    cfg = load_config(None, ["run.strategy=buy_hold", "run.timeframe=1h", *sets])
+    return _window_short(cfg, [_utc(*day, h) for h in hours])
+
+
+def test_window_uses_the_utc_bar_grid_and_the_utc_window() -> None:
+    utc = ["run.start=2025-01-06", "run.end=2025-01-06", "market.calendar.tz=UTC"]
+    utc.append('market.calendar.sessions=["09:30-16:00"]')
+    assert not _short(utc, range(10, 16), (2025, 1, 6))  # hourly bars 10:00 .. 15:00
+    assert _short(utc, range(11, 16), (2025, 1, 6))
+    # Tokyo 00:00-06:00 on Tuesday is Monday 15:00-21:00 UTC, inside a Monday-only run
+    tokyo = ["run.start=2025-07-07", "run.end=2025-07-07", "market.calendar.tz=Asia/Tokyo"]
+    tokyo.append('market.calendar.sessions=["00:00-06:00"]')
+    assert not _short(tokyo, range(15, 21), (2025, 7, 7))
+    assert _short(tokyo, range(15, 20), (2025, 7, 7))
 
 
 _RAW = [

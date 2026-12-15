@@ -51,6 +51,8 @@ _FY_KEY: Final = re.compile(
 )
 _ANSI: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DAY: Final = timedelta(days=1)
+_MICRO: Final = timedelta(microseconds=1)
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _fin(x: float) -> bool:
@@ -502,17 +504,33 @@ def _window_short(config: RunConfig, ts: Sequence[datetime]) -> bool:
         first_ok = _midnight(run.start)
         last_ok = _midnight(run.end) + _DAY - TIMEFRAME_DELTA[run.timeframe]
         return ts[0] != first_ok or ts[-1] < last_ok
-    days = [run.start + timedelta(days=k) for k in range((run.end - run.start).days + 1)]
-    trading = [d for d in days if cal.is_trading_day(d)]
-    if not trading:
-        return True
     if run.timeframe == "1d":
+        days = [run.start + timedelta(days=k) for k in range((run.end - run.start).days + 1)]
+        trading = [d for d in days if cal.is_trading_day(d)]
+        if not trading:
+            return True
         return daily_bar_day(cal, ts[0]) != trading[0] or daily_bar_day(cal, ts[-1]) < trading[-1]
+    # The run selects bars by UTC date, so clip each local day's sessions to the UTC window and
+    # expect the first and last bar of the UTC timeframe grid (the catalogue's) inside them.
     delta = TIMEFRAME_DELTA[run.timeframe]
-    first_ok = cal.sessions(trading[0])[0][0]
-    o, c = cal.sessions(trading[-1])[-1]
-    last_ok = o + (-(-(c - o) // delta) - 1) * delta  # open of the session's last bar
-    return ts[0] != first_ok or ts[-1] < last_ok
+    lo, hi = _midnight(run.start), _midnight(run.end) + _DAY
+    edges: list[tuple[datetime, datetime]] = []
+    for k in range(-1, (run.end - run.start).days + 2):
+        for o, c in cal.sessions(run.start + timedelta(days=k)):
+            first, last = _ceil(max(o, lo), delta), _floor(min(c, hi) - _MICRO, delta)
+            if first <= last:
+                edges.append((first, last))
+    if not edges:
+        return True
+    return ts[0] != edges[0][0] or ts[-1] < edges[-1][1]
+
+
+def _floor(t: datetime, delta: timedelta) -> datetime:
+    return t - (t - _EPOCH) % delta
+
+
+def _ceil(t: datetime, delta: timedelta) -> datetime:
+    return t + (_EPOCH - t) % delta
 
 
 def _midnight(d: date) -> datetime:

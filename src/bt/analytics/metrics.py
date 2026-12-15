@@ -11,7 +11,7 @@ from itertools import pairwise
 from typing import Final
 from zoneinfo import ZoneInfo
 
-from bt.core.calendar import ALWAYS_OPEN, Calendar
+from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, Calendar, bar_day
 from bt.core.clock import ensure_utc
 from bt.core.errors import InvariantError, TimezoneError
 from bt.core.margin import split_close
@@ -116,14 +116,24 @@ def _validate(
 def daily_points(
     ts: Sequence[datetime], timeframe: Timeframe, calendar: Calendar = ALWAYS_OPEN
 ) -> list[int]:
-    """Row indices of the daily sample: row 0 plus the last row of each closing trading day.
+    """Row indices of the daily sample: row 0 plus the last row of each trading day.
 
-    A bar's day is the date, in the calendar's timezone, of its close (ts + delta - 1
-    microsecond); for AlwaysOpen that is the UTC date. On 1d bars every index is kept."""
-    delta = TIMEFRAME_DELTA[timeframe]
+    Without a calendar a bar's day is the UTC date of its close (ts + delta - 1 microsecond), so on
+    1d bars every index is kept. With a session calendar it is bar_day: rows outside the sessions
+    or on non-trading days (a 24/7 benchmark's) are skipped, and a session's last bar stays in its
+    session's day even when it closes after local midnight."""
+    stamps = _utc_stamps(ts, "daily_points ts")
     last: dict[date, int] = {}
-    for i, t in enumerate(_utc_stamps(ts, "daily_points ts")):
-        last[(t + delta - _MICROSECOND).astimezone(calendar.tz).date()] = i
+    if isinstance(calendar, AlwaysOpen):
+        delta = TIMEFRAME_DELTA[timeframe]
+        for i, t in enumerate(stamps):
+            last[(t + delta - _MICROSECOND).date()] = i
+    else:
+        cache: dict[date, list[tuple[datetime, datetime]]] = {}
+        for i, t in enumerate(stamps):
+            d = bar_day(calendar, t, timeframe, cache)
+            if d is not None:
+                last[d] = i
     return sorted({0, *last.values()}) if len(ts) else []
 
 

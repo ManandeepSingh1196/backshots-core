@@ -9,7 +9,7 @@ from typing import Protocol
 import numpy as np
 import polars as pl
 
-from bt.core.calendar import AlwaysOpen, Calendar, daily_bar_day
+from bt.core.calendar import AlwaysOpen, Calendar, bar_day
 from bt.core.clock import ensure_utc
 from bt.core.errors import DataError, InvariantError, LookAheadError, TimezoneError
 from bt.core.types import Bar, FundingEvent, Instrument, InstrumentKind, Step
@@ -313,16 +313,10 @@ class ParquetFeed:
     ) -> None:
         if calendar is None or isinstance(calendar, AlwaysOpen):
             return
-        by_day: dict[date, list[tuple[datetime, datetime]]] = {}
+        cache: dict[date, list[tuple[datetime, datetime]]] = {}
         for ts in kept["ts"].to_list():
             ts = ensure_utc(ts, "kline ts")
-            if timeframe == "1d":
-                ok = calendar.is_trading_day(daily_bar_day(calendar, ts))
-            else:
-                day = ts.astimezone(calendar.tz).date()
-                if day not in by_day:
-                    by_day[day] = calendar.sessions(day)
-                ok = any(o <= ts < c for o, c in by_day[day])
+            ok = bar_day(calendar, ts, timeframe, cache) is not None
             if not ok:
                 raise DataError(
                     f"{inst.symbol} bar at {ts.isoformat()} is outside the calendar's sessions"
