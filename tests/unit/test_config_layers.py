@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from bt.core.errors import ConfigError
-from bt.runs.config import config_to_toml, load_config, load_config_layers
+from bt.runs.config import SUBTABLES, config_to_toml, load_config, load_config_layers
 
 BASE = ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"]
 
@@ -83,3 +83,43 @@ def test_every_saved_key_has_a_source() -> None:
     assert "run.seed" in src
     assert "research.regimes" in src
     assert len(src) == len(set(src))
+
+
+def test_table_valued_set_replaces_earlier_provenance() -> None:
+    _, src = load_config_layers(
+        None,
+        [*BASE, "engine={order_ttl_bars=3}"],
+        pack={"engine": {"rebalance_band": 0.1}},
+        profile={"engine": {"perp_leverage": 3.0}},
+    )
+    assert src["engine.order_ttl_bars"] == "set"
+    assert src["engine.rebalance_band"] == "default"  # the table was replaced
+    assert src["engine.perp_leverage"] == "default"
+
+
+def test_later_scalar_over_table_replaces_then_validates() -> None:
+    # profile replaces the pack's table with a scalar: the merge is TOML-like, validation decides
+    with pytest.raises(ConfigError):
+        load_config_layers(
+            None, BASE, pack={"engine": {"order_ttl_bars": 2}}, profile={"engine": 5}
+        )
+    cfg, src = load_config_layers(
+        None,
+        BASE,
+        pack={"universe": {"symbols": ["AAAUSDT"]}},
+        profile={"universe": {"symbols": ["BBBUSDT"]}},
+    )
+    assert cfg.universe.symbols == ("BBBUSDT",)
+    assert src["universe.symbols"] == "profile"
+
+
+def test_subtables_match_config_to_toml_headers() -> None:
+    cfg, _ = load_config_layers(
+        None, [*BASE, 'market.calendar={tz="UTC",sessions=["09:00-17:00"]}']
+    )
+    headers = {
+        tuple(line[1:-1].split("."))
+        for line in config_to_toml(cfg).splitlines()
+        if line.startswith("[") and line.count(".") == 1
+    }
+    assert headers == SUBTABLES

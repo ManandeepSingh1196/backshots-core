@@ -15,9 +15,10 @@ from typer.testing import CliRunner
 import bt.cli.run as cli_run
 import bt.engine.backtest as bt_backtest
 from bt.cli.main import app
-from bt.core.errors import StrategyError
+from bt.core.errors import RunError, StrategyError
 from bt.data.catalog import Catalog
 from bt.research.simulate import simulate
+from bt.runs.config import saved_leaves
 from bt.runs.frames import EQUITY_SCHEMA
 from bt.runs.reader import read_run
 from bt.runs.writer import RUN_FILES
@@ -586,3 +587,45 @@ def test_run_hash_unchanged_by_sources(cfg_file: Path, tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     (run_dir,) = visible(tmp_path / "runs")
     assert read_run(run_dir).meta.hash8 == "220dd932"  # same value on main before T112
+
+
+def test_sources_match_saved_config_after_resolve(tmp_path: Path) -> None:
+    cfg = tmp_path / "r.toml"
+    cfg.write_text(
+        '[run]\nstrategy = "ma_cross"\nstart = 2024-01-01\nend = 2024-01-05\n'
+        '[universe]\nspot = ["AAAUSDT"]\n[params]\nfast = 2\n'
+    )
+    res = runner.invoke(app, run_args(cfg, tmp_path, "--set", "params.slow=4"))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    data = read_run(run_dir)
+    assert data.sources is not None
+    assert set(data.sources) == set(saved_leaves(data.config))
+    assert "universe.spot" not in data.sources
+    assert data.sources["universe.symbols"] == "config"
+    assert data.sources["universe.kind"] == "config"
+    assert data.sources["params.fast"] == "config"
+    assert data.sources["params.slow"] == "set"
+    assert data.sources["params.alloc"] == "set"  # filled in by resolve_config
+
+
+def test_strategies_flag_marks_run_strategies_set(tmp_path: Path, fresh_registry: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "t079_user.py").write_text(USER_STRATEGY)
+    res = runner.invoke(app, _ew_run(tmp_path, "--strategies", str(src)))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    sources = read_run(run_dir).sources
+    assert sources is not None
+    assert sources["run.strategies"] == "set"
+    assert sources["run.strategy"] == "set"  # `bt run equal_weight`
+
+
+def test_bad_sources_values_refused(cfg_file: Path, tmp_path: Path) -> None:
+    res = runner.invoke(app, run_args(cfg_file, tmp_path))
+    assert res.exit_code == 0, res.output
+    (run_dir,) = visible(tmp_path / "runs")
+    (run_dir / "sources.json").write_text('{"run.seed": "nowhere"}')
+    with pytest.raises(RunError, match=r"sources\.json"):
+        read_run(run_dir)

@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from typing import Final, get_args
 
 import polars as pl
 
@@ -44,6 +45,7 @@ from bt.runs.config import (
     RunSection,
     calendar_of,
     resolve_config,
+    saved_leaves,
     universe_symbols,
 )
 from bt.runs.fingerprint import (
@@ -368,6 +370,32 @@ def _engine_pass(
     )
 
 
+_LAYER_ORDER: Final[tuple[Layer, ...]] = get_args(Layer)
+
+
+def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[str, Layer]:
+    """`sources` re-keyed to the leaves config.toml saves once resolve_config has run: filled-in
+    params take the layer that set `params`, a moved universe list keeps its layer."""
+    leaves = saved_leaves(resolved)
+    moved: list[Layer] = [sources[k] for k in ("universe.spot", "universe.perp") if k in sources]
+    params: list[Layer] = [v for k, v in sources.items() if k.startswith("params.")]
+    out: dict[str, Layer] = {}
+    for leaf in leaves:
+        if (
+            leaf in ("universe.symbols", "universe.kind")
+            and moved
+            and "universe.spot" not in leaves
+        ):
+            out[leaf] = max(moved, key=_LAYER_ORDER.index)
+        elif leaf in sources:
+            out[leaf] = sources[leaf]
+        elif leaf.startswith("params.") and params:
+            out[leaf] = max(params, key=_LAYER_ORDER.index)
+        else:
+            out[leaf] = "default"
+    return out
+
+
 def run_backtest(
     config: RunConfig,
     *,
@@ -381,6 +409,7 @@ def run_backtest(
     The window is checked against the data split before any data is read: it may not reach the
     holdout set unless `allow_holdout` is True."""
     cfg = resolve_config(config)
+    saved = None if sources is None else _project_sources(sources, cfg)
     check_window(
         cfg.run.start,
         cfg.run.end,
@@ -530,7 +559,7 @@ def run_backtest(
         orders=orders_frame(result),
         messages=messages_frame(result),
         report=report,
-        sources=sources,
+        sources=saved,
     )
     run_dir = write_run(runs_dir, run_id, artifacts)
     return RunResult(run_dir, dict(metrics), result.liquidated)

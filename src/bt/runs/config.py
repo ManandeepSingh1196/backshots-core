@@ -866,19 +866,19 @@ def _paths(raw: object, prefix: tuple[str, ...] = ()) -> set[str]:
     return {".".join(prefix)}
 
 
-def _saved_leaves(config: RunConfig) -> list[str]:
+# the [a.b] sub-tables config_to_toml writes; every other value is one leaf
+SUBTABLES: Final = frozenset(
+    (("research", "splits"), ("research", "walk"), ("research", "gate"), ("market", "calendar"))
+)
+
+
+def saved_leaves(config: RunConfig) -> list[str]:
     """Dotted leaf keys of config_to_toml's table: lists and inline tables are one leaf."""
     doc = tomllib.loads(config_to_toml(config))
-    tables = {
-        ("research", "splits"),
-        ("research", "walk"),
-        ("research", "gate"),
-        ("market", "calendar"),
-    }
     out: list[str] = []
     for sec, body in doc.items():
         for k, v in cast("dict[str, object]", body).items():
-            if (sec, k) in tables:
+            if (sec, k) in SUBTABLES:
                 out += [f"{sec}.{k}.{x}" for x in cast("dict[str, object]", v)]
             else:
                 out.append(f"{sec}.{k}")
@@ -922,6 +922,9 @@ def load_config_layers(
     for o in overrides:
         keys, value = parse_override(o)
         _apply(raw, keys, value)
+        under = ".".join(keys) + "."  # the value replaced whatever tables sat below this key
+        set_paths = {p for p in set_paths if not p.startswith(under)}
+        touched = [(ly, {p for p in ps if not p.startswith(under)}) for ly, ps in touched]
         set_paths |= _paths(value, keys)
     touched.append(("set", set_paths))
     try:
@@ -929,7 +932,7 @@ def load_config_layers(
     except ValidationError as exc:
         raise ConfigError(_describe_errors(exc)) from exc
     sources: dict[str, Layer] = {}
-    for leaf in _saved_leaves(config):
+    for leaf in saved_leaves(config):
         sources[leaf] = "default"
         for layer, paths in touched:
             if any(_touches(leaf, p) for p in paths):

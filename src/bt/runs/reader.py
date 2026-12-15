@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 import polars as pl
 
@@ -114,7 +114,10 @@ def _sources(run_dir: Path) -> dict[str, Layer] | None:
         raw: object = json.loads(_text(run_dir, "sources.json"))
         if not isinstance(raw, dict):
             raise TypeError("must be a JSON object")
-        return cast("dict[str, Layer]", raw)
+        out = cast("dict[str, Layer]", raw)
+        if not all(v in get_args(Layer) for v in out.values()):
+            raise ValueError("values must be layer names")
+        return out
     except (ValueError, TypeError) as exc:
         raise RunError(f"cannot parse sources.json in {run_dir}: {exc}") from exc
 
