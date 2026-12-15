@@ -133,10 +133,11 @@ def test_daily_points_use_calendar_tz() -> None:
 
 
 def test_daily_points_skip_benchmark_rows_outside_sessions() -> None:
-    # 24/7 hourly rows Fri 3 Jan .. Mon 6 Jan 2025: the last in-session rows are Fri 15:00 and
-    # Mon 15:00 New York (20:00 UTC); weekend and overnight rows are skipped
+    # 24/7 hourly rows Fri 3 Jan .. Mon 6 Jan 2025: the sample starts at the first in-session
+    # row (Fri 10:00 New York, 15:00 UTC) and takes the last ones of Fri and Mon (15:00 local);
+    # overnight and weekend rows are skipped
     ts = [_utc(2025, 1, 3) + dt.timedelta(hours=h) for h in range(4 * 24)]
-    assert daily_points(ts, "1h", CAL) == [0, 20, 92]
+    assert daily_points(ts, "1h", CAL) == [15, 20, 92]
     days = [_utc(2025, 1, d) for d in range(3, 8)]  # daily Fri..Tue
     assert daily_points(days, "1d", CAL) == [0, 3, 4]
 
