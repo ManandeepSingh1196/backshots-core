@@ -1,0 +1,28 @@
+[[charges]]
+name = "brokerage"
+applies_to = ["spot"]
+side = "both"
+on = "notional"
+rate = 0.0003
+effective_from = 2020-01-01
+effective_to = 2025-03-31
+source = "https://example.org/fees-2020"
+
+[[charges]]
+name = "brokerage"
+applies_to = ["spot"]
+side = "both"
+on = "notional"
+rate = 0.0004
+effective_from = 2025-04-01
+source = "https://example.org/fees-2025"
+
+[[charges]]
+name = "sales_tax"
+applies_to = ["*"]
+side = "both"
+on = "charges"
+of = ["brokerage"]
+rate = 0.18
+effective_from = 2020-01-01
+source = "https://example.org/tax"

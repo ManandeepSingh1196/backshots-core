@@ -59,6 +59,7 @@ def test_run_copies_pack_and_reproduces_from_saved_config(tmp_path: Path) -> Non
     assert sorted(p.name for p in (run_dir / "pack").iterdir()) == [
         "SOURCES.md",
         "calendar.toml",
+        "charges.toml",
         "pack.toml",
     ]
     data = read_run(run_dir)
