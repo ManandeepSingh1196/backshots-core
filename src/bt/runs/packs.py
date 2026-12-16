@@ -1,8 +1,8 @@
 """Market packs: a folder of settings for one market, loaded into the config's "pack" layer.
 
 A pack folder holds `pack.toml` (metadata), optionally `calendar.toml` (the keys of
-`[market.calendar]`) and `SOURCES.md`. Other `*.toml` files (charges, tax, contracts) are copied
-into runs and hashed, but nothing reads them yet.
+`[market.calendar]`), `charges.toml` (the `[[charges]]` rows) and `SOURCES.md`. Other `*.toml`
+files (tax, contracts) are copied into runs and hashed, but nothing reads them yet.
 """
 
 import hashlib
@@ -19,6 +19,7 @@ from typing import Final, cast
 from pydantic import ValidationError
 
 from bt.core.errors import ConfigError
+from bt.costs.charges import ChargeRow, ChargeSchedule, parse_charge_rows
 
 ENTRY_POINT_GROUP: Final = "backshots.packs"
 _NUM = r"(0|[1-9]\d*)"
@@ -37,7 +38,8 @@ class Pack:
 
     Invariants: frozen; `files` are the top-level `*.toml` files and SOURCES.md of `root`, sorted;
     `sha256` covers their names and bytes as read at load time; `layer` holds only
-    `run.base_currency` and `market.calendar` (each if the pack has it) and never `market.pack`.
+    `run.base_currency` and `market.calendar` (each if the pack has it) and never `market.pack`;
+    `charges` are the rows of `charges.toml` (origin "pack").
     """
 
     name: str
@@ -50,6 +52,7 @@ class Pack:
     files: tuple[str, ...]
     sha256: str
     layer: Mapping[str, object]
+    charges: tuple[ChargeRow, ...] = ()
 
     @property
     def pack_id(self) -> str:
@@ -139,6 +142,18 @@ def load_pack(ref: str) -> Pack:
     return _load_root(find_pack(ref), ref)
 
 
+def _charges(contents: Mapping[str, bytes], ref: str) -> tuple[ChargeRow, ...]:
+    if "charges.toml" not in contents:
+        return ()
+    doc = _parse("charges.toml", contents["charges.toml"], ref)
+    if set(doc) - {"charges"}:
+        raise ConfigError(f"pack {ref!r}: charges.toml may only hold [[charges]] tables")
+    try:
+        return parse_charge_rows(doc.get("charges", []), "pack")
+    except ConfigError as exc:
+        raise ConfigError(f"pack {ref!r}: charges.toml: {exc}") from exc
+
+
 def _load_root(root: Path, ref: str) -> Pack:
     try:  # every file is read once: the hash, the parsed values and the run's copy agree
         names = [p.name for p in root.iterdir() if p.is_file() and p.suffix == ".toml"]
@@ -187,6 +202,7 @@ def _load_root(root: Path, ref: str) -> Pack:
         files=files,
         sha256=files_digest(contents),
         layer=layer,
+        charges=_charges(contents, ref),
     )
 
 
@@ -196,7 +212,12 @@ def check_pack(root: Path) -> list[str]:
 
     problems: list[str] = []
     try:
-        cal = _load_root(root, str(root)).layer.get("market")
+        pack = _load_root(root, str(root))
+        cal = pack.layer.get("market")
+        try:
+            ChargeSchedule(pack.charges)
+        except ConfigError as exc:
+            problems.append(f"charges.toml: {exc}")
     except ConfigError as exc:
         problems.append(str(exc))
         cal = None

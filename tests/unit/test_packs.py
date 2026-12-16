@@ -194,7 +194,7 @@ def test_cli_check_list_show(tmp_path: Path, installed: None) -> None:
         "name: example",
         "version: 1.2.0",
         "base_currency: USD",
-        "files: SOURCES.md, calendar.toml, pack.toml",
+        "files: SOURCES.md, calendar.toml, charges.toml, pack.toml",
         "[market.calendar]",
         'tz = "America/New_York"',
         'sessions = ["09:30-16:00"]',
@@ -294,7 +294,7 @@ def test_show_prints_valid_toml_for_any_value(tmp_path: Path) -> None:
     (p / "calendar.toml").write_text('tz = "UTC"\nsessions = [09:30:00]\n')
     res = runner.invoke(app, ["packs", "show", str(p)])
     assert res.exit_code == 0
-    body = res.output[res.output.index("[run]") :]
+    body = res.output[res.output.index("[run]") : res.output.index("charges:")]
     assert tomllib.loads(body) == {
         "run": {"base_currency": "\U0001fa99"},
         "market": {"calendar": {"tz": "UTC", "sessions": [time(9, 30)]}},
@@ -308,3 +308,81 @@ def test_namespace_package_is_refused(installed: None, monkeypatch: pytest.Monke
     monkeypatch.setattr(importlib.resources, "files", no_folder)
     with pytest.raises(ConfigError, match="regular package folder"):
         load_pack("example")
+
+
+def test_pack_loads_charges(tmp_path: Path) -> None:
+    p = load_pack(str(FIXTURE))
+    assert [(r.name, r.origin, r.index) for r in p.charges] == [
+        ("brokerage", "pack", 0),
+        ("brokerage", "pack", 1),
+        ("sales_tax", "pack", 2),
+    ]
+    assert [r.rate for r in p.charges] == [
+        pytest.approx(0.0003, abs=1e-12),
+        pytest.approx(0.0004, abs=1e-12),
+        pytest.approx(0.18, abs=1e-12),
+    ]
+    plain = _copy(tmp_path)
+    (plain / "charges.toml").unlink()
+    assert load_pack(str(plain)).charges == ()
+
+
+def test_bad_charges_file(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    (p / "charges.toml").write_text("other = 1\n")
+    with pytest.raises(ConfigError, match=r"charges.toml may only hold"):
+        load_pack(str(p))
+    (p / "charges.toml").write_text('charges = "x"\n')
+    with pytest.raises(ConfigError, match=r"charges.toml: charges must be an array"):
+        load_pack(str(p))
+    (p / "charges.toml").write_text("[[charges]]\nname = 'a'\n")
+    with pytest.raises(ConfigError, match=r"charges.toml: charges\[0\] \(a\): missing"):
+        load_pack(str(p))
+    (p / "charges.toml").write_text("[[charges\n")
+    with pytest.raises(ConfigError, match=r"bad charges\.toml"):
+        load_pack(str(p))
+    assert any("charges.toml" in x for x in check_pack(p))
+
+
+def test_check_pack_reports_overlap(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    assert check_pack(p) == []
+    with (p / "charges.toml").open("a") as fh:
+        fh.write(
+            "[[charges]]\nname = 'brokerage'\napplies_to = ['*']\nside = 'buy'\n"
+            "on = 'notional'\nrate = 0.5\neffective_from = 2024-01-01\nsource = 's'\n"
+        )
+    problems = check_pack(p)
+    assert len(problems) == 1
+    assert "charges[0] (brokerage) and charges[3] (brokerage) overlap" in problems[0]
+    res = runner.invoke(app, ["packs", "check", str(p)])
+    assert res.exit_code == 1
+    assert "overlap" in res.output
+
+
+def test_check_pack_reports_missing_source(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    with (p / "charges.toml").open("a") as fh:
+        fh.write("[[charges]]\nname = 'x'\napplies_to = ['*']\nside = 'buy'\n")
+        fh.write("on = 'notional'\nrate = 0.5\neffective_from = 2024-01-01\n")
+    assert any("charges[3] (x): source is required" in x for x in check_pack(p))
+
+
+def test_show_on_date_lists_rows_in_force() -> None:
+    before = runner.invoke(app, ["packs", "show", str(FIXTURE), "--on", "2025-03-31"])
+    after = runner.invoke(app, ["packs", "show", str(FIXTURE), "--on", "2025-04-01"])
+    allrows = runner.invoke(app, ["packs", "show", str(FIXTURE)])
+    assert before.exit_code == after.exit_code == allrows.exit_code == 0
+    assert "charges in force on 2025-03-31:" in before.output
+    assert "rate = 0.0003" in before.output
+    assert "rate = 0.0004" not in before.output
+    assert "rate = 0.0004" in after.output
+    assert "rate = 0.0003" not in after.output
+    assert "sales_tax" in before.output
+    assert "sales_tax" in after.output
+    assert "rate = 0.0003" in allrows.output
+    assert "rate = 0.0004" in allrows.output
+    none = runner.invoke(app, ["packs", "show", str(FIXTURE), "--on", "2019-01-01"])
+    assert "(none)" in none.output.split("charges in force")[1]
+    bad = runner.invoke(app, ["packs", "show", str(FIXTURE), "--on", "soon"])
+    assert bad.exit_code == 1

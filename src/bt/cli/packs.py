@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from bt.core.errors import ConfigError
+from bt.costs.charges import ChargeRow, ChargeSchedule
 from bt.runs.packs import check_pack, find_pack, installed_pack_results, load_pack
 
 packs_app = typer.Typer(no_args_is_help=True)
@@ -59,12 +60,47 @@ def list_cmd() -> None:
         raise typer.Exit(1)
 
 
+def _charge_line(r: ChargeRow) -> str:
+    base = f"rate = {r.rate}" if r.rate is not None else f"amount = {r.amount}"
+    parts = [
+        f"charges[{r.index}] {json.dumps(r.name, ensure_ascii=False)}",
+        f"applies_to = {list(r.applies_to)}",
+        f"side = {r.side}",
+        f"on = {r.on}",
+        base,
+    ]
+    if r.of:
+        parts.append(f"of = {list(r.of)}")
+    for key, v in (("min", r.min), ("max", r.max)):
+        if v is not None:
+            parts.append(f"{key} = {v}")
+    if r.intraday is not None:
+        parts.append(f"intraday = {str(r.intraday).lower()}")
+    parts.append(f"from {r.effective_from.isoformat()}")
+    if r.effective_to is not None:
+        parts.append(f"to {r.effective_to.isoformat()}")
+    return "  ".join(parts)
+
+
 @packs_app.command("show")
-def show_cmd(ref: Annotated[str, typer.Argument(help="Installed pack name or folder.")]) -> None:
-    """Show a pack's metadata, files and the config values it sets."""
+def show_cmd(
+    ref: Annotated[str, typer.Argument(help="Installed pack name or folder.")],
+    on: Annotated[
+        str | None, typer.Option("--on", help="Only the charge rows in force on this date.")
+    ] = None,
+) -> None:
+    """Show a pack's metadata, files, the config values it sets and its charge rows."""
     console = _console()
     try:
+        day = date.fromisoformat(on) if on is not None else None
+    except ValueError as e:
+        console.print(
+            f"[red]error: --on must be a date like 2025-04-01, got {escape(on or '')}[/red]"
+        )
+        raise typer.Exit(1) from e
+    try:
         p = load_pack(ref)
+        rows = ChargeSchedule(p.charges).in_force(day) if day is not None else p.charges
     except ConfigError as e:
         console.print(f"[red]error: {escape(str(e))}[/red]")
         raise typer.Exit(1) from e
@@ -88,6 +124,11 @@ def show_cmd(ref: Annotated[str, typer.Argument(help="Installed pack name or fol
         for k, v in market["calendar"].items():
             _out(console, f"{k} = {_value(v)}")
     if not p.layer:
+        _out(console, "(none)")
+    _out(console, "charges:" if day is None else f"charges in force on {day.isoformat()}:")
+    for r in rows:
+        _out(console, _charge_line(r))
+    if not rows:
         _out(console, "(none)")
 
 
