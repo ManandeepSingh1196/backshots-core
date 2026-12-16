@@ -108,7 +108,7 @@ def _parse(name: str, data: bytes | None, ref: str) -> dict[str, object]:
         raise ConfigError(f"pack {ref!r}: no {name}")
     try:
         return tomllib.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
         raise ConfigError(f"pack {ref!r}: bad {name}: {exc}") from exc
 
 

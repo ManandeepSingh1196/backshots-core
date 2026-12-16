@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 ParamValue = JsonValue
 
 _KEY_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_BARE_WORD = re.compile(r"^[A-Za-z0-9_.:/+-]+$")
+_BARE_WORD = re.compile(r"^[A-Za-z0-9_.:/+~-]+$")  # ~ for home paths
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -982,7 +982,7 @@ def _load_layers(
             raise ConfigError(f"cannot read config {path}: {exc}") from exc
         try:
             file_raw = tomllib.loads(text)
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, RecursionError) as exc:  # too deeply nested
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
     loaded: Pack | None = None
     named = _named_ref(file_raw, overrides, "pack")

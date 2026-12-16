@@ -40,7 +40,7 @@ def test_precedence_chain(tmp_path: Path) -> None:
     prof = _write(tmp_path, "p.toml", "[engine]\norder_ttl_bars = 3\n")
     f = _write(tmp_path, "c.toml", "[engine]\norder_ttl_bars = 4\n")
     pack = {"engine": {"order_ttl_bars": 2}}
-    ov = [*BASE, f"market.profile={str(prof)!r}".replace("'", '"')]
+    ov = [*BASE, f"market.profile='{prof}'"]
     _, src = load_config_layers(f, ov, pack=pack)
     assert src["engine.order_ttl_bars"] == "config"
     cfg, src = load_config_layers(f, [*ov, "engine.order_ttl_bars=5"], pack=pack)
@@ -69,7 +69,7 @@ def test_bad_profile(tmp_path: Path, text: str, needle: str) -> None:
 
 def test_missing_profile(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"p\.toml"):
-        load_config(None, [*BASE, f'market.profile="{tmp_path / "p.toml"}"'])
+        load_config(None, [*BASE, f"market.profile='{tmp_path / 'p.toml'}'"])
 
 
 def test_allowlist_documented() -> None:
@@ -83,7 +83,7 @@ def test_not_saved_and_hash_equal(tmp_path: Path) -> None:
         "p.toml",
         "[run]\ninitial_equity = 5000\n[costs.slippage]\nmodel='fixed_bps'\nbps = 7\n",
     )
-    with_p = load_config(None, [*BASE, f'market.profile="{prof}"'])
+    with_p = load_config(None, [*BASE, f"market.profile='{prof}'"])
     direct = load_config(
         None, [*BASE, "run.initial_equity=5000", "costs.slippage={model='fixed_bps',bps=7}"]
     )
@@ -100,3 +100,21 @@ def test_empty_disallowed_table_sets_nothing(tmp_path: Path) -> None:
     p = tmp_path / "profile.toml"
     p.write_text("[run]\n[universe]\n", encoding="utf-8")
     assert load_profile(p) == {"run": {}, "universe": {}}
+
+
+def test_deeply_nested_profile_is_a_config_error(tmp_path: Path) -> None:
+    p = tmp_path / "deep.toml"
+    p.write_text("[engine]\nx = " + "[" * 5000 + "]" * 5000 + "\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"deep\.toml"):
+        load_profile(p)
+    c = tmp_path / "deepc.toml"
+    c.write_text("x = " + "[" * 5000 + "]" * 5000 + "\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"deepc\.toml"):
+        load_config(c)
+
+
+def test_home_path_in_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "me.toml").write_text("[run]\ninitial_equity = 4321\n", encoding="utf-8")
+    cfg = load_config(None, [*BASE, "market.profile=~/me.toml"])
+    assert cfg.run.initial_equity == pytest.approx(4321.0, abs=1e-9)

@@ -30,7 +30,7 @@ def load_profile(path: Path) -> dict[str, object]:
     try:
         text = path.read_text(encoding="utf-8")
         table = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:  # too deeply nested
         raise ConfigError(f"bad TOML in profile {path}: {exc}") from exc
     except FileNotFoundError as exc:
         raise ConfigError(f"profile not found: {path}") from exc
