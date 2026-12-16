@@ -70,7 +70,7 @@ class ChargeRow:
     is `("*",)` or distinct instrument kinds; exactly one of `rate` (`0 <= rate < 1`) and
     `amount` (`>= 0`), both finite; `notional` and `charges` rows have a rate, `per_order` and
     `per_security_sold_per_day` rows an amount; `of` is non-empty exactly for `charges` rows;
-    `min`/`max` (`0 <= min <= max`) only on `notional` rows that are not `intraday=True`;
+    `min`/`max` (`0 <= min <= max`) only on `notional` rows;
     `intraday` (`None` means any) is only set on `notional` rows; `per_security_sold_per_day`
     rows have side `sell` or `both`; `effective_to >= effective_from`; a `pack` row has a
     `source`. `index` is the row's position in its table and is used in messages.
@@ -128,8 +128,6 @@ class ChargeRow:
         if self.min is not None or self.max is not None:
             if self.on != "notional":
                 raise bad("min and max need on = 'notional'")
-            if self.intraday is True:
-                raise bad("min and max do not apply to intraday = true rows")
             lo, hi = self.min, self.max
             if (lo is not None and not (math.isfinite(lo) and lo >= 0)) or (
                 hi is not None and not (math.isfinite(hi) and hi >= 0)
@@ -254,6 +252,8 @@ def _parse_row(raw: object, index: int, origin: ChargeOrigin) -> ChargeRow:
     on = text("on")
     if on in _OPTION_ONS:
         raise bad(f"on = {on!r} needs options, roadmap 2.6")
+    if "of" in d and on != "charges":
+        raise bad("of is forbidden unless on = 'charges'")
     side, intraday = text("side"), d.get("intraday", "any")
     if intraday not in ("any", True, False) or (
         not isinstance(intraday, bool) and intraday != "any"
@@ -394,13 +394,39 @@ def _on_charges(rows: Sequence[ChargeRow], bases: Sequence[_Base]) -> list[Charg
     return out
 
 
+def _clamp(v: float, lo: float | None, hi: float | None) -> float:
+    if lo is not None:
+        v = max(v, lo)
+    if hi is not None:
+        v = min(v, hi)
+    return v
+
+
+def _order_charges(
+    rows: Sequence[ChargeRow], kind: InstrumentKind, side: Side, notional: float, intraday: bool
+) -> dict[str, tuple[float, ChargeOrigin]]:
+    """Per charge name, an order of this notional charged as if it were (not) intraday: the
+    `any` rows plus the `true` rows (or the `false` rows), each clamped by its own min/max."""
+    out: dict[str, tuple[float, ChargeOrigin]] = {}
+    for r in rows:
+        if (
+            r.on == "notional"
+            and r.rate is not None
+            and r.intraday in (None, intraday)
+            and _hit(r, kind, side)
+        ):
+            out[r.name] = (_clamp(r.rate * notional, r.min, r.max), r.origin)
+    return out
+
+
 class ChargeModel:
     """Turns fills into `ChargeLine`s in three stages.
 
-    Invariants: pure; the same inputs give the same lines. Rows are picked by the fills' `day`.
-    Fills are charged at the non-intraday rate; `on_day_end` posts the intraday adjustment, so no
-    stage uses what is learned later. `min`/`max` apply per order to the fill-stage lines of a
-    row; they do not apply to the intraday true-up.
+    Invariants: pure; the same inputs give the same lines. Rows are picked by the fills' `day`
+    (an order's by its latest fill day). Fills are charged at the non-intraday rate; `on_day_end`
+    posts the intraday adjustment, so no stage uses what is learned later. `min`/`max` clamp an
+    order's total per charge name. The true-up recharges each order as if it were all intraday,
+    so a name's total over a day is a mix of its two charges and never negative.
     """
 
     def __init__(self, schedule: ChargeSchedule) -> None:
@@ -424,8 +450,13 @@ class ChargeModel:
         return [b.line for b in bases] + _on_charges(rows, bases)
 
     def on_order_done(self, order_id: str, fills: Sequence[FillContext]) -> list[ChargeLine]:
-        """`per_order` amounts, the `min`/`max` adjustment of each notional row, then `charges`
-        rows on those lines. All fills must belong to one order, symbol, kind and side."""
+        """`per_order` amounts, the `min`/`max` adjustment per charge name, then `charges` rows
+        on those lines. All fills must belong to one order, symbol, kind and side.
+
+        The clamp uses the row in force on the order's latest fill day, even if the order's
+        fills span an `effective_from` boundary; the total it clamps is what the fills were
+        charged (each at its own day's rate).
+        """
         if not fills:
             return []
         first = fills[0]
@@ -441,39 +472,46 @@ class ChargeModel:
                 )
         day = max(f.day for f in fills)
         symbol, kind, side = first.symbol, first.kind, first.side
+        rows = self._schedule.in_force(day)
         bases: list[_Base] = []
-        for r in self._schedule.in_force(day):
+        for r in rows:
             if r.on == "per_order" and r.amount is not None and _hit(r, kind, side):
                 bases.append(_Base(_line(r, r.amount, "order", symbol, order_id, day), kind, side))
-        totals: dict[ChargeRow, float] = {}
+        totals: dict[str, float] = {}
         for f in fills:
             for r in self._schedule.in_force(f.day):
                 if (
                     r.on == "notional"
                     and r.rate is not None
-                    and (r.min is not None or r.max is not None)
+                    and r.intraday is not True
                     and _hit(r, kind, side)
                 ):
-                    totals[r] = totals.get(r, 0.0) + r.rate * f.qty * f.price
-        for r, total in totals.items():
-            target = total
-            if r.min is not None:
-                target = max(target, r.min)
-            if r.max is not None:
-                target = min(target, r.max)
-            if target != total:
-                bases.append(
-                    _Base(_line(r, target - total, "order", symbol, order_id, day), kind, side)
-                )
-        return [b.line for b in bases] + _on_charges(self._schedule.in_force(day), bases)
+                    totals[r.name] = totals.get(r.name, 0.0) + r.rate * f.qty * f.price
+        for r in rows:
+            if (
+                r.on == "notional"
+                and (r.min is not None or r.max is not None)
+                and r.intraday is not True
+                and r.name in totals
+                and _hit(r, kind, side)
+            ):
+                total = totals[r.name]
+                adj = _clamp(total, r.min, r.max) - total
+                if adj != 0.0:
+                    bases.append(_Base(_line(r, adj, "order", symbol, order_id, day), kind, side))
+        return [b.line for b in bases] + _on_charges(rows, bases)
 
     def on_day_end(self, day: date, fills: Sequence[FillContext]) -> list[ChargeLine]:
         """Per-security-sold-per-day amounts, the intraday true-up, then `charges` rows on both.
 
-        The true-up, per (symbol, kind): `q = min(bought, sold)` that day; for each side with
-        `q > 0`, `n = q * vwap(that side's fills)` and each name gets
-        `sum(rate * n, intraday=true rows) - sum(rate * n, intraday=false rows)` as one
-        `stage="intraday"` line (zero lines are not emitted).
+        True-up, per (symbol, kind) with `q = min(bought, sold)` that day: each side with
+        `q > 0` gives each of its orders the share `q / side_qty` of its quantity as intraday.
+        Per order and charge name, `delivery` is what the order was charged (the `any` and
+        `false` rows at its notional, clamped by their min/max) and `intraday` is the order
+        recharged as if all intraday (the `any` and `true` rows, clamped by their own min/max).
+        The adjustment is `q / side_qty * (intraday - delivery)`, summed over the side's orders
+        into one `stage="intraday"` line per (name, symbol, side); zero lines are not emitted.
+        An order's fills are those given for `day`.
         """
         for f in fills:
             if f.day != day:
@@ -481,9 +519,8 @@ class ChargeModel:
         rows = self._schedule.in_force(day)
         per_symbol: dict[tuple[str, InstrumentKind], dict[Side, list[FillContext]]] = {}
         for f in fills:
-            per_symbol.setdefault((f.symbol, f.kind), {Side.BUY: [], Side.SELL: []})[f.side].append(
-                f
-            )
+            sides = per_symbol.setdefault((f.symbol, f.kind), {Side.BUY: [], Side.SELL: []})
+            sides[f.side].append(f)
         bases: list[_Base] = []
         for r in rows:
             if r.on != "per_security_sold_per_day" or r.amount is None:
@@ -494,24 +531,25 @@ class ChargeModel:
                         _Base(_line(r, r.amount, "day", symbol, None, day), kind, Side.SELL)
                     )
         for (symbol, kind), sides in per_symbol.items():
-            q = min(sum(f.qty for f in sides[Side.BUY]), sum(f.qty for f in sides[Side.SELL]))
+            qty = {s: sum(f.qty for f in fs) for s, fs in sides.items()}
+            q = min(qty[Side.BUY], qty[Side.SELL])
             if q <= 0:
                 continue
             for side, fs in sides.items():
-                n = q * sum(f.qty * f.price for f in fs) / sum(f.qty for f in fs)
-                net: dict[tuple[str, ChargeOrigin], float] = {}
-                for r in rows:
-                    if (
-                        r.on == "notional"
-                        and r.rate is not None
-                        and r.intraday is not None
-                        and _hit(r, kind, side)
-                    ):
-                        sign = 1.0 if r.intraday else -1.0
-                        net[(r.name, r.origin)] = (
-                            net.get((r.name, r.origin), 0.0) + sign * r.rate * n
-                        )
-                for (name, origin), amount in net.items():
+                share = q / qty[side]
+                orders: dict[str, float] = {}
+                for f in fs:
+                    orders[f.order_id] = orders.get(f.order_id, 0.0) + f.qty * f.price
+                net: dict[str, tuple[float, ChargeOrigin]] = {}
+                for notional in orders.values():
+                    delivery = _order_charges(rows, kind, side, notional, False)
+                    intraday = _order_charges(rows, kind, side, notional, True)
+                    for name in {**delivery, **intraday}:
+                        d, i = delivery.get(name), intraday.get(name)
+                        origin = (i or d or (0.0, "pack"))[1]
+                        diff = (i[0] if i else 0.0) - (d[0] if d else 0.0)
+                        net[name] = (net.get(name, (0.0, origin))[0] + share * diff, origin)
+                for name, (amount, origin) in net.items():
                     if amount != 0.0:
                         line = ChargeLine(name, amount, origin, "intraday", symbol, None, day)
                         bases.append(_Base(line, kind, side))

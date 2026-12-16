@@ -1,9 +1,8 @@
 """Market packs: a folder of settings for one market, loaded into the config's "pack" layer.
 
 A pack folder holds `pack.toml` (metadata), optionally `calendar.toml` (the keys of
-`[market.calendar]`) and `charges.toml` (the `[[charges]]` rows)
-and `SOURCES.md`. Other `*.toml` files (tax, contracts) are copied into runs and hashed, but
-nothing reads them yet.
+`[market.calendar]`), `charges.toml` (the `[[charges]]` rows) and `SOURCES.md`. Other `*.toml`
+files (tax, contracts) are copied into runs and hashed, but nothing reads them yet.
 """
 
 import hashlib

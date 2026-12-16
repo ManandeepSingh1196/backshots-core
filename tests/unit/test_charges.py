@@ -6,6 +6,8 @@ from types import MappingProxyType
 from typing import cast
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from bt.core.errors import ConfigError, InvariantError
 from bt.core.types import InstrumentKind, Side
@@ -180,8 +182,6 @@ def test_effective_dates_pick_the_row_by_fill_day() -> None:
     assert amounts(m.on_fill(fill(day=old)))["b"] == pytest.approx(0.3, abs=TOL)  # 0.0003 * 1000
     assert amounts(m.on_fill(fill(day=new)))["b"] == pytest.approx(0.4, abs=TOL)  # 0.0004 * 1000
     assert m.on_fill(fill(day=date(2019, 12, 31))) == []
-    s = m.on_fill  # silence unused-attr linters
-    assert s is not None
 
 
 def test_in_force_is_inclusive_on_both_ends() -> None:
@@ -237,14 +237,14 @@ BAD: list[tuple[str, dict[str, object], str]] = [
     ("charges amount", row("a", on="charges", of=["b"], amount=1.0), "needs a rate"),
     ("of missing", row("a", on="charges", rate=0.1), "of is required"),
     ("of empty", row("a", on="charges", of=[], rate=0.1), "of is required"),
-    ("of forbidden", row("a", rate=0.1, of=["b"]), "forbidden otherwise"),
+    ("of forbidden", row("a", rate=0.1, of=["b"]), "of is forbidden"),
     ("of type", row("a", on="charges", of="b", rate=0.1), "of must be a list"),
     ("of item type", row("a", on="charges", of=[1], rate=0.1), "of must be a list"),
     ("min per_order", row("a", on="per_order", amount=1.0, min=1.0), "min and max need"),
     ("min > max", row("a", rate=0.1, min=5.0, max=1.0), "above max"),
     ("min negative", row("a", rate=0.1, min=-1.0), "min and max must be"),
     ("min bool", row("a", rate=0.1, min=True), "min must be a number"),
-    ("min with intraday", row("a", rate=0.1, min=1.0, intraday=True), "intraday = true"),
+    ("of empty on notional", row("a", rate=0.1, of=[]), "of is forbidden"),
     ("intraday str", row("a", rate=0.1, intraday="yes"), "intraday must be"),
     ("intraday int", row("a", rate=0.1, intraday=1), "intraday must be"),
     (
@@ -387,3 +387,147 @@ def test_of_across_dates_is_one_name() -> None:
     old = row("b", rate=0.1, effective_to=date(2021, 1, 1))
     new = row("b", rate=0.2, effective_from=date(2021, 1, 2))
     assert len(_s(old, new, row("t", on="charges", of=["b"], rate=0.1)).rows) == 3
+
+
+def _capped(intraday_max: float | None = None) -> ChargeModel:
+    return model(
+        row("brokerage", rate=0.005, max=20.0, intraday=False),
+        row(
+            "brokerage",
+            rate=0.0003,
+            intraday=True,
+            **({"max": intraday_max} if intraday_max else {}),
+        ),
+    )
+
+
+def _day_total(m: ChargeModel, fills: list[FillContext]) -> float:
+    """Everything charged for the day: fill, order and day-end lines, all sides."""
+    by_order: dict[str, list[FillContext]] = {}
+    for f in fills:
+        by_order.setdefault(f.order_id, []).append(f)
+    lines = [ln for f in fills for ln in m.on_fill(f)]
+    lines += [ln for oid, fs in by_order.items() for ln in m.on_order_done(oid, fs)]
+    lines += m.on_day_end(D, fills)
+    return sum(ln.amount for ln in lines)
+
+
+def test_capped_delivery_with_uncapped_intraday_never_negative() -> None:
+    m = _capped()
+    buy = fill(Side.BUY, 1000, 100, symbol="BBB", order_id="b")
+    sell = fill(Side.SELL, 1000, 100, symbol="BBB", order_id="s")
+    # each order: 0.005 * 100,000 = 500 -> clamped to 20 (fill 500, order -480)
+    assert amounts(m.on_fill(buy))["brokerage"] + amounts(m.on_order_done("b", [buy]))[
+        "brokerage"
+    ] == pytest.approx(20.0, abs=TOL)
+    lines = m.on_day_end(D, [buy, sell])
+    # share 1; intraday 0.0003 * 100,000 = 30; delivery 20 -> +10 per side
+    assert sorted((ln.stage, ln.amount) for ln in lines) == [
+        ("intraday", pytest.approx(10.0, abs=TOL)),
+        ("intraday", pytest.approx(10.0, abs=TOL)),
+    ]
+    assert {ln.name for ln in lines} == {"brokerage"}
+    # net 30 per side (20 + 10), never negative
+    assert _day_total(m, [buy, sell]) == pytest.approx(60.0, abs=TOL)
+
+
+def test_capped_delivery_with_capped_intraday_trues_up_to_zero() -> None:
+    m = _capped(intraday_max=20.0)
+    buy = fill(Side.BUY, 1000, 100, order_id="b")
+    sell = fill(Side.SELL, 1000, 100, order_id="s")
+    assert m.on_day_end(D, [buy, sell]) == []  # intraday min(30, 20) = 20 = delivery
+
+
+def test_partial_intraday_share() -> None:
+    m = _capped()
+    buy = fill(Side.BUY, 1000, 100, order_id="b")
+    sell = fill(Side.SELL, 400, 100, order_id="s")
+    lines = m.on_day_end(D, [buy, sell])
+    assert {ln.order_id for ln in lines} == {None}  # day-end lines carry no order
+    got = sorted(ln.amount for ln in lines)
+    # q = 400. Buy: share 0.4, intraday 30, delivery 20 -> 0.4 * 10 = +4.
+    # Sell: share 1, N = 40,000: intraday 12, delivery min(200, 20) = 20 -> -8.
+    assert got == [pytest.approx(-8.0, abs=TOL), pytest.approx(4.0, abs=TOL)]
+    # buy 20 + 4 = 24, sell 20 - 8 = 12
+    assert _day_total(m, [buy, sell]) == pytest.approx(36.0, abs=TOL)
+
+
+def test_intraday_line_is_one_per_name_symbol_side_over_orders() -> None:
+    m = model(row("tt", rate=0.01, intraday=True))
+    fills = [
+        fill(Side.BUY, 5, 100, order_id="b1"),
+        fill(Side.BUY, 5, 100, order_id="b2"),
+        fill(Side.SELL, 5, 100, order_id="s"),
+    ]
+    lines = m.on_day_end(D, fills)
+    # q = 5; buy share 0.5 of each order: 0.5 * 5 + 0.5 * 5 = 5; sell share 1: 5
+    assert [ln.amount for ln in lines] == [pytest.approx(5.0, abs=TOL)] * 2
+
+
+def test_clamp_once_across_an_effective_boundary() -> None:
+    m = model(
+        row("b", rate=0.001, max=20.0, effective_to=date(2025, 3, 31)),
+        row("b", rate=0.001, max=20.0, effective_from=date(2025, 4, 1)),
+    )
+    f1 = fill(qty=10000, price=1, day=date(2025, 3, 31))  # 0.001 * 10,000 = 10
+    f2 = fill(qty=10000, price=3, day=date(2025, 4, 1))  # 0.001 * 30,000 = 30
+    assert amounts(m.on_fill(f1))["b"] == pytest.approx(10.0, abs=TOL)
+    assert amounts(m.on_fill(f2))["b"] == pytest.approx(30.0, abs=TOL)
+    lines = m.on_order_done("o1", [f1, f2])
+    # one clamp of the order total: 10 + 30 = 40 -> 20, adjustment -20
+    assert [(ln.name, ln.day) for ln in lines] == [("b", date(2025, 4, 1))]
+    assert lines[0].amount == pytest.approx(-20.0, abs=TOL)
+
+
+def test_clamp_uses_the_row_in_force_on_the_order_day() -> None:
+    m = model(
+        row("b", rate=0.001, max=5.0, effective_to=date(2025, 3, 31)),
+        row("b", rate=0.001, effective_from=date(2025, 4, 1)),  # no cap any more
+    )
+    f1, f2 = (
+        fill(qty=10000, price=1, day=date(2025, 3, 31)),
+        fill(qty=10, price=1, day=date(2025, 4, 1)),
+    )
+    assert m.on_order_done("o1", [f1, f2]) == []
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    r_del=st.floats(0, 0.9),
+    r_int=st.floats(0, 0.9),
+    cap_del=st.one_of(st.none(), st.floats(0, 500)),
+    cap_int=st.one_of(st.none(), st.floats(0, 500)),
+    floor_int=st.one_of(st.none(), st.floats(0, 5)),
+    orders=st.lists(
+        st.tuples(
+            st.sampled_from([Side.BUY, Side.SELL]),
+            st.lists(st.tuples(st.floats(0.1, 1000), st.floats(0.1, 1000)), min_size=1, max_size=3),
+        ),
+        min_size=1,
+        max_size=5,
+    ),
+)
+def test_property_a_names_day_total_is_never_negative(
+    r_del: float,
+    r_int: float,
+    cap_del: float | None,
+    cap_int: float | None,
+    floor_int: float | None,
+    orders: list[tuple[Side, list[tuple[float, float]]]],
+) -> None:
+    if floor_int is not None and cap_int is not None and floor_int > cap_int:
+        floor_int = cap_int
+    caps_d = {} if cap_del is None else {"max": cap_del}
+    caps_i: dict[str, object] = {} if cap_int is None else {"max": cap_int}
+    if floor_int is not None:
+        caps_i["min"] = floor_int
+    m = model(
+        row("fee", rate=r_del, intraday=False, **caps_d),
+        row("fee", rate=r_int, intraday=True, **caps_i),
+    )
+    fills = [
+        fill(side, qty, price, symbol="AAA", order_id=f"o{i}")
+        for i, (side, legs) in enumerate(orders)
+        for qty, price in legs
+    ]
+    assert _day_total(m, fills) >= -1e-6
