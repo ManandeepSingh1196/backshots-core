@@ -18,7 +18,7 @@ Everything later builds on this, so it comes first. None of it may change the re
 | 0.4 | **Done** in 0.3.0 (`tax_year_start`, `tax_year_tz`). A generic tax year: start date and timezone come from the tax rules instead of being fixed in code | — |
 | 0.5 | **Done.** Config layers with provenance: engine defaults, then a market pack, then a user profile, then the run config, then `--set`. The saved config records which layer set each value | — |
 | 0.6 | **Done.** Market packs: loading a pack from an installed package or a local folder, plus `bt packs list / show / check` | 0.5 |
-| 0.7 | User profiles: loading and validating the personal settings file | 0.5 |
+| 0.7 | **Done.** User profiles: loading and validating the personal settings file | 0.5 |
 | 0.8 | Charge lines: a cost model built from dated charge rows (per fill, per order, per day, and charges on other charges), next to the existing fee model | 0.6 |
 | 0.9 | A rules-based tax model: tax buckets, netting, offsets between buckets, carry-forward and exemptions, as a new model next to the existing ones | 0.4, 0.6 |
 | 0.10 | Report sections for the above: each charge line, tax per bucket per year, and the settings that changed results | 0.8, 0.9 |
