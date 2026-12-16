@@ -1,0 +1,389 @@
+"""Charge rows, schedule and model (ticket T115). Expected numbers are hand-computed."""
+
+import tomllib
+from datetime import UTC, date, datetime
+from types import MappingProxyType
+from typing import cast
+
+import pytest
+
+from bt.core.errors import ConfigError, InvariantError
+from bt.core.types import InstrumentKind, Side
+from bt.costs.charges import (
+    ChargeLine,
+    ChargeModel,
+    ChargeRow,
+    ChargeSchedule,
+    FillContext,
+    parse_charge_rows,
+)
+
+D = date(2025, 3, 3)
+TOL = 1e-9
+
+
+def row(name: str, /, **kw: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "name": name,
+        "applies_to": ["spot"],
+        "side": "both",
+        "on": "notional",
+        "effective_from": date(2020, 1, 1),
+        "source": "x",
+    }
+    return {**base, **kw}
+
+
+def model(*rows: dict[str, object]) -> ChargeModel:
+    return ChargeModel(ChargeSchedule(parse_charge_rows(list(rows), "pack")))
+
+
+def fill(
+    side: Side = Side.BUY,
+    qty: float = 10,
+    price: float = 100,
+    symbol: str = "AAA",
+    order_id: str = "o1",
+    day: date = D,
+    kind: InstrumentKind = InstrumentKind.SPOT,
+) -> FillContext:
+    return FillContext(
+        order_id, symbol, kind, side, qty, price, datetime(2025, 3, 3, 5, tzinfo=UTC), day
+    )
+
+
+def amounts(lines: list[ChargeLine]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for ln in lines:
+        out[ln.name] = out.get(ln.name, 0.0) + ln.amount
+    return out
+
+
+def test_on_fill_notional_and_charges_on_charges() -> None:
+    m = model(
+        row("brokerage", rate=0.0003),
+        row("exchange", rate=0.0000345),
+        row("sales_tax", on="charges", of=["brokerage", "exchange"], rate=0.18),
+    )
+    lines = m.on_fill(fill())  # notional 1000
+    got = amounts(lines)
+    assert got["brokerage"] == pytest.approx(0.3, abs=TOL)  # 0.0003 * 1000
+    assert got["exchange"] == pytest.approx(0.0345, abs=TOL)  # 0.0000345 * 1000
+    assert got["sales_tax"] == pytest.approx(0.06021, abs=TOL)  # 0.18 * 0.3345
+    assert {ln.stage for ln in lines} == {"fill"}
+    assert (lines[0].order_id, lines[0].origin, lines[0].day) == ("o1", "pack", D)
+
+
+def test_non_matching_rows_do_not_charge() -> None:
+    m = model(row("sellonly", side="sell", rate=0.01), row("perp", applies_to=["perp"], rate=0.01))
+    assert m.on_fill(fill()) == []
+
+
+def test_order_min_max_per_order_and_tax_on_adjustment() -> None:
+    m = model(
+        row("brokerage", rate=0.0003, max=20.0),
+        row("flat", on="per_order", amount=5.0),
+        row("sales_tax", on="charges", of=["brokerage"], rate=0.18),
+    )
+    f1, f2 = fill(qty=500, price=100), fill(qty=300, price=100)  # notionals 50,000 and 30,000
+    assert amounts(m.on_fill(f1))["brokerage"] == pytest.approx(15.0, abs=TOL)  # 0.0003 * 50000
+    assert amounts(m.on_fill(f2))["brokerage"] == pytest.approx(9.0, abs=TOL)  # 0.0003 * 30000
+    lines = m.on_order_done("o1", [f1, f2])
+    got = amounts(lines)
+    assert got["brokerage"] == pytest.approx(-4.0, abs=TOL)  # clamp(24, max 20) - 24
+    assert got["flat"] == pytest.approx(5.0, abs=TOL)
+    assert got["sales_tax"] == pytest.approx(-0.72, abs=TOL)  # 0.18 * -4; flat not in of
+    assert {ln.stage for ln in lines} == {"order"}
+
+
+def test_order_min_raises_and_no_line_when_within_bounds() -> None:
+    m = model(row("brokerage", rate=0.0003, min=20.0))
+    f = fill(qty=100, price=100)  # notional 10,000 -> 3
+    assert amounts(m.on_order_done("o1", [f]))["brokerage"] == pytest.approx(17.0, abs=TOL)
+    inside = model(row("brokerage", rate=0.0003, min=1.0, max=20.0))
+    assert inside.on_order_done("o1", [f]) == []  # 3 is inside [1, 20]: no zero line
+
+
+def test_order_edge_cases() -> None:
+    m = model(row("flat", on="per_order", amount=5.0, side="sell"))
+    assert m.on_order_done("o1", []) == []
+    assert m.on_order_done("o1", [fill()]) == []  # a buy
+    with pytest.raises(InvariantError):
+        m.on_order_done("o1", [fill(), fill(symbol="BBB")])
+    with pytest.raises(InvariantError):
+        m.on_order_done("o2", [fill()])
+
+
+def test_day_end_per_security_sold() -> None:
+    m = model(row("dp", on="per_security_sold_per_day", amount=13.5, side="sell"))
+    fills = [
+        fill(Side.SELL, 1, 10, "AAA", "a"),
+        fill(Side.SELL, 2, 10, "AAA", "b"),
+        fill(Side.SELL, 3, 10, "BBB", "c"),
+        fill(Side.BUY, 3, 10, "CCC", "d"),
+    ]
+    lines = m.on_day_end(D, fills)
+    assert [(ln.symbol, ln.amount, ln.stage, ln.order_id) for ln in lines] == [
+        ("AAA", 13.5, "day", None),
+        ("BBB", 13.5, "day", None),
+    ]
+    assert m.on_day_end(D, []) == []
+
+
+def test_day_end_intraday_true_up_and_tax_on_it() -> None:
+    m = model(
+        row("transaction_tax", side="sell", rate=0.001, intraday=False),
+        row("transaction_tax", side="sell", rate=0.00025, intraday=True),
+        row("sales_tax", on="charges", of=["transaction_tax"], rate=0.18),
+    )
+    buy, sell = fill(Side.BUY, 10, 100, order_id="b"), fill(Side.SELL, 6, 110, order_id="s")
+    # fill stage charges only the intraday=false row: 0.001 * 660 = 0.66
+    assert amounts(m.on_fill(sell))["transaction_tax"] == pytest.approx(0.66, abs=TOL)
+    lines = m.on_day_end(D, [buy, sell])
+    tt = [ln for ln in lines if ln.name == "transaction_tax"]
+    assert len(tt) == 1
+    assert (tt[0].stage, tt[0].order_id) == ("intraday", None)
+    # q = min(10, 6) = 6, n = 6 * 110 = 660: 0.00025 * 660 - 0.001 * 660 = -0.495
+    assert tt[0].amount == pytest.approx(-0.495, abs=TOL)
+    tax = [ln for ln in lines if ln.name == "sales_tax"]
+    assert tax[0].amount == pytest.approx(-0.0891, abs=TOL)  # 0.18 * -0.495
+    assert tax[0].stage == "intraday"
+
+
+def test_intraday_uses_vwap_of_the_side_and_skips_unmatched() -> None:
+    m = model(row("tt", rate=0.01, intraday=True))
+    fills = [
+        fill(Side.BUY, 4, 100, order_id="b1"),
+        fill(Side.BUY, 6, 200, order_id="b2"),
+        fill(Side.SELL, 5, 300, order_id="s1"),
+    ]
+    got = m.on_day_end(D, fills)
+    # q = 5; buys vwap = (400 + 1200) / 10 = 160 -> n = 800 -> 8.0; sells n = 5 * 300 = 1500 -> 15.0
+    assert sorted(ln.amount for ln in got) == [
+        pytest.approx(8.0, abs=TOL),
+        pytest.approx(15.0, abs=TOL),
+    ]
+    assert m.on_day_end(D, [fill(Side.BUY)]) == []  # nothing sold: no true-up
+
+
+def test_day_end_rejects_fills_of_another_day() -> None:
+    with pytest.raises(InvariantError):
+        model(row("x", rate=0.1)).on_day_end(D, [fill(day=date(2025, 3, 4))])
+
+
+def test_effective_dates_pick_the_row_by_fill_day() -> None:
+    m = model(
+        row("b", rate=0.0003, effective_to=date(2025, 3, 31)),
+        row("b", rate=0.0004, effective_from=date(2025, 4, 1)),
+    )
+    old, new = date(2025, 3, 31), date(2025, 4, 1)
+    assert amounts(m.on_fill(fill(day=old)))["b"] == pytest.approx(0.3, abs=TOL)  # 0.0003 * 1000
+    assert amounts(m.on_fill(fill(day=new)))["b"] == pytest.approx(0.4, abs=TOL)  # 0.0004 * 1000
+    assert m.on_fill(fill(day=date(2019, 12, 31))) == []
+    s = m.on_fill  # silence unused-attr linters
+    assert s is not None
+
+
+def test_in_force_is_inclusive_on_both_ends() -> None:
+    rows = parse_charge_rows(
+        [row("b", effective_from=date(2025, 1, 1), effective_to=date(2025, 1, 31), rate=0.1)],
+        "pack",
+    )
+    sch = ChargeSchedule(rows)
+    assert len(sch.in_force(date(2025, 1, 1))) == 1
+    assert len(sch.in_force(date(2025, 1, 31))) == 1
+    assert sch.in_force(date(2025, 2, 1)) == ()
+    assert sch.in_force(date(2024, 12, 31)) == ()
+
+
+def test_fill_context_validation() -> None:
+    with pytest.raises(Exception, match="ts"):
+        FillContext("o", "A", InstrumentKind.SPOT, Side.BUY, 1, 1, datetime(2025, 1, 1), D)  # noqa: DTZ001
+    with pytest.raises(InvariantError):
+        fill(qty=0)
+    with pytest.raises(InvariantError):
+        fill(price=float("nan"))
+
+
+# --- validation --------------------------------------------------------------------------------
+
+BAD: list[tuple[str, dict[str, object], str]] = [
+    ("unknown key", row("a", rate=0.1, colour="red"), "unknown key"),
+    ("missing", {"name": "a"}, "missing"),
+    ("name type", row("a", rate=0.1, name=3), "name must be a string"),
+    ("empty name", row("a", rate=0.1, name=""), "name must be"),
+    ("applies_to type", row("a", rate=0.1, applies_to="spot"), "applies_to must be a list"),
+    ("applies_to kind", row("a", rate=0.1, applies_to=["option"]), "applies_to must be"),
+    ("applies_to mix", row("a", rate=0.1, applies_to=["*", "spot"]), "applies_to must be"),
+    ("applies_to dup", row("a", rate=0.1, applies_to=["spot", "spot"]), "applies_to must be"),
+    ("side", row("a", rate=0.1, side="long"), "side must be"),
+    ("side type", row("a", rate=0.1, side=1), "side must be a string"),
+    ("on", row("a", rate=0.1, on="turnover"), "on must be one of"),
+    ("premium", row("a", rate=0.1, on="premium"), "roadmap 2.6"),
+    ("exercise", row("a", rate=0.1, on="exercise_value"), "roadmap 2.6"),
+    ("neither", row("a"), "exactly one of rate and amount"),
+    ("both", row("a", rate=0.1, amount=1.0), "exactly one of rate and amount"),
+    ("rate 1", row("a", rate=1.0), "rate must satisfy"),
+    ("rate negative", row("a", rate=-0.1), "rate must satisfy"),
+    ("rate nan", row("a", rate=float("nan")), "rate must satisfy"),
+    ("rate bool", row("a", rate=True), "rate must be a number"),
+    ("rate str", row("a", rate="0.1"), "rate must be a number"),
+    ("amount negative", row("a", on="per_order", amount=-1), "amount must be >= 0"),
+    ("amount inf", row("a", on="per_order", amount=float("inf")), "amount must be >= 0"),
+    ("amount bool", row("a", on="per_order", amount=False), "amount must be a number"),
+    ("notional amount", row("a", amount=1.0), "needs a rate"),
+    ("per_order rate", row("a", on="per_order", rate=0.1), "needs an amount"),
+    ("per_security rate", row("a", on="per_security_sold_per_day", rate=0.1), "needs an amount"),
+    ("charges amount", row("a", on="charges", of=["b"], amount=1.0), "needs a rate"),
+    ("of missing", row("a", on="charges", rate=0.1), "of is required"),
+    ("of empty", row("a", on="charges", of=[], rate=0.1), "of is required"),
+    ("of forbidden", row("a", rate=0.1, of=["b"]), "forbidden otherwise"),
+    ("of type", row("a", on="charges", of="b", rate=0.1), "of must be a list"),
+    ("of item type", row("a", on="charges", of=[1], rate=0.1), "of must be a list"),
+    ("min per_order", row("a", on="per_order", amount=1.0, min=1.0), "min and max need"),
+    ("min > max", row("a", rate=0.1, min=5.0, max=1.0), "above max"),
+    ("min negative", row("a", rate=0.1, min=-1.0), "min and max must be"),
+    ("min bool", row("a", rate=0.1, min=True), "min must be a number"),
+    ("min with intraday", row("a", rate=0.1, min=1.0, intraday=True), "intraday = true"),
+    ("intraday str", row("a", rate=0.1, intraday="yes"), "intraday must be"),
+    ("intraday int", row("a", rate=0.1, intraday=1), "intraday must be"),
+    (
+        "intraday per_security",
+        row("a", on="per_security_sold_per_day", amount=1.0, intraday=True),
+        "intraday needs",
+    ),
+    ("intraday per_order", row("a", on="per_order", amount=1.0, intraday=False), "intraday needs"),
+    (
+        "per_security buy",
+        row("a", on="per_security_sold_per_day", amount=1.0, side="buy"),
+        "sell or both",
+    ),
+    (
+        "from missing",
+        {k: v for k, v in row("a", rate=0.1).items() if k != "effective_from"},
+        "missing",
+    ),
+    ("from str", row("a", rate=0.1, effective_from="2020-01-01"), "TOML date"),
+    ("from datetime", row("a", rate=0.1, effective_from=datetime(2020, 1, 1)), "TOML date"),  # noqa: DTZ001
+    ("to str", row("a", rate=0.1, effective_to="2020-01-01"), "TOML date"),
+    ("to before from", row("a", rate=0.1, effective_to=date(2019, 1, 1)), "before effective_from"),
+    ("source type", row("a", rate=0.1, source=1), "source must be a string"),
+    (
+        "pack source missing",
+        {k: v for k, v in row("a", rate=0.1).items() if k != "source"},
+        "source is required",
+    ),
+    ("pack source empty", row("a", rate=0.1, source=""), "source is required"),
+]
+
+
+@pytest.mark.parametrize(("case", "bad", "msg"), BAD, ids=[b[0] for b in BAD])
+def test_bad_row_names_the_row(case: str, bad: dict[str, object], msg: str) -> None:
+    with pytest.raises(ConfigError, match=r"charges\[1\]") as ei:
+        parse_charge_rows([row("ok", rate=0.1), bad], "pack")
+    assert msg in str(ei.value)
+
+
+def test_error_names_the_row_name() -> None:
+    with pytest.raises(ConfigError, match=r"charges\[0\] \(brokerage\)"):
+        parse_charge_rows([row("brokerage")], "pack")
+
+
+def test_toml_time_and_odd_values() -> None:
+    doc = tomllib.loads(
+        "a = 07:32:00\nb = 2020-01-01T00:00:00\nc = 2020-01-01T00:00:00Z\nd = 2020-01-01"
+    )
+    for key in "abc":
+        with pytest.raises(ConfigError, match="TOML date"):
+            parse_charge_rows([row("a", rate=0.1, effective_from=doc[key])], "pack")
+    assert parse_charge_rows([row("a", rate=0.1, effective_from=doc["d"])], "pack")[0].index == 0
+
+
+@pytest.mark.parametrize("raw", [None, "x", {"name": "a"}, 3, b"x"])
+def test_raw_must_be_a_list(raw: object) -> None:
+    with pytest.raises(ConfigError, match="array of tables"):
+        parse_charge_rows(raw, "pack")
+
+
+def test_row_must_be_a_table_and_origin_checked() -> None:
+    with pytest.raises(ConfigError, match=r"charges\[0\]: must be a table"):
+        parse_charge_rows([5], "pack")
+    with pytest.raises(ConfigError, match="origin"):
+        parse_charge_rows([], cast("object", "other"))  # pyright: ignore[reportArgumentType]
+
+
+def test_accepts_tuples_proxies_ints_and_profile_without_source() -> None:
+    r = {k: v for k, v in row("a", rate=0, applies_to=("spot",)).items() if k != "source"}
+    rows = parse_charge_rows((MappingProxyType(r),), "profile")
+    assert (rows[0].rate, rows[0].applies_to, rows[0].source) == (0.0, ("spot",), None)
+    assert rows[0].intraday is None
+    rows2 = parse_charge_rows([row("a", on="per_order", amount=3, intraday="any")], "pack")
+    assert rows2[0].amount == 3.0
+    assert isinstance(rows2[0].amount, float)
+    assert ChargeSchedule(tuple(rows)).rows == rows  # a tuple of rows is accepted
+
+
+def test_direct_construction_is_validated() -> None:
+    with pytest.raises(ConfigError, match=r"charges\[7\] \(x\)"):
+        ChargeRow(7, "x", ("spot",), "both", "notional", date(2020, 1, 1), "config", rate=2.0)
+
+
+def _s(*rows: dict[str, object]) -> ChargeSchedule:
+    return ChargeSchedule(parse_charge_rows(list(rows), "pack"))
+
+
+# a: buy, intraday=false, spot, 2020-01-01..2022-01-01
+_A = {"side": "buy", "intraday": False, "effective_to": date(2022, 1, 1)}
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {},  # identical
+        {"applies_to": ["*"]},
+        {"side": "both"},
+        {"intraday": "any"},  # any overlaps false
+        {"effective_from": date(2022, 1, 1)},  # touches on the inclusive last day
+    ],
+)
+def test_overlap_names_both_rows(other: dict[str, object]) -> None:
+    a = row("b", rate=0.1, **_A)
+    b = row("b", rate=0.2, **{**{"side": "buy", "intraday": False}, **other})
+    with pytest.raises(ConfigError, match=r"charges\[0\] \(b\) and charges\[1\] \(b\) overlap"):
+        _s(a, b)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"name": "c"},  # another name never overlaps
+        {"applies_to": ["perp"]},
+        {"side": "sell"},
+        {"intraday": True},
+        {"effective_from": date(2022, 1, 2)},
+    ],
+)
+def test_no_overlap_cases(other: dict[str, object]) -> None:
+    a = row("b", rate=0.1, **_A)
+    b = {**row("b", rate=0.2, side="buy", intraday=False), **other}
+    assert len(_s(a, b).rows) == 2
+
+
+def test_of_must_name_a_non_charges_row() -> None:
+    with pytest.raises(
+        ConfigError, match=r"charges\[0\] \(t\): of names 'zzz', which is not a row"
+    ):
+        _s(row("t", on="charges", of=["zzz"], rate=0.1))
+    with pytest.raises(ConfigError, match="itself a charges row"):
+        _s(
+            row("b", rate=0.1),
+            row("t", on="charges", of=["b"], rate=0.1),
+            row("u", on="charges", of=["t"], rate=0.1),
+        )
+    assert len(_s(row("b", rate=0.1), row("t", on="charges", of=["b"], rate=0.1)).rows) == 2
+
+
+def test_of_across_dates_is_one_name() -> None:
+    old = row("b", rate=0.1, effective_to=date(2021, 1, 1))
+    new = row("b", rate=0.2, effective_from=date(2021, 1, 2))
+    assert len(_s(old, new, row("t", on="charges", of=["b"], rate=0.1)).rows) == 3
