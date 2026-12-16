@@ -403,21 +403,10 @@ def _clamp(v: float, lo: float | None, hi: float | None) -> float:
 
 
 def _order_charges(
-    rows: Sequence[ChargeRow],
-    kind: InstrumentKind,
-    side: Side,
-    before: float,
-    after: float,
-    intraday: bool,
+    rows: Sequence[ChargeRow], kind: InstrumentKind, side: Side, notional: float, intraday: bool
 ) -> dict[str, tuple[float, ChargeOrigin]]:
-    """Per charge name, the marginal charge of an order whose running notional goes from `before`
-    to `after`, as if it were (not) intraday: the `any` rows plus the `true` rows (or the `false`
-    rows), `clamp(rate * after) - clamp(rate * before)` with each row's own min/max. A running
-    notional of zero costs nothing (not the `min`)."""
-
-    def charge(r: ChargeRow, rate: float, cum: float) -> float:
-        return _clamp(rate * cum, r.min, r.max) if cum > 0 else 0.0
-
+    """Per charge name, an order-day of this notional charged as if it were (not) intraday: the
+    `any` rows plus the `true` rows (or the `false` rows), each clamped by its own min/max."""
     out: dict[str, tuple[float, ChargeOrigin]] = {}
     for r in rows:
         if (
@@ -426,31 +415,26 @@ def _order_charges(
             and r.intraday in (None, intraday)
             and _hit(r, kind, side)
         ):
-            out[r.name] = (charge(r, r.rate, after) - charge(r, r.rate, before), r.origin)
+            out[r.name] = (_clamp(r.rate * notional, r.min, r.max), r.origin)
     return out
 
 
 class ChargeModel:
     """Turns fills into `ChargeLine`s in three stages.
 
-    Invariants: the same calls in the same order give the same lines. The only state is each
-    order's notional per day, recorded by `on_fill` (needed to price a multi-day order at the
-    margin in `on_day_end`; it grows with the number of orders). Rows are picked by the fills' `day`
-    (an order's by its latest fill day). Fills are charged at the non-intraday rate; `on_day_end`
-    posts the intraday adjustment, so no stage uses what is learned later. `min`/`max` clamp an
-    order's total per charge name. The true-up recharges each order as if it were all intraday,
-    so a name's total over a day is a mix of its two charges and never negative.
+    Invariants: pure and stateless; the same inputs give the same lines. Rows are picked by the
+    fills' `day` (`per_order` amounts by the order's latest fill day). Fills are charged at the
+    non-intraday rate; `on_day_end` posts the intraday adjustment, so no stage uses what is
+    learned later. `min`/`max` clamp per order, per charge name, per fill day. The true-up
+    recharges each order-day as if it were all intraday, so a name's total is a mix of its two
+    charges and never negative.
     """
 
     def __init__(self, schedule: ChargeSchedule) -> None:
         self._schedule = schedule
-        self._notional: dict[str, dict[date, float]] = {}  # order id -> day -> filled notional
 
     def on_fill(self, f: FillContext) -> list[ChargeLine]:
-        """`notional` rows (intraday any or false), then `charges` rows on those lines. Also
-        records the fill's notional against its order and day."""
-        days = self._notional.setdefault(f.order_id, {})
-        days[f.day] = days.get(f.day, 0.0) + f.qty * f.price
+        """`notional` rows (intraday any or false), then `charges` rows on those lines."""
         rows = self._schedule.in_force(f.day)
         bases = [
             _Base(
@@ -467,12 +451,14 @@ class ChargeModel:
         return [b.line for b in bases] + _on_charges(rows, bases)
 
     def on_order_done(self, order_id: str, fills: Sequence[FillContext]) -> list[ChargeLine]:
-        """`per_order` amounts, the `min`/`max` adjustment per charge name, then `charges` rows
-        on those lines. All fills must belong to one order, symbol, kind and side.
+        """`per_order` amounts (dated the latest fill day), then per fill day the `min`/`max`
+        adjustment of each notional row, then that day's `charges` rows on those lines. All
+        fills must belong to one order, symbol, kind and side.
 
-        The clamp uses the row in force on the order's latest fill day, even if the order's
-        fills span an `effective_from` boundary; the total it clamps is what the fills were
-        charged (each at its own day's rate).
+        The clamp is per order, per charge name, per fill day `k`, with day `k`'s row:
+        `clamp(rate * n_k) - rate * n_k`, where `n_k` is the order's notional filled on day `k`.
+        An order that fills on two days can pay two minimums or two caps. Zero lines are not
+        emitted.
         """
         if not fills:
             return []
@@ -487,36 +473,36 @@ class ChargeModel:
                 raise InvariantError(
                     f"order {order_id}: fills differ in order, symbol, kind or side"
                 )
-        day = max(f.day for f in fills)
         symbol, kind, side = first.symbol, first.kind, first.side
-        rows = self._schedule.in_force(day)
-        bases: list[_Base] = []
-        for r in rows:
-            if r.on == "per_order" and r.amount is not None and _hit(r, kind, side):
-                bases.append(_Base(_line(r, r.amount, "order", symbol, order_id, day), kind, side))
-        totals: dict[str, float] = {}
+        last = max(f.day for f in fills)
+        rows = self._schedule.in_force(last)
+        bases = [
+            _Base(_line(r, r.amount, "order", symbol, order_id, last), kind, side)
+            for r in rows
+            if r.on == "per_order" and r.amount is not None and _hit(r, kind, side)
+        ]
+        out = [b.line for b in bases] + _on_charges(rows, bases)
+        per_day: dict[date, float] = {}
         for f in fills:
-            for r in self._schedule.in_force(f.day):
+            per_day[f.day] = per_day.get(f.day, 0.0) + f.qty * f.price
+        for day in sorted(per_day):
+            rows_k = self._schedule.in_force(day)
+            adjusted: list[_Base] = []
+            for r in rows_k:
                 if (
                     r.on == "notional"
                     and r.rate is not None
+                    and (r.min is not None or r.max is not None)
                     and r.intraday is not True
                     and _hit(r, kind, side)
                 ):
-                    totals[r.name] = totals.get(r.name, 0.0) + r.rate * f.qty * f.price
-        for r in rows:
-            if (
-                r.on == "notional"
-                and (r.min is not None or r.max is not None)
-                and r.intraday is not True
-                and r.name in totals
-                and _hit(r, kind, side)
-            ):
-                total = totals[r.name]
-                adj = _clamp(total, r.min, r.max) - total
-                if adj != 0.0:
-                    bases.append(_Base(_line(r, adj, "order", symbol, order_id, day), kind, side))
-        return [b.line for b in bases] + _on_charges(rows, bases)
+                    total = r.rate * per_day[day]
+                    adj = _clamp(total, r.min, r.max) - total
+                    if adj != 0.0:
+                        line = _line(r, adj, "order", symbol, order_id, day)
+                        adjusted.append(_Base(line, kind, side))
+            out += [b.line for b in adjusted] + _on_charges(rows_k, adjusted)
+        return out
 
     def on_day_end(self, day: date, fills: Sequence[FillContext]) -> list[ChargeLine]:
         """Per-security-sold-per-day amounts, the intraday true-up, then `charges` rows on both.
@@ -525,11 +511,10 @@ class ChargeModel:
         `q > 0` gives each of its orders the share `q / side_qty` of its quantity as intraday.
         Per order and charge name, `delivery` is what the order was charged that day (the `any`
         and `false` rows, clamped by their min/max) and `intraday` is the order recharged as if
-        all intraday (the `any` and `true` rows, clamped by their own min/max). Both are priced
-        at the margin, `clamp(rate * cum_after) - clamp(rate * cum_before)`, where `cum` is the
-        order's running notional over all its fills (days before `day` as recorded by `on_fill`;
-        a multi-day order is not credited its cap twice) and the day's rates apply. The two
-        halves, `-share * delivery` and `share * intraday`, are summed over the side's orders
+        all intraday (the `any` and `true` rows, clamped by their own min/max). Both use only the
+        order's fills on `day` (the clamp is per order per fill day), so `delivery` equals what
+        `on_fill` and `on_order_done` charged that order-day. The two halves,
+        `-share * delivery` and `share * intraday`, are summed over the side's orders
         into one `stage="intraday"` line per (name, origin, symbol, side); lines of the same
         origin net, those of different origins stay apart. Zero lines are not emitted.
         """
@@ -561,11 +546,9 @@ class ChargeModel:
                 for f in fs:
                     orders[f.order_id] = orders.get(f.order_id, 0.0) + f.qty * f.price
                 net: dict[tuple[str, ChargeOrigin], float] = {}
-                for oid, notional in orders.items():
-                    prior = sum(v for d, v in self._notional.get(oid, {}).items() if d < day)
-                    args = (rows, kind, side, prior, prior + notional)
-                    delivery = _order_charges(*args, intraday=False)
-                    intraday = _order_charges(*args, intraday=True)
+                for notional in orders.values():
+                    delivery = _order_charges(rows, kind, side, notional, False)
+                    intraday = _order_charges(rows, kind, side, notional, True)
                     for name, (amt, origin) in delivery.items():
                         net[(name, origin)] = net.get((name, origin), 0.0) - share * amt
                     for name, (amt, origin) in intraday.items():

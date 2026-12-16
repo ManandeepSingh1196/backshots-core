@@ -466,37 +466,52 @@ def test_intraday_line_is_one_per_name_symbol_side_over_orders() -> None:
     assert [ln.amount for ln in lines] == [pytest.approx(5.0, abs=TOL)] * 2
 
 
-def test_clamp_once_across_an_effective_boundary() -> None:
+def test_clamp_is_per_fill_day_across_an_effective_boundary() -> None:
     m = model(
         row("b", rate=0.001, max=20.0, effective_to=date(2025, 3, 31)),
         row("b", rate=0.001, max=20.0, effective_from=date(2025, 4, 1)),
     )
-    f1 = fill(qty=10000, price=1, day=date(2025, 3, 31))  # 0.001 * 10,000 = 10
-    f2 = fill(qty=10000, price=3, day=date(2025, 4, 1))  # 0.001 * 30,000 = 30
-    assert amounts(m.on_fill(f1))["b"] == pytest.approx(10.0, abs=TOL)
-    assert amounts(m.on_fill(f2))["b"] == pytest.approx(30.0, abs=TOL)
+    f1 = fill(qty=30000, price=1, day=date(2025, 3, 31))  # 0.001 * 30,000 = 30
+    f2 = fill(qty=10000, price=5, day=date(2025, 4, 1))  # 0.001 * 50,000 = 50
+    assert amounts(m.on_fill(f1))["b"] == pytest.approx(30.0, abs=TOL)
+    assert amounts(m.on_fill(f2))["b"] == pytest.approx(50.0, abs=TOL)
     lines = m.on_order_done("o1", [f1, f2])
-    # one clamp of the order total: 10 + 30 = 40 -> 20, adjustment -20
-    assert [(ln.name, ln.day) for ln in lines] == [("b", date(2025, 4, 1))]
-    assert lines[0].amount == pytest.approx(-20.0, abs=TOL)
+    # each day is clamped on its own: 30 -> 20 (-10 on 03-31), 50 -> 20 (-30 on 04-01); 20 + 20 = 40
+    assert [(ln.name, ln.day) for ln in lines] == [
+        ("b", date(2025, 3, 31)),
+        ("b", date(2025, 4, 1)),
+    ]
+    assert [ln.amount for ln in lines] == [
+        pytest.approx(-10.0, abs=TOL),
+        pytest.approx(-30.0, abs=TOL),
+    ]
 
 
-def test_clamp_uses_the_row_in_force_on_the_order_day() -> None:
+def test_clamp_uses_each_fill_days_row() -> None:
     m = model(
         row("b", rate=0.001, max=5.0, effective_to=date(2025, 3, 31)),
         row("b", rate=0.001, effective_from=date(2025, 4, 1)),  # no cap any more
     )
-    f1, f2 = (
-        fill(qty=10000, price=1, day=date(2025, 3, 31)),
-        fill(qty=10, price=1, day=date(2025, 4, 1)),
-    )
-    assert m.on_order_done("o1", [f1, f2]) == []
+    f1 = fill(qty=10000, price=1, day=date(2025, 3, 31))  # 0.001 * 10,000 = 10 -> cap 5
+    f2 = fill(qty=10, price=1, day=date(2025, 4, 1))  # 0.01, no cap
+    lines = m.on_order_done("o1", [f1, f2])
+    assert [(ln.day, ln.amount) for ln in lines] == [
+        (date(2025, 3, 31), pytest.approx(-5.0, abs=TOL))
+    ]
+
+
+def test_per_order_amount_is_dated_the_latest_fill_day() -> None:
+    m = model(row("flat", on="per_order", amount=5.0))
+    f1, f2 = fill(day=date(2025, 3, 31)), fill(day=date(2025, 4, 1))
+    assert [(ln.day, ln.amount) for ln in m.on_order_done("o1", [f1, f2])] == [
+        (date(2025, 4, 1), 5.0)
+    ]
 
 
 D2 = date(2025, 3, 4)
 
 
-def test_multi_day_order_is_not_credited_its_cap_twice() -> None:
+def test_multi_day_order_pays_its_cap_each_day() -> None:
     m = model(row("brk", rate=0.005, max=20.0, intraday=False), row("brk", rate=0.0, intraday=True))
     b1, b2 = (
         fill(Side.BUY, 1000, 100, order_id="b"),
@@ -508,15 +523,14 @@ def test_multi_day_order_is_not_credited_its_cap_twice() -> None:
     )
     for f in (b1, s1, b2, s2):
         m.on_fill(f)
-    # day 1: each order cum 0 -> 100,000: delivery 20, intraday 0 -> -20 on both sides.
+    # each order-day: 0.005 * 100,000 = 500 -> 20, intraday 0 -> -20 on both sides, each day.
     assert [ln.amount for ln in m.on_day_end(D, [b1, s1])] == [pytest.approx(-20.0, abs=TOL)] * 2
-    # day 2: b cum 100,000 -> 200,000: delivery 20 - 20 = 0, no line; s2 is new: -20.
-    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)]
-    # b: fills 500 + 500, order -980 (clamp 1000 -> 20), day -20 + 0 = 0; s1, s2 likewise 0.
+    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)] * 2
+    # b: fills 500 + 500, order -480 per day (20 + 20 = 40), day-end -20 - 20 -> 0; s1, s2 likewise.
     assert _day_total(m, [b1, s1, b2, s2]) == pytest.approx(0.0, abs=TOL)
 
 
-def test_multi_day_order_with_a_floor() -> None:
+def test_multi_day_order_pays_its_floor_each_day() -> None:
     m = model(
         row("brk", rate=0.0001, min=20.0, intraday=False), row("brk", rate=0.0, intraday=True)
     )
@@ -527,11 +541,70 @@ def test_multi_day_order_with_a_floor() -> None:
     )
     for f in (b1, s1, b2, s2):
         m.on_fill(f)
-    # b: 0.0001 * 1,000 = 0.1 -> floor 20 on day 1; day 2: 0.2 -> 20, margin 0.
+    # b: 0.0001 * 1,000 = 0.1 -> floor 20 on each day, so -20 on both sides each day.
     assert [ln.amount for ln in m.on_day_end(D, [b1, s1])] == [pytest.approx(-20.0, abs=TOL)] * 2
-    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)]
-    # each order: 0.1 + 0.1 fill lines, order +19.8 to the floor 20, day lines -20 -> 0 in all
+    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)] * 2
+    # b: 0.1 + 0.1 fill lines, +19.9 per day to the floor (20 + 20 = 40), day-end -40 -> 0 in all
     assert _day_total(m, [b1, s1, b2, s2]) == pytest.approx(0.0, abs=TOL)
+
+
+DA, DB = date(2025, 3, 31), date(2025, 4, 1)
+_OLD, _NEW = {"effective_to": DA}, {"effective_from": DB}
+_NO_INTRADAY = row("brk", rate=0.0, intraday=True)  # intraday charge 0: reverses all delivery
+
+
+def _rule_change_total(*rows: dict[str, object]) -> float:
+    """Total of every line for a buy order over two days, each day closed by its own sell."""
+    m = model(*rows, _NO_INTRADAY)
+    return _day_total(
+        m,
+        [
+            fill(Side.BUY, 1000, 100, order_id="b", day=DA),
+            fill(Side.BUY, 1000, 100, order_id="b", day=DB),
+            fill(Side.SELL, 1000, 100, order_id="s1", day=DA),
+            fill(Side.SELL, 1000, 100, order_id="s2", day=DB),
+        ],
+    )
+
+
+def test_rate_drop_between_days_stays_non_negative() -> None:
+    # per order-day N = 100,000. 03-31: 0.005 * N = 500 -> 20. 04-01: 0.0001 * N = 10 (< cap).
+    # b pays 20 + 10, s1 20, s2 10; the true-up (intraday 0) reverses each day's delivery: total 0.
+    total = _rule_change_total(
+        row("brk", rate=0.005, max=20.0, intraday=False, **_OLD),
+        row("brk", rate=0.0001, max=20.0, intraday=False, **_NEW),
+    )
+    assert total == pytest.approx(0.0, abs=TOL)
+
+
+def test_cap_shrink_between_days_stays_non_negative() -> None:
+    # 03-31: 500 -> cap 100; 04-01: 500 -> cap 20. b 100 + 20, s1 100, s2 20, all reversed.
+    total = _rule_change_total(
+        row("brk", rate=0.005, max=100.0, intraday=False, **_OLD),
+        row("brk", rate=0.005, max=20.0, intraday=False, **_NEW),
+    )
+    assert total == pytest.approx(0.0, abs=TOL)
+
+
+def test_floor_shrink_between_days_stays_non_negative() -> None:
+    # 0.0001 * N = 10: 03-31 floor 20 -> 20; 04-01 floor 5 -> 10 is above it, so 10.
+    # b 20 + 10, s1 20, s2 10, all reversed.
+    total = _rule_change_total(
+        row("brk", rate=0.0001, min=20.0, intraday=False, **_OLD),
+        row("brk", rate=0.0001, min=5.0, intraday=False, **_NEW),
+    )
+    assert total == pytest.approx(0.0, abs=TOL)
+
+
+def test_tax_rate_change_between_days_stays_non_negative() -> None:
+    # brokerage 20 per order-day. sales_tax on it: 0.18 on 03-31 (3.6), 0.10 on 04-01 (2.0).
+    # Each day's reversal is taxed at that day's rate too, so every order nets to 0.
+    total = _rule_change_total(
+        row("brk", rate=0.005, max=20.0, intraday=False),
+        row("tax", on="charges", of=["brk"], rate=0.18, **_OLD),
+        row("tax", on="charges", of=["brk"], rate=0.10, **_NEW),
+    )
+    assert total == pytest.approx(0.0, abs=TOL)
 
 
 def test_mixed_origins_post_two_halves() -> None:
@@ -545,6 +618,61 @@ def test_mixed_origins_post_two_halves() -> None:
     # N = 1,000: delivery 0.01 * 1,000 = 10 (pack), intraday 0.02 * 1,000 = 20 (profile), share 1
     got = sorted((ln.origin, round(ln.amount, 9)) for ln in lines)
     assert got == [("pack", -10.0)] * 2 + [("profile", 20.0)] * 2
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    rules=st.lists(
+        st.tuples(
+            st.floats(0, 0.9),  # delivery rate
+            st.floats(0, 0.9),  # intraday rate
+            st.one_of(st.none(), st.floats(0, 500)),  # delivery cap
+            st.one_of(st.none(), st.floats(0, 5)),  # delivery floor
+            st.one_of(st.none(), st.floats(0, 500)),  # intraday cap
+            st.one_of(st.none(), st.floats(0, 5)),  # intraday floor
+            st.floats(0, 0.9),  # tax rate
+        ),
+        min_size=2,
+        max_size=2,
+    ),
+    orders=st.lists(
+        st.tuples(
+            st.sampled_from([Side.BUY, Side.SELL]),
+            st.lists(
+                st.tuples(st.floats(0.1, 1000), st.floats(0.1, 1000), st.sampled_from([DA, DB])),
+                min_size=1,
+                max_size=3,
+            ),
+        ),
+        min_size=1,
+        max_size=5,
+    ),
+)
+def test_property_total_is_never_negative_when_rules_change_between_days(
+    rules: list[tuple[float, float, float | None, float | None, float | None, float | None, float]],
+    orders: list[tuple[Side, list[tuple[float, float, date]]]],
+) -> None:
+    def caps(lo: float | None, hi: float | None) -> dict[str, object]:
+        out: dict[str, object] = {}
+        if hi is not None:
+            out["max"] = hi
+        if lo is not None:
+            out["min"] = lo if hi is None else min(lo, hi)
+        return out
+
+    rows: list[dict[str, object]] = []
+    for eff, (r_d, r_i, c_d, f_d, c_i, f_i, tax) in zip((_OLD, _NEW), rules, strict=True):
+        rows += [
+            row("fee", rate=r_d, intraday=False, **eff, **caps(f_d, c_d)),
+            row("fee", rate=r_i, intraday=True, **eff, **caps(f_i, c_i)),
+            row("tax", on="charges", of=["fee"], rate=tax, **eff),
+        ]
+    fills = [
+        fill(side, qty, price, symbol="AAA", order_id=f"o{i}", day=day)
+        for i, (side, legs) in enumerate(orders)
+        for qty, price, day in legs
+    ]
+    assert _day_total(model(*rows), fills) >= -1e-6
 
 
 @settings(max_examples=200, deadline=None)
