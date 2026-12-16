@@ -312,10 +312,15 @@ def test_namespace_package_is_refused(installed: None, monkeypatch: pytest.Monke
 
 def test_pack_loads_charges(tmp_path: Path) -> None:
     p = load_pack(str(FIXTURE))
-    assert [(r.name, r.rate, r.origin, r.index) for r in p.charges] == [
-        ("brokerage", 0.0003, "pack", 0),
-        ("brokerage", 0.0004, "pack", 1),
-        ("sales_tax", 0.18, "pack", 2),
+    assert [(r.name, r.origin, r.index) for r in p.charges] == [
+        ("brokerage", "pack", 0),
+        ("brokerage", "pack", 1),
+        ("sales_tax", "pack", 2),
+    ]
+    assert [r.rate for r in p.charges] == [
+        pytest.approx(0.0003, abs=1e-12),
+        pytest.approx(0.0004, abs=1e-12),
+        pytest.approx(0.18, abs=1e-12),
     ]
     plain = _copy(tmp_path)
     (plain / "charges.toml").unlink()

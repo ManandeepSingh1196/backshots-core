@@ -81,7 +81,7 @@ def test_non_matching_rows_do_not_charge() -> None:
     assert m.on_fill(fill()) == []
 
 
-def test_order_min_max_per_order_and_tax_on_adjustment() -> None:
+def test_day_end_min_max_per_order_and_tax_on_adjustment() -> None:
     m = model(
         row("brokerage", rate=0.0003, max=20.0),
         row("flat", on="per_order", amount=5.0),
@@ -90,20 +90,40 @@ def test_order_min_max_per_order_and_tax_on_adjustment() -> None:
     f1, f2 = fill(qty=500, price=100), fill(qty=300, price=100)  # notionals 50,000 and 30,000
     assert amounts(m.on_fill(f1))["brokerage"] == pytest.approx(15.0, abs=TOL)  # 0.0003 * 50000
     assert amounts(m.on_fill(f2))["brokerage"] == pytest.approx(9.0, abs=TOL)  # 0.0003 * 30000
-    lines = m.on_order_done("o1", [f1, f2])
+    done = m.on_order_done("o1", [f1, f2])  # only the per_order amount: no clamp here
+    assert [(ln.name, ln.stage) for ln in done] == [("flat", "order")]
+    assert done[0].amount == pytest.approx(5.0, abs=TOL)
+    lines = m.on_day_end(D, [f1, f2])
     got = amounts(lines)
     assert got["brokerage"] == pytest.approx(-4.0, abs=TOL)  # clamp(24, max 20) - 24
-    assert got["flat"] == pytest.approx(5.0, abs=TOL)
     assert got["sales_tax"] == pytest.approx(-0.72, abs=TOL)  # 0.18 * -4; flat not in of
-    assert {ln.stage for ln in lines} == {"order"}
+    assert {(ln.stage, ln.order_id) for ln in lines} == {("day", "o1")}
 
 
-def test_order_min_raises_and_no_line_when_within_bounds() -> None:
+def test_day_end_min_raises_and_no_line_when_within_bounds() -> None:
     m = model(row("brokerage", rate=0.0003, min=20.0))
     f = fill(qty=100, price=100)  # notional 10,000 -> 3
-    assert amounts(m.on_order_done("o1", [f]))["brokerage"] == pytest.approx(17.0, abs=TOL)
+    assert amounts(m.on_day_end(D, [f]))["brokerage"] == pytest.approx(17.0, abs=TOL)  # 20 - 3
     inside = model(row("brokerage", rate=0.0003, min=1.0, max=20.0))
-    assert inside.on_order_done("o1", [f]) == []  # 3 is inside [1, 20]: no zero line
+    assert inside.on_day_end(D, [f]) == []  # 3 is inside [1, 20]: no zero line
+
+
+def test_open_order_is_clamped_at_day_end_without_on_order_done() -> None:
+    m = model(
+        row("brokerage", rate=0.0001, min=20.0, intraday=False),
+        row("brokerage", rate=0.0, intraday=True),
+    )
+    buy = fill(Side.BUY, 10, 100, order_id="b")  # open past D; notional 1,000
+    sell = fill(Side.SELL, 10, 100, order_id="s")
+    # fill line 0.0001 * 1,000 = 0.1; clamp +19.9 to the floor 20; true-up (intraday 0) -20
+    total = sum(ln.amount for f in (buy, sell) for ln in m.on_fill(f))
+    total += sum(ln.amount for ln in m.on_day_end(D, [buy, sell]))
+    assert total == pytest.approx(0.0, abs=TOL)
+    # a buy alone: nothing to true up, the floor is charged: 0.1 + 19.9 = 20
+    alone = sum(ln.amount for ln in m.on_fill(buy)) + sum(
+        ln.amount for ln in m.on_day_end(D, [buy])
+    )
+    assert alone == pytest.approx(20.0, abs=TOL)
 
 
 def test_order_edge_cases() -> None:
@@ -125,10 +145,11 @@ def test_day_end_per_security_sold() -> None:
         fill(Side.BUY, 3, 10, "CCC", "d"),
     ]
     lines = m.on_day_end(D, fills)
-    assert [(ln.symbol, ln.amount, ln.stage, ln.order_id) for ln in lines] == [
-        ("AAA", 13.5, "day", None),
-        ("BBB", 13.5, "day", None),
+    assert [(ln.symbol, ln.stage, ln.order_id) for ln in lines] == [
+        ("AAA", "day", None),
+        ("BBB", "day", None),
     ]
+    assert [ln.amount for ln in lines] == [pytest.approx(13.5, abs=TOL)] * 2
     assert m.on_day_end(D, []) == []
 
 
@@ -289,6 +310,15 @@ def test_error_names_the_row_name() -> None:
         parse_charge_rows([row("brokerage")], "pack")
 
 
+@pytest.mark.parametrize("key", ["rate", "amount", "min", "max"])
+@pytest.mark.parametrize("bad", [10**400, -(10**400), float("inf"), float("nan")])
+def test_huge_ints_inf_and_nan_are_config_errors(key: str, bad: object) -> None:
+    base = row("a", rate=0.1) if key != "amount" else row("a", on="per_order", amount=1.0)
+    with pytest.raises(ConfigError, match=rf"charges\[0\] \(a\): ({key}|min and max)") as ei:
+        parse_charge_rows([{**base, key: bad}], "pack")
+    assert not isinstance(ei.value.__cause__, OverflowError)
+
+
 def test_toml_time_and_odd_values() -> None:
     doc = tomllib.loads(
         "a = 07:32:00\nb = 2020-01-01T00:00:00\nc = 2020-01-01T00:00:00Z\nd = 2020-01-01"
@@ -315,10 +345,11 @@ def test_row_must_be_a_table_and_origin_checked() -> None:
 def test_accepts_tuples_proxies_ints_and_profile_without_source() -> None:
     r = {k: v for k, v in row("a", rate=0, applies_to=("spot",)).items() if k != "source"}
     rows = parse_charge_rows((MappingProxyType(r),), "profile")
-    assert (rows[0].rate, rows[0].applies_to, rows[0].source) == (0.0, ("spot",), None)
+    assert (rows[0].applies_to, rows[0].source) == (("spot",), None)
+    assert rows[0].rate == pytest.approx(0.0, abs=TOL)
     assert rows[0].intraday is None
     rows2 = parse_charge_rows([row("a", on="per_order", amount=3, intraday="any")], "pack")
-    assert rows2[0].amount == 3.0
+    assert rows2[0].amount == pytest.approx(3.0, abs=TOL)
     assert isinstance(rows2[0].amount, float)
     assert ChargeSchedule(tuple(rows)).rows == rows  # a tuple of rows is accepted
 
@@ -401,6 +432,10 @@ def _capped(intraday_max: float | None = None) -> ChargeModel:
     )
 
 
+def _stage(lines: list[ChargeLine], stage: str) -> list[float]:
+    return [ln.amount for ln in lines if ln.stage == stage]
+
+
 def _day_total(m: ChargeModel, fills: list[FillContext]) -> float:
     """Everything charged: fill, order and day-end lines (one day-end per fill day), all sides."""
     by_order: dict[str, list[FillContext]] = {}
@@ -418,16 +453,11 @@ def test_capped_delivery_with_uncapped_intraday_never_negative() -> None:
     m = _capped()
     buy = fill(Side.BUY, 1000, 100, symbol="BBB", order_id="b")
     sell = fill(Side.SELL, 1000, 100, symbol="BBB", order_id="s")
-    # each order: 0.005 * 100,000 = 500 -> clamped to 20 (fill 500, order -480)
-    assert amounts(m.on_fill(buy))["brokerage"] + amounts(m.on_order_done("b", [buy]))[
-        "brokerage"
-    ] == pytest.approx(20.0, abs=TOL)
+    # each order: 0.005 * 100,000 = 500 -> clamped to 20 (fill 500, day-end clamp -480)
     lines = m.on_day_end(D, [buy, sell])
+    assert _stage(lines, "day") == [pytest.approx(-480.0, abs=TOL)] * 2
     # share 1; intraday 0.0003 * 100,000 = 30; delivery 20 -> +10 per side
-    assert sorted((ln.stage, ln.amount) for ln in lines) == [
-        ("intraday", pytest.approx(10.0, abs=TOL)),
-        ("intraday", pytest.approx(10.0, abs=TOL)),
-    ]
+    assert _stage(lines, "intraday") == [pytest.approx(10.0, abs=TOL)] * 2
     assert {ln.name for ln in lines} == {"brokerage"}
     # net 30 per side (20 + 10), never negative
     assert _day_total(m, [buy, sell]) == pytest.approx(60.0, abs=TOL)
@@ -437,7 +467,8 @@ def test_capped_delivery_with_capped_intraday_trues_up_to_zero() -> None:
     m = _capped(intraday_max=20.0)
     buy = fill(Side.BUY, 1000, 100, order_id="b")
     sell = fill(Side.SELL, 1000, 100, order_id="s")
-    assert m.on_day_end(D, [buy, sell]) == []  # intraday min(30, 20) = 20 = delivery
+    # intraday min(30, 20) = 20 = delivery: no true-up line
+    assert _stage(m.on_day_end(D, [buy, sell]), "intraday") == []
 
 
 def test_partial_intraday_share() -> None:
@@ -445,8 +476,8 @@ def test_partial_intraday_share() -> None:
     buy = fill(Side.BUY, 1000, 100, order_id="b")
     sell = fill(Side.SELL, 400, 100, order_id="s")
     lines = m.on_day_end(D, [buy, sell])
-    assert {ln.order_id for ln in lines} == {None}  # day-end lines carry no order
-    got = sorted(ln.amount for ln in lines)
+    assert {ln.order_id for ln in lines if ln.stage == "intraday"} == {None}
+    got = sorted(_stage(lines, "intraday"))
     # q = 400. Buy: share 0.4, intraday 30, delivery 20 -> 0.4 * 10 = +4.
     # Sell: share 1, N = 40,000: intraday 12, delivery min(200, 20) = 20 -> -8.
     assert got == [pytest.approx(-8.0, abs=TOL), pytest.approx(4.0, abs=TOL)]
@@ -475,13 +506,15 @@ def test_clamp_is_per_fill_day_across_an_effective_boundary() -> None:
     f2 = fill(qty=10000, price=5, day=date(2025, 4, 1))  # 0.001 * 50,000 = 50
     assert amounts(m.on_fill(f1))["b"] == pytest.approx(30.0, abs=TOL)
     assert amounts(m.on_fill(f2))["b"] == pytest.approx(50.0, abs=TOL)
-    lines = m.on_order_done("o1", [f1, f2])
+    assert m.on_order_done("o1", [f1, f2]) == []  # no per_order rows
+    d1 = m.on_day_end(date(2025, 3, 31), [f1])
+    d2 = m.on_day_end(date(2025, 4, 1), [f2])
     # each day is clamped on its own: 30 -> 20 (-10 on 03-31), 50 -> 20 (-30 on 04-01); 20 + 20 = 40
-    assert [(ln.name, ln.day) for ln in lines] == [
-        ("b", date(2025, 3, 31)),
-        ("b", date(2025, 4, 1)),
+    assert [(ln.name, ln.day, ln.order_id, ln.stage) for ln in d1 + d2] == [
+        ("b", date(2025, 3, 31), "o1", "day"),
+        ("b", date(2025, 4, 1), "o1", "day"),
     ]
-    assert [ln.amount for ln in lines] == [
+    assert [ln.amount for ln in d1 + d2] == [
         pytest.approx(-10.0, abs=TOL),
         pytest.approx(-30.0, abs=TOL),
     ]
@@ -494,21 +527,36 @@ def test_clamp_uses_each_fill_days_row() -> None:
     )
     f1 = fill(qty=10000, price=1, day=date(2025, 3, 31))  # 0.001 * 10,000 = 10 -> cap 5
     f2 = fill(qty=10, price=1, day=date(2025, 4, 1))  # 0.01, no cap
-    lines = m.on_order_done("o1", [f1, f2])
-    assert [(ln.day, ln.amount) for ln in lines] == [
-        (date(2025, 3, 31), pytest.approx(-5.0, abs=TOL))
-    ]
+    d1 = m.on_day_end(date(2025, 3, 31), [f1])
+    assert [(ln.day, ln.amount) for ln in d1] == [(date(2025, 3, 31), pytest.approx(-5.0, abs=TOL))]
+    assert m.on_day_end(date(2025, 4, 1), [f2]) == []
 
 
 def test_per_order_amount_is_dated_the_latest_fill_day() -> None:
     m = model(row("flat", on="per_order", amount=5.0))
     f1, f2 = fill(day=date(2025, 3, 31)), fill(day=date(2025, 4, 1))
-    assert [(ln.day, ln.amount) for ln in m.on_order_done("o1", [f1, f2])] == [
-        (date(2025, 4, 1), 5.0)
-    ]
+    lines = m.on_order_done("o1", [f1, f2])
+    assert [ln.day for ln in lines] == [date(2025, 4, 1)]
+    assert lines[0].amount == pytest.approx(5.0, abs=TOL)
 
 
 D2 = date(2025, 3, 4)
+
+
+def test_no_float_residue_lines() -> None:
+    m = model(
+        row("brokerage", rate=0.005, max=20.0, intraday=False),
+        row("brokerage", rate=0.0003, intraday=True),
+    )
+    fills = [
+        fill(Side.BUY, 1000, 100, order_id="b1"),  # notional 100,000
+        fill(Side.BUY, 1000, 100 / 3, order_id="b2"),  # notional 100,000 / 3
+        fill(Side.SELL, 2000, 100, order_id="s"),
+    ]
+    # both buys are capped at 20, so delivery is 20 each and the clamp lines are real; no
+    # line may be float residue (|amount| < 1e-9 but not zero)
+    for ln in m.on_day_end(D, fills):
+        assert abs(ln.amount) >= 1e-9
 
 
 def test_multi_day_order_pays_its_cap_each_day() -> None:
@@ -524,8 +572,8 @@ def test_multi_day_order_pays_its_cap_each_day() -> None:
     for f in (b1, s1, b2, s2):
         m.on_fill(f)
     # each order-day: 0.005 * 100,000 = 500 -> 20, intraday 0 -> -20 on both sides, each day.
-    assert [ln.amount for ln in m.on_day_end(D, [b1, s1])] == [pytest.approx(-20.0, abs=TOL)] * 2
-    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)] * 2
+    assert _stage(m.on_day_end(D, [b1, s1]), "intraday") == [pytest.approx(-20.0, abs=TOL)] * 2
+    assert _stage(m.on_day_end(D2, [b2, s2]), "intraday") == [pytest.approx(-20.0, abs=TOL)] * 2
     # b: fills 500 + 500, order -480 per day (20 + 20 = 40), day-end -20 - 20 -> 0; s1, s2 likewise.
     assert _day_total(m, [b1, s1, b2, s2]) == pytest.approx(0.0, abs=TOL)
 
@@ -542,8 +590,8 @@ def test_multi_day_order_pays_its_floor_each_day() -> None:
     for f in (b1, s1, b2, s2):
         m.on_fill(f)
     # b: 0.0001 * 1,000 = 0.1 -> floor 20 on each day, so -20 on both sides each day.
-    assert [ln.amount for ln in m.on_day_end(D, [b1, s1])] == [pytest.approx(-20.0, abs=TOL)] * 2
-    assert [ln.amount for ln in m.on_day_end(D2, [b2, s2])] == [pytest.approx(-20.0, abs=TOL)] * 2
+    assert _stage(m.on_day_end(D, [b1, s1]), "intraday") == [pytest.approx(-20.0, abs=TOL)] * 2
+    assert _stage(m.on_day_end(D2, [b2, s2]), "intraday") == [pytest.approx(-20.0, abs=TOL)] * 2
     # b: 0.1 + 0.1 fill lines, +19.9 per day to the floor (20 + 20 = 40), day-end -40 -> 0 in all
     assert _day_total(m, [b1, s1, b2, s2]) == pytest.approx(0.0, abs=TOL)
 
@@ -616,8 +664,14 @@ def test_mixed_origins_post_two_halves() -> None:
     buy, sell = fill(Side.BUY, 10, 100, order_id="b"), fill(Side.SELL, 10, 100, order_id="s")
     lines = m.on_day_end(D, [buy, sell])
     # N = 1,000: delivery 0.01 * 1,000 = 10 (pack), intraday 0.02 * 1,000 = 20 (profile), share 1
-    got = sorted((ln.origin, round(ln.amount, 9)) for ln in lines)
-    assert got == [("pack", -10.0)] * 2 + [("profile", 20.0)] * 2
+    got = sorted((ln.origin, ln.amount) for ln in lines)
+    assert [o for o, _ in got] == ["pack"] * 2 + ["profile"] * 2
+    assert [a for _, a in got] == [
+        pytest.approx(-10.0, abs=TOL),
+        pytest.approx(-10.0, abs=TOL),
+        pytest.approx(20.0, abs=TOL),
+        pytest.approx(20.0, abs=TOL),
+    ]
 
 
 @settings(max_examples=200, deadline=None)
