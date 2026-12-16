@@ -25,8 +25,21 @@ def _leaves(table: dict[str, object], prefix: str = "") -> list[str]:
     return out
 
 
+def _pruned(table: dict[str, object]) -> dict[str, object]:
+    """`table` without tables that end up empty: an empty table sets nothing."""
+    out: dict[str, object] = {}
+    for k, v in table.items():
+        if isinstance(v, dict):
+            v = _pruned(cast("dict[str, object]", v))
+            if not v:
+                continue
+        out[k] = v
+    return out
+
+
 def load_profile(path: Path) -> dict[str, object]:
-    """Read a profile file and return its table; only the keys in PROFILE_KEYS may appear."""
+    """Read a profile file and return its table without empty tables; only the keys in
+    PROFILE_KEYS may appear."""
     try:
         text = path.read_text(encoding="utf-8")
         table = tomllib.loads(text)
@@ -36,8 +49,12 @@ def load_profile(path: Path) -> dict[str, object]:
         raise ConfigError(f"profile not found: {path}") from exc
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"cannot read profile {path}: {exc}") from exc
-    bad = _leaves(table)
+    try:
+        bad = _leaves(table)
+        pruned = _pruned(table)  # walks every level, so a later merge can't recurse deeper
+    except RecursionError as exc:
+        raise ConfigError(f"profile {path}: tables nested too deeply") from exc
     if bad:
         allowed = ", ".join(sorted(PROFILE_KEYS))
         raise ConfigError(f"profile {path}: {bad[0]} is not a user setting (allowed: {allowed})")
-    return table
+    return pruned

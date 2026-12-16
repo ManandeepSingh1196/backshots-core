@@ -98,8 +98,10 @@ def test_hash_without_profile_unchanged() -> None:
 
 def test_empty_disallowed_table_sets_nothing(tmp_path: Path) -> None:
     p = tmp_path / "profile.toml"
-    p.write_text("[run]\n[universe]\n", encoding="utf-8")
-    assert load_profile(p) == {"run": {}, "universe": {}}
+    p.write_text("[run]\n[universe]\n[market.calendar]\n[costs]\nx = {}\n", encoding="utf-8")
+    assert load_profile(p) == {}
+    cfg = load_config(None, [*BASE, f"market.profile='{p}'"])
+    assert cfg.market.calendar is None
 
 
 def test_deeply_nested_profile_is_a_config_error(tmp_path: Path) -> None:
@@ -118,3 +120,10 @@ def test_home_path_in_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     (tmp_path / "me.toml").write_text("[run]\ninitial_equity = 4321\n", encoding="utf-8")
     cfg = load_config(None, [*BASE, "market.profile=~/me.toml"])
     assert cfg.run.initial_equity == pytest.approx(4321.0, abs=1e-9)
+
+
+def test_deep_table_header_is_a_config_error(tmp_path: Path) -> None:
+    p = tmp_path / "deep.toml"
+    p.write_text("[engine." + ".".join(["a"] * 3000) + "]\nx = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"deep\.toml"):
+        load_profile(p)
