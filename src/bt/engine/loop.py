@@ -2,9 +2,9 @@
 the max-drawdown kill switch and the close at end of data."""
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 
 from bt.core.errors import BtError, ConfigError, EngineError, StrategyError
@@ -36,9 +36,10 @@ from bt.core.types import (
     PositionView,
     Side,
 )
+from bt.costs.charges import ChargeLine, ChargeModel, ChargeOrigin, FillContext, Stage
 from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
-from bt.engine.rebalance import weights_to_orders
+from bt.engine.rebalance import FeeBound, weights_to_orders
 from bt.execution.broker import BacktestBroker
 from bt.execution.rules import CASH_ABS_TOL, validate_order
 from bt.portfolio.mixed import MixedPortfolio
@@ -51,6 +52,7 @@ _RESERVED_PREFIX: Final = "bt-"
 _REBALANCE_PREFIX: Final = "bt-rb-"
 
 _Withholding = Callable[[str, float, float, float], float]
+_FeeRate = Callable[[Instrument, Side, float], float]  # (inst, side, notional) -> fee / notional
 type _Account = Portfolio | MixedPortfolio
 
 
@@ -96,6 +98,21 @@ class EngineConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ChargeRecord:
+    """One charge line as it hit cash: `ts` is when (a fill-stage line: the fill's ts), `day` the
+    trading day it belongs to. Invariants: `amount` is finite (negative is a credit)."""
+
+    ts: datetime
+    day: date
+    stage: Stage
+    name: str
+    origin: ChargeOrigin
+    symbol: str
+    order_id: str | None
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
 class BookBalances:
     """End-of-run balances of a mixed run: spot cash, perp wallet and margin posted on perps."""
 
@@ -117,7 +134,8 @@ class EngineResult:
     close, and is 0.0 when `close_at_end` is true or there is no tax model. In a mixed run
     (`books_end` is not None) `perp` means "has a perp book", `transfers` holds every transfer
     the strategy asked for in event order, `perp_symbols` names the symbols of the perp book,
-    and `books_end` is the cash of each book after the close-out.
+    and `books_end` is the cash of each book after the close-out. `charges` holds every charge
+    line of a `charges` run in the order it was posted (empty otherwise).
     """
 
     equity: tuple[EquitySnapshot, ...]
@@ -137,6 +155,7 @@ class EngineResult:
     transfers: tuple[TransferRecord, ...] = ()
     perp_symbols: tuple[str, ...] = ()
     books_end: BookBalances | None = None
+    charges: tuple[ChargeRecord, ...] = ()
 
 
 @runtime_checkable
@@ -171,6 +190,10 @@ def _advance(run: _PerpRun, side: Side, qty: float, price: float, lev: float) ->
         run.qty += sign * opening
 
 
+def _venue_rate(inst: Instrument) -> float:
+    return max(inst.maker_fee, inst.taker_fee, 0.0)
+
+
 def _spot_credit(
     inst: Instrument,
     qty: float,
@@ -178,10 +201,12 @@ def _spot_credit(
     buffer: float,
     withholding: _Withholding | None,
     skip_qty: float,
+    fee_rate: _FeeRate | None = None,
 ) -> float:
     """Haircut net proceeds of a market sell: qty * ref * (1 - max fee) * (1 - buffer) minus the
-    sale's withholding (FIFO-consistent after `skip_qty` already credited)."""
-    rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+    sale's withholding (FIFO-consistent after `skip_qty` already credited). A charges run's fee
+    rate is the charge bound on this sale's notional."""
+    rate = _venue_rate(inst) if fee_rate is None else fee_rate(inst, Side.SELL, qty * ref)
     net = qty * ref * (1 - rate) * (1 - buffer)
     if withholding is not None:
         net -= withholding(inst.symbol, qty, ref, skip_qty)
@@ -212,9 +237,11 @@ class _ReservingView:
         last_close: Mapping[str, float],
         withholding: _Withholding | None = None,
         books: Mapping[Book, PortfolioView] | None = None,
+        fee_rate: _FeeRate | None = None,
     ) -> None:
         self._base = base
         self._withholding = withholding
+        self._fee_rate = fee_rate
         self._credited: dict[str, float] = {}
         self._inst = instruments
         self._last_close = last_close
@@ -230,6 +257,13 @@ class _ReservingView:
     def perp(self) -> bool:
         """True in a pure perp run (every instrument is a perp)."""
         return self._perp
+
+    def _rate(self, inst: Instrument, side: Side, notional: float) -> float:
+        """Fee as a fraction of an order's notional: the venue's worst rate, or the charge
+        schedule's bound on this notional."""
+        if self._fee_rate is None:
+            return _venue_rate(inst)
+        return self._fee_rate(inst, side, notional)
 
     def _is_perp(self, symbol: str) -> bool:
         inst = self._inst.get(symbol)
@@ -280,12 +314,13 @@ class _ReservingView:
             return
         inst = self._inst[order.symbol]
         p = self._price(order)
-        self._cash_by["spot"] += order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        rate = self._rate(inst, Side.BUY, order.qty * p)
+        self._cash_by["spot"] += order.qty * p * (1 + rate)
 
     def _reserve_perp(self, order: Order) -> None:
         inst = self._inst[order.symbol]
-        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         p = self._price(order)
+        rate = self._rate(inst, order.side, order.qty * p)
         run = self._run(order.symbol)
         closing, opening = split_close(run.qty, order.side, order.qty)
         self._closes[order.id] = (closing, run.qty, run.avg_entry, run.posted)
@@ -306,8 +341,8 @@ class _ReservingView:
             closing, held, avg_entry, posted = snap
             if closing <= 0:
                 return
-            rate = max(inst.maker_fee, inst.taker_fee, 0.0)
             ref = self._last_close[order.symbol]
+            rate = self._rate(inst, order.side, closing * ref)
             net = close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
             base_qty = self._base.position(order.symbol).qty
             if self._withholding is not None and base_qty * held > 0:  # held lots only
@@ -319,7 +354,9 @@ class _ReservingView:
             return
         skip = self._credited.get(order.symbol, 0.0)
         ref = self._last_close[order.symbol]
-        self._cash_by["spot"] -= _spot_credit(inst, order.qty, ref, buffer, self._withholding, skip)
+        self._cash_by["spot"] -= _spot_credit(
+            inst, order.qty, ref, buffer, self._withholding, skip, self._fee_rate
+        )
         self._credited[order.symbol] = skip + order.qty
 
     def credited(self, symbol: str) -> float:
@@ -426,6 +463,7 @@ def _new_view(
     inst_by_sym: Mapping[str, Instrument],
     last_close: Mapping[str, float],
     withholding: _Withholding | None = None,
+    fee_rate: _FeeRate | None = None,
 ) -> _ReservingView:
     """A fresh reserving view of the account (per-book views for a mixed run)."""
     if isinstance(portfolio, MixedPortfolio):
@@ -433,8 +471,10 @@ def _new_view(
             "spot": portfolio.view_for("spot"),
             "perp": portfolio.view_for("perp"),
         }
-        return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding, books)
-    return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
+        return _ReservingView(
+            portfolio.view(), inst_by_sym, last_close, withholding, books, fee_rate
+        )
+    return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding, fee_rate=fee_rate)
 
 
 def _guard[**P, T](
@@ -539,6 +579,113 @@ def _apply(
             _apply_tax(events, portfolio, log, taxing)
 
 
+_OVERDRAFT_TOL: Final = 1e-6
+
+
+class _Charging:
+    """A charges run's state: charge lines posted so far, and the fills still owed a stage.
+
+    Invariants: fills are tracked per order (until it is no longer open) and per trading day
+    (until that day has ended); each stage posts a fill's lines once; every line is debited
+    through `portfolio.apply_charge` at the ts of the step that posts it, except fill-stage lines,
+    which are already in the fill's fee and are only recorded.
+    """
+
+    def __init__(
+        self,
+        model: ChargeModel,
+        insts: Mapping[str, Instrument],
+        portfolio: _Account,
+        log: EventLog,
+    ) -> None:
+        self.model = model
+        self._insts = insts
+        self._portfolio = portfolio
+        self._log = log
+        self._by_order: dict[str, list[FillContext]] = {}
+        self._by_day: dict[date, list[FillContext]] = {}
+        self._today: date | None = None
+        self.records: list[ChargeRecord] = []
+
+    def start_step(self, ts: datetime) -> None:
+        """Post the day-end lines of every day before this step's trading day."""
+        today = self.model.day_of(ts)
+        self._today = today
+        for day in sorted(d for d in self._by_day if d < today):
+            self._post(self.model.on_day_end(day, self._by_day.pop(day)), ts)
+
+    def finish(self, ts: datetime) -> None:
+        """At run end: order lines of every order still tracked, then every day's end."""
+        self.orders_done((), ts)
+        for day in sorted(self._by_day):
+            self._post(self.model.on_day_end(day, self._by_day.pop(day)), ts)
+
+    def bound(self, symbol: str, side: Side, notional: float) -> float:
+        """The most the schedule can charge at fill and order stage on an order of `notional`."""
+        if self._today is None:
+            raise EngineError("charges: no step has started")
+        kind = self._insts[symbol].kind
+        return self.model.schedule.upper_bound(self._today, kind, side, notional)
+
+    def fee_rate(self, inst: Instrument, side: Side, notional: float) -> float:
+        """`bound` as a fraction of the notional (0 for no notional)."""
+        if not (math.isfinite(notional) and notional > 0):
+            return 0.0
+        return self.bound(inst.symbol, side, notional) / notional
+
+    def fills(self, fills: Sequence[Fill]) -> None:
+        """Record the fill-stage lines of broker fills and start tracking them."""
+        for f in fills:
+            ctx = FillContext(
+                f.order_id,
+                f.symbol,
+                self._insts[f.symbol].kind,
+                f.side,
+                f.qty,
+                f.price,
+                f.ts,
+                self.model.day_of(f.ts),
+            )
+            self._record(self.model.on_fill(ctx), f.ts)
+            self._by_order.setdefault(f.order_id, []).append(ctx)
+            self._by_day.setdefault(ctx.day, []).append(ctx)
+
+    def orders_done(self, open_ids: Collection[str], ts: datetime) -> None:
+        """Post the order-stage lines of tracked orders that are no longer open."""
+        for oid in [o for o in self._by_order if o not in open_ids]:
+            self._post(self.model.on_order_done(oid, self._by_order.pop(oid)), ts)
+
+    def _record(self, lines: Sequence[ChargeLine], ts: datetime) -> None:
+        for ln in lines:
+            self.records.append(
+                ChargeRecord(
+                    ts, ln.day, ln.stage, ln.name, ln.origin, ln.symbol, ln.order_id, ln.amount
+                )
+            )
+
+    def _post(self, lines: Sequence[ChargeLine], ts: datetime) -> None:
+        """Debit the lines from their symbols' books at `ts`, and record them."""
+        for ln in lines:
+            self._portfolio.apply_charge(ln.symbol, ln.amount, ts)
+            cash = _book_cash(self._portfolio, self._insts[ln.symbol])
+            if cash < -_OVERDRAFT_TOL:
+                fields = (
+                    ("amount", ln.amount),
+                    ("cash", cash),
+                    ("name", ln.name),
+                    ("symbol", ln.symbol),
+                )
+                self._log.record_message(LogRecord(ts, "charge_overdraft", fields))
+        self._record(lines, ts)
+
+
+def _book_cash(portfolio: _Account, inst: Instrument) -> float:
+    """Cash of the book `inst` lives in."""
+    if isinstance(portfolio, MixedPortfolio):
+        return portfolio.book_cash("perp" if inst.kind == InstrumentKind.PERP else "spot")
+    return portfolio.cash
+
+
 def _check_wiring(
     strategy: Strategy, feed: DataFeed, portfolio: _Account
 ) -> tuple[tuple[Instrument, ...], int, bool, bool]:
@@ -591,13 +738,14 @@ def _submit_kill(
     seen: set[str],
     kill_ids: dict[str, str],
     only: set[str] | None,
+    fee_rate: _FeeRate | None = None,
 ) -> None:
     """Submit the close-out orders of the kill switch (for `only` symbols, when given).
 
     Perp kill orders skip validation: a dust position below min_qty must still be closable,
     and the broker's perp fill path has no size floor.
     """
-    view = _new_view(portfolio, inst_by_sym, last_close)
+    view = _new_view(portfolio, inst_by_sym, last_close, None, fee_rate)
     accepted: list[Order] = []
     for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", inst_by_sym):
         if only is not None and order.symbol not in only:
@@ -754,6 +902,7 @@ def run_engine(
     *,
     tax: TaxModel | None = None,
     lots: LotBook | None = None,
+    charges: ChargeModel | None = None,
 ) -> EngineResult:
     """Run the event loop over every step of `feed` and return the result.
 
@@ -767,6 +916,13 @@ def run_engine(
     the strategy returns Orders (TargetWeights raise StrategyError), and each Orders' transfers
     run first at the step's time. The perp rules (funding, liquidation, trailing funding) apply
     to the perp book only.
+
+    `charges` (the model the broker was given) turns on charge lines: fill-stage lines are in the
+    fills' fees; when an order is no longer open its order-stage lines are debited, and at the
+    first step of a later trading day (or at run end) each earlier day's lines are debited, before
+    the strategy is called. Non-fill lines are costs only: positions and lots are untouched, and
+    the tax model does not see them. Cash reservations use the schedule's upper bound for the
+    step's trading day instead of the instrument's fee rate.
     """
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
@@ -775,6 +931,8 @@ def run_engine(
     inst_by_sym = {i.symbol: i for i in instruments}
     signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
+    charging = None if charges is None else _Charging(charges, inst_by_sym, portfolio, log)
+    fee_rate = None if charging is None else charging.fee_rate
     withholding = None if taxing is None else taxing.withholding
     if has_perp and taxing is not None:
         taxing.perp_model()  # fail before the first step, not at the first liquidation
@@ -799,6 +957,8 @@ def run_engine(
             log.record_equity(pending)
         ts = step.ts
         last_ts = ts
+        if charging is not None:
+            charging.start_step(ts)
         if taxing is not None:
             _apply_tax(taxing.model.on_period_end(ts), portfolio, log, taxing)
         _apply_funding(step.funding, ts, portfolio, log, taxing)
@@ -820,6 +980,9 @@ def run_engine(
             _liquidation_pass(step.bars, ts, "open", portfolio, broker, log, taxing)
         fills = broker.process(step)
         _apply(fills, portfolio, log, taxing)
+        if charging is not None:
+            charging.fills(fills)
+            charging.orders_done({o.id for o in broker.open_orders()}, ts)
         if has_perp:
             _liquidation_pass(step.bars, ts, "range", portfolio, broker, log, taxing)
         for sym, bar in step.bars.items():
@@ -833,7 +996,7 @@ def run_engine(
             log,
             config.buy_buffer,
             _sale_credit_fn(
-                portfolio, broker, inst_by_sym, last_close, config.buy_buffer, withholding
+                portfolio, broker, inst_by_sym, last_close, config.buy_buffer, withholding, fee_rate
             ),
             signal_insts,
         )
@@ -858,8 +1021,9 @@ def run_engine(
                 )
                 broker.cancel_all("kill_switch")
                 _submit_kill(
-                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, None
-                )
+                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, None,
+                    fee_rate,
+                )  # fmt: skip
         elif killed_at is not None:
             # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
             lapsed = _lapsed_kills(portfolio, broker, log, kill_ids)
@@ -874,6 +1038,7 @@ def run_engine(
                     seen,
                     kill_ids,
                     lapsed,
+                    fee_rate,
                 )
 
         if killed_at is None:
@@ -890,8 +1055,10 @@ def run_engine(
                 raw: object = _guard("on_bar", ts, strategy.on_bar, ctx)
                 _submit_intent(
                     raw, ctx, config, broker, log, inst_by_sym, last_close, seen, portfolio,
-                    withholding, delisted,
+                    withholding, delisted, charging,
                 )  # fmt: skip
+        if charging is not None:  # orders a kill, liquidation or delisting just cancelled
+            charging.orders_done({o.id for o in broker.open_orders()}, ts)
         pending = portfolio.snapshot()
 
     if last_ts is None:
@@ -901,7 +1068,12 @@ def run_engine(
         _apply_funding(feed.trailing_funding(), last_ts, portfolio, log, taxing)
     if config.close_at_end:
         orders = _market_sells(portfolio, "bt-close", last_ts, "close_at_end", inst_by_sym)
-        _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
+        closed = broker.settle_at_close(last_ts, orders)
+        _apply(closed, portfolio, log, taxing)
+        if charging is not None:
+            charging.fills(closed)
+    if charging is not None:
+        charging.finish(last_ts)
     log.record_equity(portfolio.snapshot())
     deferred = 0.0
     if taxing is not None and not config.close_at_end:
@@ -924,6 +1096,7 @@ def run_engine(
         transfers=log.transfers(),
         perp_symbols=_perp_symbols(instruments) if mixed else (),
         books_end=_books_end(portfolio) if isinstance(portfolio, MixedPortfolio) else None,
+        charges=() if charging is None else tuple(charging.records),
     )
 
 
@@ -975,6 +1148,7 @@ def _sale_credit_fn(
     last_close: Mapping[str, float],
     buffer: float,
     withholding: _Withholding | None,
+    fee_rate: _FeeRate | None = None,
 ) -> Callable[[str, float], float]:
     """Context.sale_credit: what a MARKET SELL of qty would credit right now (spot only).
 
@@ -989,7 +1163,7 @@ def _sale_credit_fn(
             return 0.0
         if not math.isfinite(qty) or qty <= 0:
             return 0.0
-        view = _new_view(portfolio, inst_by_sym, last_close, withholding)
+        view = _new_view(portfolio, inst_by_sym, last_close, withholding, fee_rate)
         open_orders = broker.open_orders()
         for o in open_orders:
             view.reserve(o)
@@ -1002,7 +1176,7 @@ def _sale_credit_fn(
                 view.credit_sale(o, buffer)
         if qty > view.position(symbol).qty:
             return 0.0
-        return _spot_credit(inst, qty, ref, buffer, withholding, view.credited(symbol))
+        return _spot_credit(inst, qty, ref, buffer, withholding, view.credited(symbol), fee_rate)
 
     return credit
 
@@ -1029,6 +1203,7 @@ def _submit_intent(
     portfolio: _Account,
     withholding: _Withholding | None = None,
     delisted: set[str] | None = None,
+    charging: "_Charging | None" = None,
 ) -> None:
     if isinstance(raw, NoAction):
         return
@@ -1041,7 +1216,10 @@ def _submit_intent(
     for sym in named:
         if ctx.is_signal(sym):
             raise StrategyError(f"{sym!r} is a signal symbol and cannot be traded")
-    view = _new_view(portfolio, inst_by_sym, last_close, withholding)  # live: sees transfers
+    fee_rate = None if charging is None else charging.fee_rate
+    view = _new_view(
+        portfolio, inst_by_sym, last_close, withholding, fee_rate
+    )  # live: sees transfers
     open_orders = broker.open_orders()
     for o in open_orders:
         view.reserve(o)
@@ -1067,8 +1245,9 @@ def _submit_intent(
         # Errors from weights_to_orders are raised after on_bar returned: not guarded.
         assert isinstance(portfolio, Portfolio)  # TargetWeights never reach a mixed account
         orders, skipped = _target_orders(
-            raw, ctx, config, open_orders, portfolio, view, withholding
-        )
+            raw, ctx, config, open_orders, portfolio, view, withholding,
+            None if charging is None else charging.bound,
+        )  # fmt: skip
         for sk in skipped:
             log.record_skipped(sk)
         for o in open_orders:
@@ -1091,7 +1270,7 @@ def _submit_intent(
             credit = config.buy_buffer
     _admit(
         orders, ctx.now, broker, log, inst_by_sym, last_close, seen, view, credit, delisted,
-        engine_ids,
+        engine_ids, fee_rate,
     )  # fmt: skip
 
 
@@ -1103,6 +1282,7 @@ def _target_orders(
     portfolio: Portfolio,
     view: _ReservingView,
     withholding: _Withholding | None,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """weights_to_orders with the extras this run needs (perp leverage or sale withholding).
 
@@ -1115,14 +1295,18 @@ def _target_orders(
             open_orders=open_orders,
             cash_buffer=config.buy_buffer,
             margin_leverage=portfolio.margin_leverage,
+            fee_bound=fee_bound,
         )
     if withholding is None:
-        return weights_to_orders(*args, open_orders=open_orders, cash_buffer=config.buy_buffer)
+        return weights_to_orders(
+            *args, open_orders=open_orders, cash_buffer=config.buy_buffer, fee_bound=fee_bound
+        )
     return weights_to_orders(
         *args,
         open_orders=open_orders,
         cash_buffer=config.buy_buffer,
         sale_withholding=withholding,
+        fee_bound=fee_bound,
     )
 
 
@@ -1138,6 +1322,7 @@ def _admit(
     credit_buffer: float | None,
     delisted: set[str] | None = None,
     engine_ids: bool = False,
+    fee_rate: _FeeRate | None = None,
 ) -> None:
     """Validate `orders` in sequence against `view` and submit the accepted ones.
 
@@ -1162,7 +1347,7 @@ def _admit(
         if not reason:
             ack = validate_order(
                 order,
-                inst_by_sym[order.symbol],
+                _fee_inst(inst_by_sym[order.symbol], order, last_close[order.symbol], fee_rate),
                 last_close[order.symbol],
                 view.for_symbol(order.symbol),
             )
@@ -1182,6 +1367,16 @@ def _admit(
                 view.credit_sale(order, credit_buffer)
             accepted.append(order)
     broker.submit(accepted)
+
+
+def _fee_inst(inst: Instrument, order: Order, ref: float, fee_rate: _FeeRate | None) -> Instrument:
+    """`inst` with both fee rates set to the charge bound on this order's notional (validation
+    reads the instrument's rates); unchanged without charges."""
+    if fee_rate is None:
+        return inst
+    price = order.limit_price or order.stop_price or ref
+    rate = fee_rate(inst, order.side, order.qty * price)
+    return replace(inst, maker_fee=rate, taker_fee=rate)
 
 
 def _rejected(ts: datetime, order: Order, reason: str) -> OrderRecord:

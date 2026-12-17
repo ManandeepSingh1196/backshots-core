@@ -17,6 +17,23 @@ from bt.strategy.context import Context
 
 REBALANCE_TAG: Final = "rebalance"
 
+type FeeBound = Callable[[str, Side, float], float]
+
+
+def _largest_k(cost: Callable[[float], float], budget: float, hi: float) -> float:
+    """The largest k in [0, hi] with cost(k) <= budget, for a cost that never falls as k grows
+    (0 when even k = 0 does not fit); found by bisection, so the result always fits."""
+    if cost(hi) <= budget:
+        return hi
+    lo, top = 0.0, hi
+    for _ in range(80):
+        mid = (lo + top) / 2
+        if cost(mid) <= budget:
+            lo = mid
+        else:
+            top = mid
+    return lo
+
 
 def rebalance_order_id(symbol: str, ts: datetime) -> str:
     """Deterministic id of a rebalance order: one per symbol per bar close (minute resolution)."""
@@ -116,6 +133,7 @@ def weights_to_orders(
     cash_buffer: float = 0.0,
     margin_leverage: float = 1.0,
     sale_withholding: Callable[[str, float, float, float], float] | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """Turn target weights into sorted market orders plus logged skips.
 
@@ -132,6 +150,10 @@ def weights_to_orders(
     ignored on spot. sale_withholding (spot only; None keeps the arithmetic unchanged) is
     (symbol, qty, ref, skip_qty) -> cash withheld on a sale; it is subtracted from each market
     sell's proceeds, so buys shrink by the existing scale factor instead of being rejected.
+    fee_bound (None keeps the venue-rate arithmetic unchanged) is (symbol, side, notional) -> the
+    most a charge schedule can take on an order of that notional; it replaces the instrument's
+    fee rate in every cash reservation and the buy scale factor is then the largest one whose
+    notional plus bound fits the budget.
     """
     band, max_gross_leverage, cash_buffer = _check_args(band, max_gross_leverage, cash_buffer)
     margin_leverage = _check_leverage(margin_leverage)
@@ -164,11 +186,12 @@ def weights_to_orders(
     if perp:
         return _perp_orders(
             ctx, insts, symbols, w_in, equity, cash, band, max_gross_leverage,
-            open_orders, cash_buffer, margin_leverage,
+            open_orders, cash_buffer, margin_leverage, fee_bound,
         )  # fmt: skip
     return _spot_orders(
-        ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer, sale_withholding
-    )
+        ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer, sale_withholding,
+        fee_bound,
+    )  # fmt: skip
 
 
 def _spot_orders(
@@ -182,6 +205,7 @@ def _spot_orders(
     open_orders: Sequence[Order],
     cash_buffer: float,
     sale_withholding: Callable[[str, float, float, float], float] | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     refs: dict[str, float] = {}
     sells: list[_Cand] = []
@@ -234,7 +258,7 @@ def _spot_orders(
             skipped.append(_skip(ctx.now, c, c.qty, reason))
             continue
         orders.append(_order(ctx.now, c, c.qty))
-        gross = c.qty * c.ref * (1 - c.rate) * (1 - cash_buffer)
+        gross = _sale_net(c.symbol, c.qty, c.ref, c.rate, cash_buffer, fee_bound)
         if sale_withholding is not None:
             gross -= sale_withholding(c.symbol, c.qty, c.ref, counted.get(c.symbol, 0.0))
         proceeds.append(gross)
@@ -246,7 +270,7 @@ def _spot_orders(
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         if o.side == Side.SELL:
             if o.type == OrderType.MARKET:
-                net = o.qty * refs[o.symbol] * (1 - rate) * (1 - cash_buffer)
+                net = _sale_net(o.symbol, o.qty, refs[o.symbol], rate, cash_buffer, fee_bound)
                 if sale_withholding is not None:
                     skip = open_skip.get(o.symbol, 0.0)
                     net -= sale_withholding(o.symbol, o.qty, refs[o.symbol], skip)
@@ -259,12 +283,22 @@ def _spot_orders(
             p = o.stop_price
         else:
             p = refs[o.symbol]
-        reserves.append(o.qty * p * (1 + rate) * (1 + cash_buffer))
+        reserves.append(_buy_cost(o.symbol, o.qty, p, rate, cash_buffer, fee_bound))
     budget = max(0.0, cash + math.fsum(proceeds) - math.fsum(reserves))
 
     if buys:
-        need = math.fsum(c.delta * (1 + c.rate) * (1 + cash_buffer) for c in buys)
-        k = min(1.0, budget / need)
+        if fee_bound is None:
+            need = math.fsum(c.delta * (1 + c.rate) * (1 + cash_buffer) for c in buys)
+            k = min(1.0, budget / need)
+        else:
+            k = _largest_k(
+                lambda x: math.fsum(
+                    (x * c.delta + fee_bound(c.symbol, Side.BUY, x * c.delta)) * (1 + cash_buffer)
+                    for c in buys
+                ),
+                budget,
+                1.0,
+            )
         for c in buys:
             qty = _floor(k * c.delta / c.ref, c.inst)
             reason = _filter(c.inst, qty, c.ref)
@@ -273,6 +307,26 @@ def _spot_orders(
             else:
                 orders.append(_order(ctx.now, c, qty))
     return orders, skipped
+
+
+def _sale_net(
+    symbol: str, qty: float, ref: float, rate: float, buffer: float, bound: FeeBound | None
+) -> float:
+    """Haircut proceeds of a market sell: the venue rate, or the charge bound when given."""
+    if bound is None:
+        return qty * ref * (1 - rate) * (1 - buffer)
+    n = qty * ref
+    return (n - bound(symbol, Side.SELL, n)) * (1 - buffer)
+
+
+def _buy_cost(
+    symbol: str, qty: float, price: float, rate: float, buffer: float, bound: FeeBound | None
+) -> float:
+    """Cash a buy reserves: notional plus fee, with the buffer on both."""
+    if bound is None:
+        return qty * price * (1 + rate) * (1 + buffer)
+    n = qty * price
+    return (n + bound(symbol, Side.BUY, n)) * (1 + buffer)
 
 
 def _floor(value: float, inst: Instrument) -> float:
@@ -322,12 +376,23 @@ def _order_price(o: Order, ref: float) -> float:
 
 
 def _credit(
-    run: _Run, side: Side, qty: float, ref: float, rate: float, buffer: float
+    run: _Run,
+    side: Side,
+    qty: float,
+    ref: float,
+    rate: float,
+    buffer: float,
+    symbol: str = "",
+    bound: FeeBound | None = None,
 ) -> tuple[float, float]:
-    """(closing qty, close_credit of the closing part) of an order against the running position."""
+    """(closing qty, close_credit of the closing part) of an order against the running position.
+
+    With a charge `bound` the rate is the bound on the closing notional, as a fraction of it."""
     closing, _ = split_close(run.qty, side, qty)
     if closing <= 0:
         return closing, 0.0
+    if bound is not None:
+        rate = bound(symbol, side, closing * ref) / (closing * ref)
     return closing, close_credit(run.qty, run.avg_entry, run.posted, closing, ref, rate, buffer)
 
 
@@ -359,6 +424,7 @@ def _perp_orders(
     open_orders: Sequence[Order],
     cash_buffer: float,
     lev: float,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """Perp rebalance orders: exits and reduces first, then grows."""
     refs: dict[str, float] = {}
@@ -444,12 +510,17 @@ def _perp_orders(
             rate = max(inst.maker_fee, inst.taker_fee, 0.0)
             run = runs[o.symbol]
             ref = refs[o.symbol]
-            closing, credit = _credit(run, o.side, o.qty, ref, rate, cash_buffer)
+            closing, credit = _credit(
+                run, o.side, o.qty, ref, rate, cash_buffer, o.symbol, fee_bound
+            )
             if o.type == OrderType.MARKET and closing > 0:
                 credits.append(credit)
             opening = o.qty - closing
             p = _order_price(o, ref)
-            if opening > 0:
+            if opening > 0 and fee_bound is not None:
+                n = opening * p
+                reserves.append((n / lev + fee_bound(o.symbol, o.side, n)) * (1 + cash_buffer))
+            elif opening > 0:
                 reserves.append(opening * p * (1 / lev + rate) * (1 + cash_buffer))
             _advance(run, o.side, o.qty, p, lev)
         for c, is_exit in kept_orders:
@@ -460,11 +531,24 @@ def _perp_orders(
                 if is_exit
                 else runs[c.symbol]
             )
-            _, credit = _credit(run, c.side, c.qty, c.ref, c.rate, cash_buffer)
+            _, credit = _credit(run, c.side, c.qty, c.ref, c.rate, cash_buffer, c.symbol, fee_bound)
             credits.append(credit)
         budget = max(0.0, free + math.fsum(credits) - math.fsum(reserves))
-        need = math.fsum(abs(c.delta) * (1 / lev + c.rate) * (1 + cash_buffer) for c, _ in grows)
-        k = min(k_g, min(1.0, budget / need))
+        if fee_bound is None:
+            need = math.fsum(
+                abs(c.delta) * (1 / lev + c.rate) * (1 + cash_buffer) for c, _ in grows
+            )
+            k = min(k_g, min(1.0, budget / need))
+        else:
+            k = _largest_k(
+                lambda x: math.fsum(
+                    (x * abs(c.delta) / lev + fee_bound(c.symbol, c.side, x * abs(c.delta)))
+                    * (1 + cash_buffer)
+                    for c, _ in grows
+                ),
+                budget,
+                min(k_g, 1.0),
+            )
         for c, _ in grows:
             qty = _floor(k * abs(c.delta) / c.ref, c.inst)
             reason = _filter(c.inst, qty, c.ref)
