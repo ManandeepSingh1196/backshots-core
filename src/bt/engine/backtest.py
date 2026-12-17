@@ -388,16 +388,22 @@ def _engine_pass(
     _check_same_tax(broker_tax, engine_tax)
     log = EventLog()
     pf = _new_portfolio(cfg, insts, initial)
+    tax = None if broker_tax is None else broker_tax.model
+    lots = None if broker_tax is None else broker_tax.lots
+    slip = slippage if slippage is not None else FixedBps(cfg.costs.slippage.bps)
+    ttl = cfg.engine.order_ttl_bars
+    # A venue run's calls carry no charges keyword (they are exactly what they always were).
+    if charges is None:
+        broker = BrokerSim(
+            insts, VenueFees(), slip, pf.view(), log, ttl_bars=ttl, tax=tax, lots=lots
+        )
+        if engine_tax is None:
+            return run_engine(strategy, feed, broker, pf, log, ecfg)
+        return run_engine(
+            strategy, feed, broker, pf, log, ecfg, tax=engine_tax.model, lots=engine_tax.lots
+        )
     broker = BrokerSim(
-        insts,
-        VenueFees(),
-        slippage if slippage is not None else FixedBps(cfg.costs.slippage.bps),
-        pf.view(),
-        log,
-        ttl_bars=cfg.engine.order_ttl_bars,
-        tax=None if broker_tax is None else broker_tax.model,
-        lots=None if broker_tax is None else broker_tax.lots,
-        charges=charges,
+        insts, VenueFees(), slip, pf.view(), log, ttl_bars=ttl, tax=tax, lots=lots, charges=charges
     )
     if engine_tax is None:
         return run_engine(strategy, feed, broker, pf, log, ecfg, charges=charges)
