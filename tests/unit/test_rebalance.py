@@ -761,3 +761,57 @@ def test_sale_withholding_skip_qty_open_sell_then_new_sell() -> None:
     assert seen[(0.5, 0.0)] == pytest.approx(8.55, abs=1e-9)
     assert seen[(0.5, 0.5)] == pytest.approx(0.75, abs=1e-9)
     assert len(seen) == 2
+
+
+# --- fee_bound (a charge schedule's upper bound replaces the venue rate), T116 ---------------
+
+
+def _flat_plus_rate(_sym: str, _side: Side, n: float) -> float:
+    return 5.0 + 0.002 * n
+
+
+def test_fee_bound_sizes_the_buy_to_the_bound() -> None:
+    # all-in on A at 100 with cash 1000, buffer 0.006: the largest notional n with
+    # (n + 5 + 0.002 n) * 1.006 <= 1000 is (1000 / 1.006 - 5) / 1.002 = 987.0616..., so qty
+    # floors to 9.870 (the venue rate 0.001 would give 9.930, ignoring the flat 5)
+    orders, _ = weights_to_orders(
+        {"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=_flat_plus_rate
+    )
+    check(orders, [("A", Side.BUY, 9.870)])
+    for qty, fits in ((9.870, True), (9.871, False)):
+        n = qty * 100.0
+        assert ((n + _flat_plus_rate("A", Side.BUY, n)) * 1.006 <= 1000.0) is fits
+
+
+def test_fee_bound_none_is_the_venue_arithmetic() -> None:
+    a, _ = weights_to_orders({"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF)
+    b, _ = weights_to_orders({"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=None)
+    assert a == b
+
+
+def test_fee_bound_reserves_for_open_buys_and_credits_sells_net_of_the_bound() -> None:
+    ctx = FakeCtx(equity=1500.0, held={"B": 10.0})
+    # B is sold (all 10 at 50 = 500; proceeds (500 - (5 + 1)) * (1 - 0.006) = 491.036), A bought
+    # with cash 1000 + 491.036 < the (1500 + fee) * 1.006 it needs, so it is scaled to fit
+    orders, _ = weights_to_orders(
+        {"A": 1.0}, ctx, 0.02, 2.0, cash_buffer=BUF, fee_bound=_flat_plus_rate
+    )
+    buy = next(o for o in orders if o.side == Side.BUY)
+    n = buy.qty * 100.0
+    assert (n + _flat_plus_rate("A", Side.BUY, n)) * 1.006 <= 1000.0 + 491.036 + 1e-9
+    assert (n + 0.1 + _flat_plus_rate("A", Side.BUY, n + 0.1)) * 1.006 > 1000.0 + 491.036 - 1e-9
+
+
+def test_fee_bound_perp_buy_fits_the_margin_budget() -> None:
+    # perp, leverage 1, cash 1000: (1000 x + 5) * 1.006 <= 1000 -> x <= 0.98903..., qty 10 x
+    ctx = pctx()
+    orders, _ = weights_to_orders(
+        {"A": 1.0},
+        ctx,
+        0.02,
+        2.0,
+        cash_buffer=BUF,
+        margin_leverage=1.0,
+        fee_bound=lambda _s, _d, n: 5.0 + 0.0 * n,
+    )
+    check(orders, [("A", Side.BUY, 9.890)])
