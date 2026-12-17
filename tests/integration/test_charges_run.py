@@ -173,3 +173,21 @@ def test_charges_with_a_pack_id_but_no_pack_is_refused_before_any_data(tmp_path:
         run_backtest(
             cfg, data_dir=tmp_path / "no-data", runs_dir=tmp_path / "runs", sources=sources
         )
+
+
+def test_a_pack_that_is_not_the_configs_pack_is_refused_before_any_data(tmp_path: Path) -> None:
+    cfg, sources, pack = load_run_layers(
+        None, [*SETS, f"market.pack={_pack(tmp_path)}", "costs.fees=charges"]
+    )
+    assert pack is not None
+    from dataclasses import replace
+
+    wrong = replace(pack, version="9.9.9")
+    with pytest.raises(ConfigError, match="needs that pack"):
+        run_backtest(
+            cfg,
+            data_dir=tmp_path / "no-data",
+            runs_dir=tmp_path / "runs",
+            sources=sources,
+            pack=wrong,
+        )

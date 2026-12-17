@@ -92,3 +92,11 @@ def test_mixed_routes_by_symbol() -> None:
         m.apply_charge("PERP", 1.0, T0)  # before the shared clock
     with pytest.raises(PortfolioError):
         m.apply_charge("NOPE", 1.0, T1)
+
+
+def test_mixed_refuses_a_naive_ts_after_an_earlier_event() -> None:
+    m = MixedPortfolio(1000.0, 500.0, [SPOT], [PERP], margin_leverage=5.0)
+    m.apply_charge("SPOT", 1.0, T1)
+    with pytest.raises(TimezoneError):
+        m.apply_charge("SPOT", 1.0, datetime(2024, 1, 2))  # noqa: DTZ001
+    assert m.book_cash("spot") == pytest.approx(999.0, abs=A)

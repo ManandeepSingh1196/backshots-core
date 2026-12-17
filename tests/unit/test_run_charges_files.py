@@ -108,3 +108,33 @@ def test_a_charge_that_overdraws_is_applied_and_logged() -> None:
     assert len(msgs) == 1
     assert dict(msgs[0].fields)["cash"] == pytest.approx(-30.0, abs=1e-9)
     assert msgs[0].ts == bars[1].ts
+
+
+def test_a_credit_while_overdrawn_is_not_an_overdraft_message() -> None:
+    inst = Instrument(
+        "AAAUSDT", "AAAUSDT", InstrumentKind.SPOT, "AAA", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0, 0.0
+    )
+    base = {"applies_to": ["spot"], "side": "both", "effective_from": date(2020, 1, 1)}
+    rows = [
+        {**base, "name": "flat", "on": "per_order", "amount": 50.0},
+        {**base, "name": "brk", "on": "notional", "rate": 0.1, "max": 1.0},
+    ]
+    m = ChargeModel(ChargeSchedule(parse_charge_rows(rows, "config")))
+    bars = [
+        Bar("AAAUSDT", datetime(2024, 1, d, tzinfo=UTC), 10.0, 11.0, 9.0, 10.0, 1.0, 10.0)
+        for d in (1, 2, 3)
+    ]
+    script = {bars[0].ts: [Order("o1", "AAAUSDT", Side.BUY, 9.0)]}
+    # cash 200; fills 9 @ 20 = 180 + brk 18 -> 2; order charge 50 -> -48 (one message); the
+    # day-end clamp of brk (1 - 18 = -17) is a credit: cash -31, still negative, no new message
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [inst], script),
+        MemoryFeed([inst], bars),
+        PartialBroker([inst], m, {bars[1].ts: [("o1", 9.0, 20.0)]}),
+        Portfolio(200.0, [inst]),
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        charges=m,
+    )
+    assert res.equity[-1].cash == pytest.approx(-31.0, abs=1e-9)
+    assert len([x for x in res.messages if x.message == "charge_overdraft"]) == 1

@@ -134,7 +134,7 @@ def test_pack_rows_alone_satisfy_fees_charges_and_a_saved_config_reloads(tmp_pat
         _cfg(tmp_path, '[costs]\nfees = "charges"\n')
 
 
-def test_profile_row_conflicting_with_pack_row_overlap_is_refused(tmp_path: Path) -> None:
+def test_load_pack_refuses_overlapping_rows_in_charges_toml(tmp_path: Path) -> None:
     pack = _pack(tmp_path)
     (pack / "charges.toml").write_text(
         (pack / "charges.toml").read_text()
@@ -146,3 +146,19 @@ def test_profile_row_conflicting_with_pack_row_overlap_is_refused(tmp_path: Path
     with pytest.raises(ConfigError, match="overlap"):
         load_pack(str(pack))  # load_pack runs the cross-row checks
     assert any("overlap" in p for p in check_pack(pack))
+
+
+def test_rows_are_read_only_and_picklable(tmp_path: Path) -> None:
+    import pickle
+
+    cfg = _cfg(tmp_path, '[costs]\nfees = "charges"\n' + FLAT)
+    row = cfg.costs.charges[0]
+    with pytest.raises(TypeError):
+        row["name"] = "other"  # type: ignore[index]
+    assert isinstance(row["applies_to"], tuple)  # not a mutable list
+    with pytest.raises(AttributeError):
+        row.append = 1  # type: ignore[attr-defined]
+    again = pickle.loads(pickle.dumps(cfg))
+    assert again == cfg
+    assert again.costs.charges[0]["amount"] == pytest.approx(2.5, abs=1e-12)
+    assert cfg.model_dump(mode="json")["costs"]["charges"][0]["applies_to"] == ["spot"]

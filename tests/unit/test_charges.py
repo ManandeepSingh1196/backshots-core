@@ -9,7 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from bt.core.errors import ConfigError, InvariantError
+from bt.core.errors import ConfigError, InvariantError, TimezoneError
 from bt.core.types import InstrumentKind, Side
 from bt.costs.charges import (
     ChargeLine,
@@ -789,7 +789,7 @@ def test_day_of_uses_the_tz() -> None:
     assert m.day_of(datetime(2025, 3, 3, 18, 29, tzinfo=UTC)) == date(2025, 3, 3)
     assert m.day_of(datetime(2025, 3, 3, 18, 30, tzinfo=UTC)) == date(2025, 3, 4)
     assert ChargeModel(ChargeSchedule(())).day_of(datetime(2025, 3, 3, 23, 59, tzinfo=UTC)) == D
-    with pytest.raises(Exception, match=r"day_of\.ts"):
+    with pytest.raises(TimezoneError, match=r"day_of\.ts"):
         m.day_of(datetime(2025, 3, 3))  # noqa: DTZ001
 
 

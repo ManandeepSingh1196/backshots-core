@@ -4,16 +4,17 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Final
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from bt.core.errors import ConfigError
+from bt.core.errors import ConfigError, EngineError, InvariantError, TimezoneError
 from bt.core.events import EventLog
 from bt.core.types import Bar, Instrument, InstrumentKind, Order, OrderStatus, Side
 from bt.costs.charges import ChargeModel, ChargeSchedule, parse_charge_rows
 from bt.engine.loop import ChargeRecord, EngineConfig, EngineResult, run_engine
 from bt.execution.broker_sim import BrokerSim
-from bt.execution.fees import VenueFees
+from bt.execution.fees import FillFees, VenueFees
 from bt.execution.slippage import FixedBps
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
@@ -187,11 +188,12 @@ class AllIn(ScriptedStrategy):
 
 @pytest.mark.parametrize("cash", [200.0, 1_000.0, 12_345.67, 100_000.0])
 def test_all_in_buy_never_overdraws_with_flat_and_min_charges(cash: float) -> None:
-    m = model(
+    rows = (
         row("brokerage", rate=0.003, min=15),
         row("flat", on="per_order", amount=5),
         row("tax", applies_to=["*"], on="charges", of=["brokerage", "flat"], rate=0.18),
     )
+    m = model(*rows)
     log = EventLog()
     pf = Portfolio(cash, [SPOT])
     broker = BrokerSim([SPOT], VenueFees(), FixedBps(0), pf.view(), log, charges=m)
@@ -204,7 +206,18 @@ def test_all_in_buy_never_overdraws_with_flat_and_min_charges(cash: float) -> No
     assert rejected == []
     # cash after the fill step, order lines included (before any day-end line) is not negative
     assert res.equity[1].cash >= -1e-6
-    assert res.fills  # it bought something
+    (fill,) = res.fills
+    # sized at the limit: one more qty step (0.001 * 100 = 0.1 of notional) would not fit in the
+    # cash, bound included
+    sched = ChargeSchedule(parse_charge_rows(list(rows), "config"))
+    n = fill.qty * fill.price
+    day = T0.date()
+
+    def need(notional: float) -> float:
+        return notional + sched.upper_bound(day, InstrumentKind.SPOT, Side.BUY, notional)
+
+    assert need(n) <= cash + 1e-6
+    assert need(n + 0.001 * fill.price) > cash
 
 
 def test_a_charges_run_without_model_is_refused_by_the_pass(tmp_path: Path) -> None:
@@ -224,3 +237,89 @@ def test_a_charges_run_without_model_is_refused_by_the_pass(tmp_path: Path) -> N
 def test_chargerecord_is_plain_data() -> None:
     r = ChargeRecord(T0, T0.date(), "fill", "x", "pack", "S", None, 1.0)
     assert r.order_id is None
+
+
+# --- the fee the broker charged must be the one the engine records ---------------------------
+
+
+class _NoFees:
+    """A FillFees that charges nothing: a broker built without the charge model."""
+
+    def fill_fee(
+        self, inst: Instrument, order_id: str, side: Side, qty: float, price: float, ts: datetime
+    ) -> float:
+        return 0.0
+
+
+def _fee_check_run(broker_fees: FillFees, engine_model: ChargeModel) -> EngineResult:
+    broker = PartialBroker([SPOT], broker_fees, {d(1): [("o1", 4.0, 100.0)]})
+    script = {d(0): [Order("o1", "AAAUSDT", Side.BUY, 4.0)]}
+    return run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], script),
+        MemoryFeed([SPOT], bars("AAAUSDT", 3)),
+        broker,
+        Portfolio(10_000.0, [SPOT]),
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        charges=engine_model,
+    )
+
+
+_SWITCH = (
+    row("brokerage", rate=0.001, effective_to=date(2025, 6, 2)),
+    row("brokerage", rate=0.002, effective_from=date(2025, 6, 3)),
+)
+
+
+def test_a_broker_without_the_model_is_refused() -> None:
+    with pytest.raises(EngineError, match="same ChargeModel"):
+        _fee_check_run(_NoFees(), model(*_SWITCH))
+
+
+def test_a_broker_with_another_timezone_is_refused() -> None:
+    # d(1) is 2025-06-03 00:00 UTC: day 06-03 in UTC (0.002), 06-02 in New York (0.001)
+    rows = parse_charge_rows(list(_SWITCH), "config")
+    utc_model = ChargeModel(ChargeSchedule(rows))
+    ny_model = ChargeModel(ChargeSchedule(rows), tz=ZoneInfo("America/New_York"))
+    with pytest.raises(EngineError, match="same ChargeModel"):
+        _fee_check_run(utc_model, ny_model)
+    assert len(_fee_check_run(ny_model, ny_model).charges) > 0  # the same model is fine
+
+
+def test_chargerecord_refuses_naive_ts_and_non_finite_amount() -> None:
+    with pytest.raises(TimezoneError):
+        ChargeRecord(datetime(2025, 1, 1), date(2025, 1, 1), "fill", "x", "pack", "S", None, 1.0)  # noqa: DTZ001
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(InvariantError):
+            ChargeRecord(T0, T0.date(), "fill", "x", "pack", "S", None, bad)
+
+
+# --- the bound looks at the next day's rates too ----------------------------------------------
+
+
+def test_all_in_buy_across_a_rate_rise_is_not_rejected_and_does_not_overdraw() -> None:
+    # brokerage 0.1% up to 06-02, 5% from 06-03; the buy is decided on 06-02 and fills on 06-03
+    rows = (
+        row("brokerage", rate=0.001, effective_to=date(2025, 6, 2)),
+        row("brokerage", rate=0.05, effective_from=date(2025, 6, 3)),
+    )
+    m = model(*rows)
+    log = EventLog()
+    pf = Portfolio(10_000.0, [SPOT])
+    broker = BrokerSim([SPOT], VenueFees(), FixedBps(0), pf.view(), log, charges=m)
+    res = run_engine(
+        AllIn([SPOT]),
+        MemoryFeed([SPOT], bars("AAAUSDT", 3)),
+        broker,
+        pf,
+        log,
+        EngineConfig(buy_buffer=0.0, close_at_end=False),
+        charges=m,
+    )
+    assert [r for r in res.orders if r.status == OrderStatus.REJECTED] == []
+    (fill,) = res.fills
+    assert fill.ts.date() == date(2025, 6, 3)
+    # at 5%: n * 1.05 <= 10000 -> n = 9523.8095, qty floors to 95.238; fee 0.05 * 9523.8
+    assert fill.qty == pytest.approx(95.238, abs=1e-9)
+    assert fill.fee == pytest.approx(0.05 * fill.qty * fill.price, abs=1e-9)
+    assert res.equity[1].cash >= -1e-6
