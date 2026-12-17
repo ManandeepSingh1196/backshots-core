@@ -1,0 +1,226 @@
+"""Charge lines in the engine loop (ticket T116): order stage, wallets, reservation, refusals."""
+
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Final
+
+import pytest
+
+from bt.core.errors import ConfigError
+from bt.core.events import EventLog
+from bt.core.types import Bar, Instrument, InstrumentKind, Order, OrderStatus, Side
+from bt.costs.charges import ChargeModel, ChargeSchedule, parse_charge_rows
+from bt.engine.loop import ChargeRecord, EngineConfig, EngineResult, run_engine
+from bt.execution.broker_sim import BrokerSim
+from bt.execution.fees import VenueFees
+from bt.execution.slippage import FixedBps
+from bt.portfolio.mixed import MixedPortfolio
+from bt.portfolio.portfolio import Portfolio
+from bt.strategy.base import Intent, NoAction, TargetWeights
+from bt.strategy.context import Context
+from tests.support.memory_feed import MemoryFeed
+from tests.support.partial_broker import PartialBroker
+from tests.support.scripted import ScriptedStrategy
+
+T0 = datetime(2025, 6, 2, tzinfo=UTC)
+TOL: Final = 1e-9
+SPOT = Instrument(
+    "AAAUSDT", "AAAUSDT", InstrumentKind.SPOT, "AAA", "USDT", 0.001, 0.001, 5.0, 0.01, 0.0, 0.0
+)
+PERP = Instrument(
+    "AAAUSDT-PERP", "AAAUSDT", InstrumentKind.PERP, "AAA", "USDT",
+    0.001, 0.001, 5.0, 0.01, 0.0, 0.0, 20.0, 0.05,
+)  # fmt: skip
+
+
+def d(i: int) -> datetime:
+    return T0 + timedelta(days=i)
+
+
+def row(name: str, **kw: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "name": name,
+        "applies_to": ["spot"],
+        "side": "both",
+        "on": "notional",
+        "effective_from": date(2020, 1, 1),
+    }
+    return base | kw
+
+
+def model(*rows: dict[str, object]) -> ChargeModel:
+    return ChargeModel(ChargeSchedule(parse_charge_rows(list(rows), "config")))
+
+
+def bars(sym: str, n: int, price: float = 100.0) -> list[Bar]:
+    return [Bar(sym, d(i), price, price + 1, price - 1, price, 10.0, 1000.0) for i in range(n)]
+
+
+def lines(res: EngineResult, stage: str) -> list[tuple[datetime, str, str | None, float]]:
+    return [(c.ts, c.name, c.order_id, c.amount) for c in res.charges if c.stage == stage]
+
+
+# --- order stage: cancelled, expired, still open at run end; never without fills -------------
+
+
+def _order_stage_run(drop: Mapping[datetime, Sequence[str]]) -> tuple[EngineResult, PartialBroker]:
+    m = model(row("flat", on="per_order", amount=5))
+    script = {
+        d(0): [
+            Order(i, "AAAUSDT", Side.BUY, 4.0) for i in ("part_drop", "part_open", "none", "full")
+        ]
+    }
+    broker = PartialBroker(
+        [SPOT],
+        m,
+        {d(1): [("part_drop", 2.0, 100.0), ("part_open", 2.0, 100.0), ("full", 4.0, 100.0)]},
+        drop,
+    )
+    pf = Portfolio(100_000.0, [SPOT])
+    strat = ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], script)
+    res = run_engine(
+        strat,
+        MemoryFeed([SPOT], bars("AAAUSDT", 4)),
+        broker,
+        pf,
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        charges=m,
+    )
+    return res, broker
+
+
+def test_order_stage_for_filled_cancelled_expired_and_open_at_run_end() -> None:
+    res, broker = _order_stage_run({d(2): ["part_drop", "none"]})
+    got = lines(res, "order")
+    # `full` is done the step it fills (d1); `part_drop` (partly filled, then expired/cancelled)
+    # the step it leaves (d2); `part_open` is still open at the end and is charged at the last
+    # step, after the end-of-data cancel. `none` never filled: no line.
+    assert got == [
+        (d(1), "flat", "full", 5.0),
+        (d(2), "flat", "part_drop", 5.0),
+        (d(3), "flat", "part_open", 5.0),
+    ]
+    assert ("part_open", "end_of_data") in broker.cancelled
+    # the cash saw them: 4 fills of 2+2+4 = 8 * 100 = 800 out, 15 charged
+    assert res.equity[-1].cash == pytest.approx(100_000.0 - 800.0 - 15.0, abs=TOL)
+
+
+def test_a_cancelled_order_without_fills_posts_nothing() -> None:
+    res, _ = _order_stage_run({d(1): ["none"]})
+    assert "none" not in {c.order_id for c in res.charges}
+
+
+def test_no_trades_means_no_lines_and_cash_untouched() -> None:
+    m = model(
+        row("flat", on="per_order", amount=5),
+        row("dp", on="per_security_sold_per_day", side="sell", amount=9),
+    )
+    broker = PartialBroker([SPOT], m, {})
+    pf = Portfolio(1000.0, [SPOT])
+    strat = ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], {})
+    res = run_engine(
+        strat,
+        MemoryFeed([SPOT], bars("AAAUSDT", 3)),
+        broker,
+        pf,
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        charges=m,
+    )
+    assert res.charges == ()
+    assert res.equity[-1].cash == pytest.approx(1000.0, abs=TOL)
+
+
+# --- mixed run: each line debits its own wallet ----------------------------------------------
+
+
+def test_lines_debit_the_wallet_of_their_symbol() -> None:
+    m = model(
+        row("spot_fee", rate=0.001),
+        row("perp_fee", applies_to=["perp"], rate=0.0005),
+        row("spot_flat", on="per_order", amount=5),
+        row("perp_flat", applies_to=["perp"], on="per_order", amount=7),
+        row("perp_day", applies_to=["perp"], on="per_security_sold_per_day", side="sell", amount=2),
+    )
+    broker = PartialBroker([SPOT, PERP], m, {d(1): [("s1", 10.0, 100.0), ("p1", 2.0, 500.0)]})
+    pf = MixedPortfolio(50_000.0, 50_000.0, [SPOT], [PERP], margin_leverage=5.0)
+    script = {
+        d(0): [Order("s1", "AAAUSDT", Side.BUY, 10.0), Order("p1", "AAAUSDT-PERP", Side.SELL, 2.0)]
+    }
+    feed = MemoryFeed([SPOT, PERP], bars("AAAUSDT", 4) + bars("AAAUSDT-PERP", 4, 500.0))
+    strat = ScriptedStrategy(ScriptedStrategy.Params(), [SPOT, PERP], script)
+    res = run_engine(
+        strat, feed, broker, pf, EventLog(), EngineConfig(close_at_end=False), charges=m
+    )
+    # spot: -1000 notional, fee 0.001*1000 = 1, flat 5. perp wallet: fee 0.0005*1000 = 0.5, flat 7;
+    # the perp day line (per security *sold*) applies: the perp order sold, so 2 more.
+    assert res.books_end is not None
+    assert res.books_end.spot_cash == pytest.approx(50_000.0 - 1000.0 - 1.0 - 5.0, abs=TOL)
+    assert res.books_end.perp_wallet == pytest.approx(50_000.0 - 0.5 - 7.0 - 2.0, abs=TOL)
+    by_symbol = {(c.symbol, c.name): c.amount for c in res.charges}
+    assert by_symbol[("AAAUSDT", "spot_fee")] == pytest.approx(1.0, abs=TOL)
+    assert by_symbol[("AAAUSDT-PERP", "perp_fee")] == pytest.approx(0.5, abs=TOL)
+    assert ("AAAUSDT", "perp_flat") not in by_symbol
+    assert ("AAAUSDT-PERP", "spot_flat") not in by_symbol
+    assert sum(1 for c in res.charges if c.name == "perp_day") == 1
+    assert res.equity[-1].fees_paid == pytest.approx(1.0 + 5.0 + 0.5 + 7.0 + 2.0, abs=TOL)
+
+
+# --- reservation: a buy sized at the limit of cash never overdraws ----------------------------
+
+
+class AllIn(ScriptedStrategy):
+    """Target weight 1.0 on the first bar, then nothing."""
+
+    def __init__(self, instruments: Sequence[Instrument]) -> None:
+        super().__init__(ScriptedStrategy.Params(), instruments, {})
+        self._done = False
+
+    def on_bar(self, ctx: Context) -> Intent:
+        if self._done:
+            return NoAction()
+        self._done = True
+        return TargetWeights({SPOT.symbol: 1.0})
+
+
+@pytest.mark.parametrize("cash", [200.0, 1_000.0, 12_345.67, 100_000.0])
+def test_all_in_buy_never_overdraws_with_flat_and_min_charges(cash: float) -> None:
+    m = model(
+        row("brokerage", rate=0.003, min=15),
+        row("flat", on="per_order", amount=5),
+        row("tax", applies_to=["*"], on="charges", of=["brokerage", "flat"], rate=0.18),
+    )
+    log = EventLog()
+    pf = Portfolio(cash, [SPOT])
+    broker = BrokerSim([SPOT], VenueFees(), FixedBps(0), pf.view(), log, charges=m)
+    strat = AllIn([SPOT])
+    res = run_engine(
+        strat, MemoryFeed([SPOT], bars("AAAUSDT", 4)), broker, pf, log,
+        EngineConfig(buy_buffer=0.0, close_at_end=False), charges=m,
+    )  # fmt: skip
+    rejected = [r for r in res.orders if r.status == OrderStatus.REJECTED]
+    assert rejected == []
+    # cash after the fill step, order lines included (before any day-end line) is not negative
+    assert res.equity[1].cash >= -1e-6
+    assert res.fills  # it bought something
+
+
+def test_a_charges_run_without_model_is_refused_by_the_pass(tmp_path: Path) -> None:
+    from bt.engine.backtest import _engine_pass  # pyright: ignore[reportPrivateUsage]
+    from bt.runs.config import load_config
+
+    f = tmp_path / "c.toml"
+    f.write_text(
+        '[costs]\nfees = "charges"\n[[costs.charges]]\nname = "x"\napplies_to = ["spot"]\n'
+        'side = "both"\non = "per_order"\namount = 1\neffective_from = 2020-01-01\n'
+    )
+    cfg = load_config(f, ["run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01"])
+    with pytest.raises(ConfigError, match="not supported"):
+        _engine_pass(cfg, [SPOT], None, None, None, 1.0, None, None)  # type: ignore[arg-type]
+
+
+def test_chargerecord_is_plain_data() -> None:
+    r = ChargeRecord(T0, T0.date(), "fill", "x", "pack", "S", None, 1.0)
+    assert r.order_id is None
