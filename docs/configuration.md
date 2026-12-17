@@ -91,7 +91,7 @@ slow = 100
 
 ```toml
 [costs]
-fees = "venue"                 # each instrument's maker/taker fee
+fees = "venue"                 # "venue": each instrument's maker/taker fee; "charges": charge rows
 
 [costs.slippage]
 model = "fixed_bps"
@@ -103,6 +103,30 @@ model = "none"                 # "none", "per_disposal", "yearly_net" or "plugin
 [costs.ramp]
 model = "none"                 # "none" or "assumed"
 ```
+
+### Charge lines (`costs.fees = "charges"`)
+
+With `fees = "charges"` a fill's fee is the sum of its charge lines, not the venue rate. The rows are a pack's `charges.toml` (see `packs.md`) plus any `[[costs.charges]]` rows you add, which use the same keys:
+
+```toml
+[costs]
+fees = "charges"
+
+[[costs.charges]]              # replaces the pack's rows named "brokerage"
+name = "brokerage"
+applies_to = ["spot"]
+side = "both"
+on = "notional"
+rate = 0.0002
+effective_from = 2025-04-01
+```
+
+- A row in `costs.charges` replaces every pack row with the same `name`; rows never merge. A row set by a profile has origin `profile`, one set in the config file or `--set` has origin `config`.
+- `costs.charges` with `fees = "venue"`, or `fees = "charges"` with no rows at all (pack and config), is a `ConfigError`. So are overlapping rows and bad `of` names.
+- The trading day of a fill is its time in the calendar's `tz` (UTC without a calendar). Lines hit cash at three points: with the fill (in `Fill.fee`), when its order is no longer open (`per_order` amounts), and at the first step of a later trading day or at the end of the run (clamps to `min`/`max`, `per_security_sold_per_day`, and the intraday adjustment), before the strategy is called. A day-end line is never posted before its day has ended. A charge can take cash below zero; it is applied anyway and the run logs a `charge_overdraft` message.
+- Cash is reserved for an order with an upper bound from the rows in force on the deciding step's day (`ChargeSchedule.upper_bound`): the larger of `rate * notional` and `min` per name, plus `per_order` amounts, times one plus the rates of the `charges` rows that tax it.
+- Lines other than fill-stage ones are costs only. They do not change positions or lots, and the tax model does not see them (tax treatment of them is not modelled yet). Fill-stage lines are deductible exactly as fees are.
+- A charges run also writes `charges.parquet` (`ts`, `day`, `stage`, `name`, `origin`, `symbol`, `order_id`, `amount`) and adds `charges_by_name.<name>`, `charges_intraday_by_name.<name>` and `intraday_adjustment_usdt` to the metrics; the report gets a Charges table. Fees in the metrics include every line. Both the taxed pass and the pre-tax shadow pass use charges. `bt research` and `bt gate` do not support `fees = "charges"` yet and refuse it.
 
 ### Tax
 
