@@ -597,7 +597,9 @@ def _apply(
 
 _OVERDRAFT_TOL: Final = 1e-6
 _FEE_REL_TOL: Final = 1e-9
-_RATE_LOOKAHEAD: Final = timedelta(days=10)  # shortcut: no calendar here; covers a long holiday gap
+# shortcut: rows starting more than 10 days ahead aren't in the bound; upgrade when the
+# engine gets the calendar or orders rest beyond 10 days
+_RATE_LOOKAHEAD: Final = timedelta(days=10)
 
 
 class _Charging:
