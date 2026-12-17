@@ -1,6 +1,7 @@
 import math
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -900,3 +901,60 @@ def test_mixed_each_book_keeps_its_own_running_cash() -> None:
 def test_mixed_instruments_need_a_booked_view() -> None:
     with pytest.raises(ExecutionError, match="book_cash"):
         BrokerSim([AAA, PA], VenueFees(), FixedBps(0.0), PerpView(0.0, {}), EventLog())
+
+
+def _charged(tz: tzinfo) -> BrokerSim:
+    from datetime import date
+
+    from bt.costs.charges import ChargeModel, ChargeSchedule, parse_charge_rows
+
+    def row(rate: float, **kw: object) -> dict[str, object]:
+        return {
+            "name": "brokerage",
+            "applies_to": ["spot"],
+            "side": "both",
+            "on": "notional",
+            "rate": rate,
+            "effective_from": date(2020, 1, 1),
+            "source": "x",
+        } | kw
+
+    rows = parse_charge_rows(
+        [
+            row(0.001, effective_to=date(2024, 1, 1)),
+            row(0.002, effective_from=date(2024, 1, 2)),
+            {**row(0.18), "name": "tax", "on": "charges", "of": ["brokerage"]},
+        ],
+        "pack",
+    )
+    log = EventLog()
+    b = BrokerSim(
+        [AAA, BBB],
+        VenueFees(),
+        FixedBps(10),
+        FakeView(),
+        log,
+        charges=ChargeModel(ChargeSchedule(rows), tz=tz),
+    )
+    b.process(Step(T0, {}, []))
+    return b
+
+
+def test_charges_replace_the_fee_and_use_the_trading_day() -> None:
+    # step 1 is 2024-01-02 00:00 UTC = 2024-01-01 18:00 in Chicago (UTC-6)
+    # price 100 * 1.001 = 100.1, qty 1; chicago day 01-01: 0.001 * 100.1 * 1.18 = 0.118118
+    # UTC day 01-02: 0.002 * 100.1 * 1.18 = 0.236236
+    for tz, fee in ((ZoneInfo("America/Chicago"), 0.118118), (UTC, 0.236236)):
+        b = _charged(tz)
+        b.submit([order("o")])
+        (f,) = b.process(step(1, "AAAUSDT"))
+        assert f.fee == pytest.approx(fee, abs=1e-9)
+        assert f.fee != pytest.approx(0.1001, abs=1e-6)  # not the venue fee
+
+
+def test_charges_apply_to_settle_at_close() -> None:
+    b = _charged(UTC)
+    b.process(step(1, "AAAUSDT"))
+    (f,) = b.settle_at_close(_t(1), [order("c", Side.SELL)])
+    assert f.price == pytest.approx(101.898, abs=1e-9)  # close 102 * (1 - 0.001)
+    assert f.fee == pytest.approx(0.002 * 101.898 * 1.18, abs=1e-9)

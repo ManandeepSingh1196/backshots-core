@@ -26,6 +26,7 @@ from bt.core.types import (
     Side,
     Step,
 )
+from bt.costs.charges import ChargeModel, FillContext
 from bt.execution.fees import FeeModel
 from bt.execution.rules import CASH_ABS_TOL
 from bt.execution.slippage import SlippageModel
@@ -103,7 +104,9 @@ class BrokerSim:
     credits running cash net of tax.sale_withholding (so a same-step buy cannot spend withheld
     tax); on a perp the same holds for the closing part of a fill against start-of-step lots
     (never its opening part), capped at the free cash, and withholding never rejects a fill;
-    `tax` and `lots` are both given or both absent.
+    `tax` and `lots` are both given or both absent. With `charges`, a fill's fee is the sum of the
+    charge model's fill-stage lines (dated by the model's trading day) instead of the fee model's;
+    order- and day-stage lines are the engine's, not the broker's.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -118,6 +121,7 @@ class BrokerSim:
         *,
         tax: TaxModel | None = None,
         lots: LotBook | None = None,
+        charges: ChargeModel | None = None,
     ) -> None:
         if (tax is None) != (lots is None):
             raise ExecutionError("BrokerSim: tax and lots must be given together")
@@ -140,6 +144,7 @@ class BrokerSim:
         self._ttl = ttl_bars
         self._tax = tax
         self._lots = lots
+        self._charges = charges
         self._open: list[_Open] = []
         self._seen: set[str] = set()
         self._last_ts: datetime | None = None
@@ -342,7 +347,7 @@ class BrokerSim:
         """Apply fill-time funds checks on the running budgets; log; return the fill."""
         inst = self._inst[order.symbol]
         qty = order.qty
-        fee = self._fees.fee(inst, order.side, qty, ex.price, ex.is_maker)
+        fee = self._fee(inst, order, ex, ts)
         if inst.kind == InstrumentKind.PERP:
             reason = self._settle_perp(order, inst, ex.price, fee, run)
         else:
@@ -362,6 +367,15 @@ class BrokerSim:
             abs(ex.price - ex.base) * qty,
             ex.is_maker,
         )
+
+    def _fee(self, inst: Instrument, order: Order, ex: _Exec, ts: datetime) -> float:
+        if self._charges is None:
+            return self._fees.fee(inst, order.side, order.qty, ex.price, ex.is_maker)
+        ctx = FillContext(
+            order.id, inst.symbol, inst.kind, order.side, order.qty, ex.price, ts,
+            self._charges.day_of(ts),
+        )  # fmt: skip
+        return math.fsum(ln.amount for ln in self._charges.on_fill(ctx))
 
     def _settle_spot(
         self, order: Order, inst: Instrument, price: float, fee: float, run: _Run
