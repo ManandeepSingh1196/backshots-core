@@ -367,7 +367,7 @@ def _charges_table(m: Mapping[str, float]) -> list[str]:
     ] or [["(no charges)", _usdt(0.0), _usdt(0.0)]]
     out = ["Charges (USDT)"]
     out += _table(["name", "total", "of which intraday"], rows)
-    out.append(f"intraday adjustment total: {_usdt(_g(m, 'intraday_adjustment_usdt'))} USDT")
+    out.append(f"intraday adjustment total: {_usdt(m.get('intraday_adjustment_usdt', 0.0))} USDT")
     return out
 
 

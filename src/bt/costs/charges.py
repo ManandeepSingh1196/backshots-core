@@ -476,10 +476,6 @@ class ChargeModel:
         self._schedule = schedule
         self._tz = tz
 
-    @property
-    def schedule(self) -> ChargeSchedule:
-        return self._schedule
-
     def day_of(self, ts: datetime) -> date:
         """The trading day of a UTC instant: its date in the run calendar's `tz`."""
         return ensure_utc(ts, "day_of.ts").astimezone(self._tz).date()

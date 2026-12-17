@@ -4,7 +4,7 @@ import copy
 import math
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
@@ -21,6 +21,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     ValidationInfo,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
@@ -423,13 +424,45 @@ def _charge_dict(r: ChargeRow) -> dict[str, object]:
     return out
 
 
+class _FrozenRow(Mapping[str, object]):
+    """A read-only, picklable mapping (a charge row: values are scalars, dates or tuples)."""
+
+    __slots__ = ("_d",)
+
+    def __init__(self, d: Mapping[str, object]) -> None:
+        self._d = dict(d)
+
+    def __getitem__(self, key: str) -> object:
+        return self._d[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __reduce__(self) -> tuple[type["_FrozenRow"], tuple[dict[str, object]]]:
+        return (_FrozenRow, (self._d,))
+
+    def __repr__(self) -> str:
+        return f"_FrozenRow({self._d!r})"
+
+
+def _frozen_row(row: Mapping[str, object]) -> Mapping[str, object]:
+    """A charge row that cannot be mutated: a read-only mapping holding tuples, not lists."""
+    return _FrozenRow(
+        {k: tuple(cast("list[object]", v)) if isinstance(v, list) else v for k, v in row.items()}
+    )
+
+
 class CostsSection(BaseModel):
-    """Cost models. Invariants: frozen; tax is discriminated on `model`."""
+    """Cost models. Invariants: frozen, charge rows included (read-only mappings); tax is
+    discriminated on `model`."""
 
     model_config = _MODEL
 
     fees: Literal["venue", "charges"] = "venue"
-    charges: tuple[dict[str, object], ...] = ()
+    charges: tuple[Mapping[str, object], ...] = ()
     slippage: FixedBpsSlippage = FixedBpsSlippage()
     tax: Annotated[
         NoTaxConfig | PerDisposalTaxConfig | YearlyNetTaxConfig | PluginTaxConfig,
@@ -449,6 +482,23 @@ class CostsSection(BaseModel):
         """Validate with the pack schema and keep the canonical form (so hashes ignore key order
         and the saved TOML round-trips)."""
         return tuple(_charge_dict(r) for r in parse_charge_rows(v, "config"))
+
+    @field_validator("charges", mode="after")
+    @classmethod
+    def _freeze_charges(
+        cls, v: tuple[Mapping[str, object], ...]
+    ) -> tuple[Mapping[str, object], ...]:
+        return tuple(_frozen_row(dict(r)) for r in v)
+
+    @field_serializer("charges")
+    def _dump_charges(self, v: tuple[Mapping[str, object], ...]) -> list[dict[str, object]]:
+        return [
+            {
+                k: list(cast("tuple[object, ...]", x)) if isinstance(x, tuple) else x
+                for k, x in r.items()
+            }
+            for r in v
+        ]
 
     @model_validator(mode="after")
     def _check_fees(self) -> "CostsSection":

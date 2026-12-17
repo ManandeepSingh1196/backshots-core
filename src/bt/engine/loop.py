@@ -4,10 +4,11 @@ the max-drawdown kill switch and the close at end of data."""
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 
-from bt.core.errors import BtError, ConfigError, EngineError, StrategyError
+from bt.core.clock import ensure_utc
+from bt.core.errors import BtError, ConfigError, EngineError, InvariantError, StrategyError
 from bt.core.events import (
     DelistRecord,
     EquitySnapshot,
@@ -36,7 +37,14 @@ from bt.core.types import (
     PositionView,
     Side,
 )
-from bt.costs.charges import ChargeLine, ChargeModel, ChargeOrigin, FillContext, Stage
+from bt.costs.charges import (
+    ChargeLine,
+    ChargeModel,
+    ChargeOrigin,
+    ChargeSchedule,
+    FillContext,
+    Stage,
+)
 from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import FeeBound, weights_to_orders
@@ -100,7 +108,8 @@ class EngineConfig:
 @dataclass(frozen=True, slots=True)
 class ChargeRecord:
     """One charge line as it hit cash: `ts` is when (a fill-stage line: the fill's ts), `day` the
-    trading day it belongs to. Invariants: `amount` is finite (negative is a credit)."""
+    trading day it belongs to. Invariants: `ts` is UTC-aware and `amount` is finite (negative is a
+    credit)."""
 
     ts: datetime
     day: date
@@ -110,6 +119,13 @@ class ChargeRecord:
     symbol: str
     order_id: str | None
     amount: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ts", ensure_utc(self.ts, "ChargeRecord.ts"))
+        if not math.isfinite(self.amount):
+            raise InvariantError(
+                f"ChargeRecord {self.name}: amount must be finite, got {self.amount!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +596,8 @@ def _apply(
 
 
 _OVERDRAFT_TOL: Final = 1e-6
+_FEE_REL_TOL: Final = 1e-9
+_RATE_LOOKAHEAD: Final = timedelta(days=10)  # shortcut: no calendar here; covers a long holiday gap
 
 
 class _Charging:
@@ -599,6 +617,7 @@ class _Charging:
         log: EventLog,
     ) -> None:
         self.model = model
+        self._schedule: ChargeSchedule = model._schedule  # pyright: ignore[reportPrivateUsage]
         self._insts = insts
         self._portfolio = portfolio
         self._log = log
@@ -621,11 +640,20 @@ class _Charging:
             self._post(self.model.on_day_end(day, self._by_day.pop(day)), ts)
 
     def bound(self, symbol: str, side: Side, notional: float) -> float:
-        """The most the schedule can charge at fill and order stage on an order of `notional`."""
-        if self._today is None:
+        """The most the schedule can charge at fill and order stage on an order of `notional`.
+
+        The order fills on a later bar, perhaps on a later trading day, so the bound is the
+        largest over today and every day within `_RATE_LOOKAHEAD` on which a row takes effect."""
+        today = self._today
+        if today is None:
             raise EngineError("charges: no step has started")
         kind = self._insts[symbol].kind
-        return self.model.schedule.upper_bound(self._today, kind, side, notional)
+        days = {today} | {
+            r.effective_from
+            for r in self._schedule.rows
+            if today < r.effective_from <= today + _RATE_LOOKAHEAD
+        }
+        return max(self._schedule.upper_bound(d, kind, side, notional) for d in days)
 
     def fee_rate(self, inst: Instrument, side: Side, notional: float) -> float:
         """`bound` as a fraction of the notional (0 for no notional)."""
@@ -634,7 +662,10 @@ class _Charging:
         return self.bound(inst.symbol, side, notional) / notional
 
     def fills(self, fills: Sequence[Fill]) -> None:
-        """Record the fill-stage lines of broker fills and start tracking them."""
+        """Record the fill-stage lines of broker fills and start tracking them.
+
+        EngineError when a fill's fee is not the sum of this model's fill lines: the broker was
+        built with another model (or none), and the file would record fees never charged."""
         for f in fills:
             ctx = FillContext(
                 f.order_id,
@@ -646,7 +677,14 @@ class _Charging:
                 f.ts,
                 self.model.day_of(f.ts),
             )
-            self._record(self.model.on_fill(ctx), f.ts)
+            lines = self.model.on_fill(ctx)
+            owed = math.fsum(ln.amount for ln in lines)
+            if abs(f.fee - owed) > _FEE_REL_TOL * max(1.0, abs(owed)):
+                raise EngineError(
+                    f"order {f.order_id}: fill fee {f.fee!r} is not the charge model's {owed!r}; "
+                    "the broker and the engine must be given the same ChargeModel"
+                )
+            self._record(lines, f.ts)
             self._by_order.setdefault(f.order_id, []).append(ctx)
             self._by_day.setdefault(ctx.day, []).append(ctx)
 
@@ -668,7 +706,7 @@ class _Charging:
         for ln in lines:
             self._portfolio.apply_charge(ln.symbol, ln.amount, ts)
             cash = _book_cash(self._portfolio, self._insts[ln.symbol])
-            if cash < -_OVERDRAFT_TOL:
+            if ln.amount > 0 and cash < -_OVERDRAFT_TOL:
                 fields = (
                     ("amount", ln.amount),
                     ("cash", cash),

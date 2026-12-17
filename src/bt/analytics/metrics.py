@@ -426,7 +426,7 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
         m[f"return_after_ramp_{sfx}"] = float(out / fiat_in - 1.0)
 
 
-def charge_metrics(result: EngineResult) -> dict[str, float]:
+def _charge_metrics(result: EngineResult) -> dict[str, float]:
     """Metrics of a charges run, in USDT: `charges_by_name.<name>` (every line of the name, all
     stages), `charges_intraday_by_name.<name>` (its intraday-stage lines) and
     `intraday_adjustment_usdt` (all intraday-stage lines, charges on them included). Fees in
@@ -495,6 +495,8 @@ def compute_metrics(
     m["cost_total_frac"] = float(total / initial_equity)
 
     _add_tax_and_ramp(m, result, ramp)
+    if result.charges:  # a charges run; venue runs keep exactly their old keys
+        m.update(_charge_metrics(result))
 
     notional = math.fsum(f.qty * f.price for f in result.fills)
     m["traded_notional_usdt"] = float(notional)

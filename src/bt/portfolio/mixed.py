@@ -143,6 +143,7 @@ class MixedPortfolio:
     def apply_charge(self, symbol: str, amount: float, ts: datetime) -> None:
         """Route by symbol to its book; see `Portfolio.apply_charge`."""
         owner = self._owner(symbol)
+        ts = ensure_utc(ts, "apply_charge.ts")
         self._not_before(ts, f"charge on {symbol}")
         owner.apply_charge(symbol, amount, ts)
         self._last_event_ts = ts

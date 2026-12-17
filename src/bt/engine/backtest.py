@@ -15,7 +15,6 @@ from bt.analytics.benchmark import (
 )
 from bt.analytics.metrics import (
     RampFractions,
-    charge_metrics,
     compute_metrics,
     tax_by_fiscal_year,
 )
@@ -277,10 +276,12 @@ def _charge_model(
     is read when the rows are unusable."""
     if cfg.costs.fees != "charges":
         return None
-    if cfg.market.pack_id is not None and (pack is None or pack.pack_id != cfg.market.pack_id):
+    want = cfg.market.pack_id
+    if (want is not None and pack is None) or (pack is not None and pack.pack_id != want):
         raise ConfigError(
-            f"costs.fees = 'charges' with market.pack_id {cfg.market.pack_id!r} needs that pack "
-            "passed to run_backtest (its charge rows are not in the config)"
+            f"costs.fees = 'charges' with market.pack_id {want!r} needs that pack passed to "
+            f"run_backtest (its charge rows are not in the config), got "
+            f"{None if pack is None else pack.pack_id!r}"
         )
     rows = () if pack is None else pack.charges
     return ChargeModel(_charge_schedule(cfg, rows, _charge_origin(sources)), tz=tz)
@@ -514,8 +515,6 @@ def run_backtest(
         calendar=cal,
     )
     metrics.update(_fy_metrics(result, parts))
-    if charges is not None:
-        metrics.update(charge_metrics(result))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)
