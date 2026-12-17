@@ -26,8 +26,7 @@ from bt.core.types import (
     Side,
     Step,
 )
-from bt.costs.charges import ChargeModel, FillContext
-from bt.execution.fees import FeeModel
+from bt.execution.fees import FeeModel, FillFees
 from bt.execution.rules import CASH_ABS_TOL
 from bt.execution.slippage import SlippageModel
 
@@ -121,7 +120,7 @@ class BrokerSim:
         *,
         tax: TaxModel | None = None,
         lots: LotBook | None = None,
-        charges: ChargeModel | None = None,
+        charges: FillFees | None = None,
     ) -> None:
         if (tax is None) != (lots is None):
             raise ExecutionError("BrokerSim: tax and lots must be given together")
@@ -371,11 +370,7 @@ class BrokerSim:
     def _fee(self, inst: Instrument, order: Order, ex: _Exec, ts: datetime) -> float:
         if self._charges is None:
             return self._fees.fee(inst, order.side, order.qty, ex.price, ex.is_maker)
-        ctx = FillContext(
-            order.id, inst.symbol, inst.kind, order.side, order.qty, ex.price, ts,
-            self._charges.day_of(ts),
-        )  # fmt: skip
-        return math.fsum(ln.amount for ln in self._charges.on_fill(ctx))
+        return self._charges.fill_fee(inst, order.id, order.side, order.qty, ex.price, ts)
 
     def _settle_spot(
         self, order: Order, inst: Instrument, price: float, fee: float, run: _Run

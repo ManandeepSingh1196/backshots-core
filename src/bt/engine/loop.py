@@ -1289,24 +1289,29 @@ def _target_orders(
     Plain spot runs get exactly the call they always got.
     """
     args = (raw.weights, ctx, config.rebalance_band, config.global_max_leverage)
+    if fee_bound is not None:  # a charges run; the calls below stay as they always were
+        return weights_to_orders(
+            *args,
+            open_orders=open_orders,
+            cash_buffer=config.buy_buffer,
+            margin_leverage=portfolio.margin_leverage if view.perp else 1.0,
+            sale_withholding=None if view.perp else withholding,
+            fee_bound=fee_bound,
+        )
     if view.perp:
         return weights_to_orders(
             *args,
             open_orders=open_orders,
             cash_buffer=config.buy_buffer,
             margin_leverage=portfolio.margin_leverage,
-            fee_bound=fee_bound,
         )
     if withholding is None:
-        return weights_to_orders(
-            *args, open_orders=open_orders, cash_buffer=config.buy_buffer, fee_bound=fee_bound
-        )
+        return weights_to_orders(*args, open_orders=open_orders, cash_buffer=config.buy_buffer)
     return weights_to_orders(
         *args,
         open_orders=open_orders,
         cash_buffer=config.buy_buffer,
         sale_withholding=withholding,
-        fee_bound=fee_bound,
     )
 
 

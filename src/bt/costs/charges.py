@@ -15,7 +15,7 @@ from typing import Final, Literal, cast
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ConfigError, InvariantError
-from bt.core.types import InstrumentKind, Side
+from bt.core.types import Instrument, InstrumentKind, Side
 
 __all__ = [
     "ChargeLine",
@@ -483,6 +483,13 @@ class ChargeModel:
     def day_of(self, ts: datetime) -> date:
         """The trading day of a UTC instant: its date in the run calendar's `tz`."""
         return ensure_utc(ts, "day_of.ts").astimezone(self._tz).date()
+
+    def fill_fee(
+        self, inst: Instrument, order_id: str, side: Side, qty: float, price: float, ts: datetime
+    ) -> float:
+        """The fill-stage lines of one fill, summed: what `BrokerSim` takes as the fill's fee."""
+        ctx = FillContext(order_id, inst.symbol, inst.kind, side, qty, price, ts, self.day_of(ts))
+        return math.fsum(ln.amount for ln in self.on_fill(ctx))
 
     def on_fill(self, f: FillContext) -> list[ChargeLine]:
         """`notional` rows (intraday any or false), then `charges` rows on those lines."""

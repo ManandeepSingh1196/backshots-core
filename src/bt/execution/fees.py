@@ -1,6 +1,7 @@
 """Fee model: venue fee rates applied to notional."""
 
 import math
+from datetime import datetime
 from typing import Protocol
 
 from bt.core.errors import ExecutionError
@@ -12,6 +13,16 @@ class FeeModel(Protocol):
 
     def fee(self, inst: Instrument, side: Side, qty: float, price: float, is_maker: bool) -> float:
         """Fee in USDT; negative for a rebate."""
+        ...
+
+
+class FillFees(Protocol):
+    """Fees of a fill from its order, time and price (what a charge model gives the broker)."""
+
+    def fill_fee(
+        self, inst: Instrument, order_id: str, side: Side, qty: float, price: float, ts: datetime
+    ) -> float:
+        """Fee in USDT for one fill; negative for a rebate."""
         ...
 
 
