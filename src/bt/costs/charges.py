@@ -10,7 +10,7 @@ given, and a fill is charged at the non-intraday rate until the day ends (see `o
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, tzinfo
 from typing import Final, Literal, cast
 
 from bt.core.clock import ensure_utc
@@ -354,6 +354,34 @@ class ChargeSchedule:
             if r.effective_from <= day and (r.effective_to is None or day <= r.effective_to)
         )
 
+    def upper_bound(self, day: date, kind: InstrumentKind, side: Side, notional: float) -> float:
+        """The most an order of `notional` can be charged at its fill and order stages on `day`.
+
+        Per charge name: `max(rate * notional, min)` over its notional rows (the delivery and
+        intraday variants, whichever is larger; `max` is ignored, as the fill stage does not
+        clamp) or its `per_order` amount, times `1 + ` the rates of the `charges` rows that tax
+        it. Names are summed. Day-stage lines (clamp, true-up, per-security) are not included.
+        Never below what `ChargeModel.on_fill` and `on_order_done` post for one order of this
+        notional (all fills on `day`).
+        """
+        if not (math.isfinite(notional) and notional >= 0):
+            raise ConfigError(f"upper_bound: notional must be finite and >= 0, got {notional!r}")
+        rows = [r for r in self.in_force(day) if _hit(r, kind, side)]
+        base: dict[str, float] = {}
+        for r in rows:
+            if r.on == "notional" and r.rate is not None:
+                v = max(r.rate * notional, r.min or 0.0)
+            elif r.on == "per_order" and r.amount is not None:
+                v = r.amount
+            else:
+                continue
+            base[r.name] = max(base.get(r.name, 0.0), v)
+        total = 0.0
+        for name, v in base.items():
+            tax = math.fsum(r.rate or 0.0 for r in rows if r.on == "charges" and name in r.of)
+            total += v * (1.0 + tax)
+        return total
+
 
 # --- model -----------------------------------------------------------------------------------
 
@@ -440,11 +468,21 @@ class ChargeModel:
     learned later. `min`/`max` clamp per order, per charge name, per fill day,
     posted by `on_day_end` so that an order still open is clamped too. The true-up
     recharges each order-day as if it were all intraday, so a name's total is a mix of its two
-    charges and never negative.
+    charges and never negative. `tz` (default UTC) is the run calendar's zone: `day_of` turns a
+    fill's instant into its trading day.
     """
 
-    def __init__(self, schedule: ChargeSchedule) -> None:
+    def __init__(self, schedule: ChargeSchedule, *, tz: tzinfo = UTC) -> None:
         self._schedule = schedule
+        self._tz = tz
+
+    @property
+    def schedule(self) -> ChargeSchedule:
+        return self._schedule
+
+    def day_of(self, ts: datetime) -> date:
+        """The trading day of a UTC instant: its date in the run calendar's `tz`."""
+        return ensure_utc(ts, "day_of.ts").astimezone(self._tz).date()
 
     def on_fill(self, f: FillContext) -> list[ChargeLine]:
         """`notional` rows (intraday any or false), then `charges` rows on those lines."""

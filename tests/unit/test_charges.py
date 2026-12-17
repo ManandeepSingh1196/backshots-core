@@ -777,3 +777,61 @@ def test_property_a_names_total_is_never_negative_over_two_days(
         for qty, price, day in legs
     ]
     assert _day_total(m, fills) >= -1e-6
+
+
+# --- T116: trading day and the reservation upper bound ------------------------------------
+
+
+def test_day_of_uses_the_tz() -> None:
+    from zoneinfo import ZoneInfo
+
+    m = ChargeModel(ChargeSchedule(()), tz=ZoneInfo("Asia/Kolkata"))  # UTC+5:30
+    assert m.day_of(datetime(2025, 3, 3, 18, 29, tzinfo=UTC)) == date(2025, 3, 3)
+    assert m.day_of(datetime(2025, 3, 3, 18, 30, tzinfo=UTC)) == date(2025, 3, 4)
+    assert ChargeModel(ChargeSchedule(())).day_of(datetime(2025, 3, 3, 23, 59, tzinfo=UTC)) == D
+    with pytest.raises(Exception, match=r"day_of\.ts"):
+        m.day_of(datetime(2025, 3, 3))  # noqa: DTZ001
+
+
+_UB_ROWS = [
+    row("brokerage", on="notional", rate=0.005, min=3, max=20, intraday=False),
+    row("brokerage", on="notional", rate=0.0003, max=20, intraday=True),
+    row("flat", on="per_order", amount=5),
+    row("sales_tax", on="charges", rate=0.18, of=["brokerage"]),
+    row("sell_only", on="notional", rate=0.01, side="sell"),
+]
+
+
+def test_upper_bound_hand_computed() -> None:
+    sch = ChargeSchedule(parse_charge_rows(list(_UB_ROWS), "pack"))
+    # buy, notional 1000: brokerage max(5, 0.3) -> max(5, 3)=5 vs max(0.3, 0)=0.3 -> 5, tax x1.18
+    # = 5.9; flat 5. total 10.9. (the sell-only row does not apply to a buy)
+    assert sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, 1000.0) == pytest.approx(10.9, abs=TOL)
+    # sell, notional 100: brokerage max(0.5, 3)=3 -> 3.54; flat 5; sell_only 1.0 -> 9.54
+    assert sch.upper_bound(D, InstrumentKind.SPOT, Side.SELL, 100.0) == pytest.approx(9.54, abs=TOL)
+    assert sch.upper_bound(D, InstrumentKind.PERP, Side.BUY, 1000.0) == 0.0  # applies_to spot
+    assert sch.upper_bound(date(2000, 1, 1), InstrumentKind.SPOT, Side.BUY, 1.0) == 0.0
+    assert sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, 0.0) == pytest.approx(8.54, abs=TOL)
+    with pytest.raises(ConfigError):
+        sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, float("nan"))
+    with pytest.raises(ConfigError):
+        sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, -1.0)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    qty=st.floats(0.001, 1e4),
+    price=st.floats(0.01, 1e4),
+    side=st.sampled_from([Side.BUY, Side.SELL]),
+    parts=st.integers(1, 3),
+)
+def test_upper_bound_covers_fill_and_order_lines(
+    qty: float, price: float, side: Side, parts: int
+) -> None:
+    sch = ChargeSchedule(parse_charge_rows(list(_UB_ROWS), "pack"))
+    m = ChargeModel(sch)
+    fills = [fill(side=side, qty=qty / parts, price=price) for _ in range(parts)]
+    posted = sum(ln.amount for f in fills for ln in m.on_fill(f))
+    posted += sum(ln.amount for ln in m.on_order_done("o1", fills))
+    bound = sch.upper_bound(D, InstrumentKind.SPOT, side, qty * price)
+    assert bound >= posted - 1e-9 * max(1.0, abs(posted))
