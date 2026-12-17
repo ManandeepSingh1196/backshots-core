@@ -149,7 +149,9 @@ def _charges(contents: Mapping[str, bytes], ref: str) -> tuple[ChargeRow, ...]:
     if set(doc) - {"charges"}:
         raise ConfigError(f"pack {ref!r}: charges.toml may only hold [[charges]] tables")
     try:
-        return parse_charge_rows(doc.get("charges", []), "pack")
+        rows = parse_charge_rows(doc.get("charges", []), "pack")
+        ChargeSchedule(rows)  # the cross-row checks: overlaps, `of` names
+        return rows
     except ConfigError as exc:
         raise ConfigError(f"pack {ref!r}: charges.toml: {exc}") from exc
 
@@ -214,10 +216,6 @@ def check_pack(root: Path) -> list[str]:
     try:
         pack = _load_root(root, str(root))
         cal = pack.layer.get("market")
-        try:
-            ChargeSchedule(pack.charges)
-        except ConfigError as exc:
-            problems.append(f"charges.toml: {exc}")
     except ConfigError as exc:
         problems.append(str(exc))
         cal = None

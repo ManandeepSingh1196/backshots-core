@@ -5,6 +5,7 @@ import math
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast, get_args
@@ -29,6 +30,7 @@ from bt.core._renamed import RENAMED_TAX_KEYS, RENAMED_TAX_MODELS
 from bt.core.calendar import ALWAYS_OPEN, Calendar, Parts, SessionCalendar
 from bt.core.errors import ConfigError, DataError
 from bt.core.tax import TaxYear
+from bt.costs.charges import ChargeOrigin, ChargeRow, ChargeSchedule, parse_charge_rows
 from bt.costs.tax import TAX_TARGET_PATTERN
 from bt.data.catalog import SOURCE_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
@@ -397,12 +399,37 @@ class AssumedRampConfig(BaseModel):
         return v
 
 
+def _charge_dict(r: ChargeRow) -> dict[str, object]:
+    """A charge row as the saved config keeps it: canonical key order, unset keys left out."""
+    out: dict[str, object] = {
+        "name": r.name,
+        "applies_to": list(r.applies_to),
+        "side": r.side,
+        "on": r.on,
+    }
+    for key in ("rate", "amount"):
+        if getattr(r, key) is not None:
+            out[key] = getattr(r, key)
+    if r.of:
+        out["of"] = list(r.of)
+    for key in ("min", "max", "intraday"):
+        if getattr(r, key) is not None:
+            out[key] = getattr(r, key)
+    out["effective_from"] = r.effective_from
+    if r.effective_to is not None:
+        out["effective_to"] = r.effective_to
+    if r.source is not None:
+        out["source"] = r.source
+    return out
+
+
 class CostsSection(BaseModel):
     """Cost models. Invariants: frozen; tax is discriminated on `model`."""
 
     model_config = _MODEL
 
-    fees: Literal["venue"] = "venue"
+    fees: Literal["venue", "charges"] = "venue"
+    charges: tuple[dict[str, object], ...] = ()
     slippage: FixedBpsSlippage = FixedBpsSlippage()
     tax: Annotated[
         NoTaxConfig | PerDisposalTaxConfig | YearlyNetTaxConfig | PluginTaxConfig,
@@ -415,6 +442,26 @@ class CostsSection(BaseModel):
     def _renamed(cls, v: object) -> object:
         _check_renamed_tax(v)
         return v
+
+    @field_validator("charges", mode="before")
+    @classmethod
+    def _check_charges(cls, v: object) -> object:
+        """Validate with the pack schema and keep the canonical form (so hashes ignore key order
+        and the saved TOML round-trips)."""
+        return tuple(_charge_dict(r) for r in parse_charge_rows(v, "config"))
+
+    @model_validator(mode="after")
+    def _check_fees(self) -> "CostsSection":
+        if self.charges and self.fees != "charges":
+            raise ConfigError("costs.charges rows need costs.fees = 'charges'")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        if not self.charges:
+            out.pop("charges", None)  # keeps hashes of runs without charge rows unchanged
+        return out
 
 
 class EngineSection(BaseModel):
@@ -945,6 +992,34 @@ def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[
     return out
 
 
+def _charge_schedule(  # pyright: ignore[reportUnusedFunction]  (used by engine.backtest)
+    config: RunConfig,
+    pack_rows: Sequence[ChargeRow],
+    config_origin: ChargeOrigin = "config",
+    *,
+    pack_rows_known: bool = True,
+) -> ChargeSchedule:
+    """The charge rows in force for a run: the pack's, minus every pack row whose name the
+    config's `costs.charges` also names (a replacement by name, never a merge), then the
+    config's. `ConfigError` for overlaps, bad `of` names, or `fees = "charges"` with no rows
+    (unless the pack's rows are unknown: a saved config names its pack by id only)."""
+    own = parse_charge_rows([dict(r) for r in config.costs.charges], config_origin)
+    named = {r.name for r in own}
+    kept = [r for r in pack_rows if r.name not in named]
+    # the config's rows come last, so their messages count after the pack's
+    rows = [*kept, *own]
+    if config.costs.fees == "charges" and not rows and pack_rows_known:
+        raise ConfigError("costs.fees = 'charges' but there are no charge rows (pack or config)")
+    return ChargeSchedule([replace(r, index=i) for i, r in enumerate(rows)])
+
+
+def _charge_origin(sources: Mapping[str, Layer] | None) -> ChargeOrigin:  # pyright: ignore[reportUnusedFunction]  (used by engine.backtest)
+    """ "profile" when the profile layer set `costs.charges`, else "config"."""
+    return (
+        "profile" if sources is not None and sources.get("costs.charges") == "profile" else "config"
+    )
+
+
 def _named_ref(
     file_raw: Mapping[str, object], overrides: Sequence[str], key: str
 ) -> tuple[str, Layer] | None:
@@ -1032,6 +1107,13 @@ def _load_layers(
         for layer, paths in touched:
             if any(_touches(leaf, p) for p in paths):
                 sources[leaf] = layer
+    if config.costs.fees == "charges":  # built once here so a bad row fails at load
+        _charge_schedule(
+            config,
+            () if loaded is None else loaded.charges,
+            _charge_origin(sources),
+            pack_rows_known=loaded is not None or config.market.pack_id is None,
+        )
     return config, sources, loaded
 
 
