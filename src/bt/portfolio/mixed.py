@@ -140,6 +140,13 @@ class MixedPortfolio:
         owner.apply_fill(fill)
         self._last_event_ts = fill.ts
 
+    def apply_charge(self, symbol: str, amount: float, ts: datetime) -> None:
+        """Route by symbol to its book; see `Portfolio.apply_charge`."""
+        owner = self._owner(symbol)
+        self._not_before(ts, f"charge on {symbol}")
+        owner.apply_charge(symbol, amount, ts)
+        self._last_event_ts = ts
+
     def apply_tax(self, event: TaxEvent) -> None:
         """Route by symbol; funding-tax and business-accrual events always go to the perp book."""
         perp_only = event.kind in ("funding", "business_accrual")

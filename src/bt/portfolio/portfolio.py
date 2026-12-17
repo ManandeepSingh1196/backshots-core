@@ -286,6 +286,28 @@ class Portfolio:
         self._marks.setdefault(fill.symbol, fill.price)
         self._settle_payable()
 
+    def apply_charge(self, symbol: str, amount: float, ts: datetime) -> None:
+        """Debit a charge line (not a fill) from cash and add it to fees_paid; negative credits.
+
+        Atomic: PortfolioError (nothing changes) on an unknown symbol, a naive ts, a non-finite
+        amount or a ts before the last event. Cash may go below zero (a real broker debits
+        anyway); the caller logs it. Positions and lots are untouched.
+        """
+        if symbol not in self._pos:
+            raise PortfolioError(f"charge: unknown symbol {symbol!r}")
+        ts = ensure_utc(ts, "apply_charge.ts")
+        if not math.isfinite(amount):
+            raise PortfolioError(f"charge on {symbol}: non-finite amount {amount!r}")
+        if self._last_event_ts is not None and ts < self._last_event_ts:
+            raise PortfolioError(
+                f"charge on {symbol}: ts {ts.isoformat()} before last event "
+                f"{self._last_event_ts.isoformat()}"
+            )
+        self._cash -= amount
+        self._fees_paid += amount
+        self._last_event_ts = ts
+        self._settle_payable()
+
     def apply_tax(self, event: TaxEvent) -> None:
         """Apply one tax event atomically; PortfolioError (nothing changes) on violation.
 
