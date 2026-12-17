@@ -426,6 +426,25 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
         m[f"return_after_ramp_{sfx}"] = float(out / fiat_in - 1.0)
 
 
+def charge_metrics(result: EngineResult) -> dict[str, float]:
+    """Metrics of a charges run, in USDT: `charges_by_name.<name>` (every line of the name, all
+    stages), `charges_intraday_by_name.<name>` (its intraday-stage lines) and
+    `intraday_adjustment_usdt` (all intraday-stage lines, charges on them included). Fees in
+    `cost_fees_usdt` already include every line."""
+    total: dict[str, list[float]] = {}
+    intraday: dict[str, list[float]] = {}
+    for c in result.charges:
+        total.setdefault(c.name, []).append(c.amount)
+        if c.stage == "intraday":
+            intraday.setdefault(c.name, []).append(c.amount)
+    out: dict[str, float] = {}
+    for name in sorted(total):
+        out[f"charges_by_name.{name}"] = float(math.fsum(total[name]))
+        out[f"charges_intraday_by_name.{name}"] = float(math.fsum(intraday.get(name, ())))
+    out["intraday_adjustment_usdt"] = float(math.fsum(math.fsum(v) for v in intraday.values()))
+    return out
+
+
 def compute_metrics(
     result: EngineResult,
     timeframe: Timeframe,

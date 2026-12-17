@@ -19,6 +19,7 @@ from bt.core._renamed import (
 from bt.core.errors import BtError, RunError
 from bt.runs.config import Layer, RunConfig
 from bt.runs.frames import (
+    CHARGES_SCHEMA,
     EQUITY_SCHEMA,
     MESSAGES_SCHEMA,
     ORDERS_MIXED_SCHEMA,
@@ -47,6 +48,7 @@ class RunData:
     messages: pl.DataFrame
     report: str
     sources: Mapping[str, Layer] | None = None  # sources.json, if the run wrote one
+    charges: pl.DataFrame | None = None  # charges.parquet, if the run wrote one (charges runs)
 
 
 def _text(run_dir: Path, name: str) -> str:
@@ -142,6 +144,11 @@ def read_run(run_dir: Path) -> RunData:
         messages=_frame(run_dir, "messages.parquet", MESSAGES_SCHEMA),
         report=_text(run_dir, "report.txt"),
         sources=_sources(run_dir),
+        charges=(
+            _frame(run_dir, "charges.parquet", CHARGES_SCHEMA)
+            if (run_dir / "charges.parquet").is_file()
+            else None
+        ),
     )
 
 

@@ -3,7 +3,7 @@
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta, tzinfo
 from pathlib import Path
 
 import polars as pl
@@ -13,12 +13,18 @@ from bt.analytics.benchmark import (
     benchmark_metrics,
     buy_hold_curve,
 )
-from bt.analytics.metrics import RampFractions, compute_metrics, tax_by_fiscal_year
+from bt.analytics.metrics import (
+    RampFractions,
+    charge_metrics,
+    compute_metrics,
+    tax_by_fiscal_year,
+)
 from bt.analytics.report import delist_note, render_report, transfer_note
 from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
 from bt.core.types import Instrument, InstrumentKind
+from bt.costs.charges import ChargeModel
 from bt.costs.tax import (
     NoTax,
     PerDisposalTax,
@@ -42,6 +48,8 @@ from bt.runs.config import (
     Layer,
     RunConfig,
     RunSection,
+    _charge_origin,  # pyright: ignore[reportPrivateUsage]
+    _charge_schedule,  # pyright: ignore[reportPrivateUsage]
     _project_sources,  # pyright: ignore[reportPrivateUsage]
     calendar_of,
     resolve_config,
@@ -54,7 +62,13 @@ from bt.runs.fingerprint import (
     funding_gaps,
     window_coverage,
 )
-from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
+from bt.runs.frames import (
+    charges_frame,
+    equity_frame,
+    messages_frame,
+    orders_frame,
+    trades_frame,
+)
 from bt.runs.meta import (
     RunMeta,
     git_info,
@@ -256,6 +270,22 @@ def _check_same_tax(broker: _TaxParts | None, engine: _TaxParts | None) -> None:
         raise EngineError("broker and engine must share one tax model and one lot book")
 
 
+def _charge_model(
+    cfg: RunConfig, pack: Pack | None, sources: Mapping[str, Layer] | None, tz: tzinfo
+) -> ChargeModel | None:
+    """The run's charge model, or None for `costs.fees = "venue"`; ConfigError before any data
+    is read when the rows are unusable."""
+    if cfg.costs.fees != "charges":
+        return None
+    if cfg.market.pack_id is not None and (pack is None or pack.pack_id != cfg.market.pack_id):
+        raise ConfigError(
+            f"costs.fees = 'charges' with market.pack_id {cfg.market.pack_id!r} needs that pack "
+            "passed to run_backtest (its charge rows are not in the config)"
+        )
+    rows = () if pack is None else pack.charges
+    return ChargeModel(_charge_schedule(cfg, rows, _charge_origin(sources)), tz=tz)
+
+
 def _ramp_fractions(cfg: RunConfig) -> RampFractions:
     ramp = cfg.costs.ramp
     if ramp.model == "none":
@@ -343,10 +373,15 @@ def _engine_pass(
     engine_tax: _TaxParts | None,
     slippage: SlippageModel | None = None,
     extra_delay_bars: int = 0,
+    charges: ChargeModel | None = None,
 ) -> EngineResult:
     """One engine run on fresh components; the pre-tax shadow pass passes None for both.
 
-    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress)."""
+    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress). A
+    config with `costs.fees = "charges"` needs its `charges` model: a pass never falls back to
+    the venue fees silently."""
+    if cfg.costs.fees == "charges" and charges is None:
+        raise ConfigError("costs.fees = 'charges' is not supported by this kind of run yet")
     delay = cfg.engine.signal_delay_bars + extra_delay_bars
     if delay > 0:
         strategy = DelayedStrategy(strategy, delay)
@@ -362,11 +397,20 @@ def _engine_pass(
         ttl_bars=cfg.engine.order_ttl_bars,
         tax=None if broker_tax is None else broker_tax.model,
         lots=None if broker_tax is None else broker_tax.lots,
+        charges=charges,
     )
     if engine_tax is None:
-        return run_engine(strategy, feed, broker, pf, log, ecfg)
+        return run_engine(strategy, feed, broker, pf, log, ecfg, charges=charges)
     return run_engine(
-        strategy, feed, broker, pf, log, ecfg, tax=engine_tax.model, lots=engine_tax.lots
+        strategy,
+        feed,
+        broker,
+        pf,
+        log,
+        ecfg,
+        tax=engine_tax.model,
+        lots=engine_tax.lots,
+        charges=charges,
     )
 
 
@@ -394,6 +438,8 @@ def run_backtest(
     # The tax model of the taxed pass: built here so a plugin without on_liquidation on a perp
     # run is refused before any data is read.
     parts = _fresh_tax_parts(cfg)
+    cal = calendar_of(cfg)
+    charges = _charge_model(cfg, pack, sources, cal.tz)
 
     catalog = Catalog(data_dir, resolve_source(data_dir, cfg.data.source))
     insts = _select_instruments(catalog, cfg)
@@ -404,7 +450,6 @@ def run_backtest(
             [i for i in insts if i.kind == InstrumentKind.PERP], cfg.engine.perp_leverage
         )
     market, tf = universe_symbols(cfg)[0][0], cfg.run.timeframe
-    cal = calendar_of(cfg)
 
     strategy_cls = get_strategy(cfg.run.strategy, cfg.run.strategies)
     params = build_params(strategy_cls, cfg.params)
@@ -443,7 +488,9 @@ def run_backtest(
         feed = ParquetFeed(
             catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals, calendar=cal
         )
-        out = _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
+        out = _engine_pass(
+            cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p, charges=charges
+        )
         oi_notes[:] = [_open_interest_notes(feed)]
         return out
 
@@ -461,6 +508,8 @@ def run_backtest(
         calendar=cal,
     )
     metrics.update(_fy_metrics(result, parts))
+    if charges is not None:
+        metrics.update(charge_metrics(result))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)
@@ -536,6 +585,7 @@ def run_backtest(
         report=report,
         sources=saved,
         pack=pack,
+        charges=None if charges is None else charges_frame(result),
     )
     run_dir = write_run(runs_dir, run_id, artifacts)
     return RunResult(run_dir, dict(metrics), result.liquidated)

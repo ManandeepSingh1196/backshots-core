@@ -350,6 +350,24 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
     )
     out = ["Costs"]
     out += _table(["cost", config.run.report_currency, "USDT", "% of initial"], rows)
+    if config.costs.fees == "charges":
+        out += ["", *_charges_table(m)]
+    return out
+
+
+_BY_NAME: Final = "charges_by_name."
+_INTRADAY_BY_NAME: Final = "charges_intraday_by_name."
+
+
+def _charges_table(m: Mapping[str, float]) -> list[str]:
+    """Per charge name: its total and the part that came from intraday adjustments (USDT)."""
+    names = sorted(k.removeprefix(_BY_NAME) for k in m if k.startswith(_BY_NAME))
+    rows = [
+        [n, _usdt(_g(m, _BY_NAME + n)), _usdt(_g(m, _INTRADAY_BY_NAME + n))] for n in names
+    ] or [["(no charges)", _usdt(0.0), _usdt(0.0)]]
+    out = ["Charges (USDT)"]
+    out += _table(["name", "total", "of which intraday"], rows)
+    out.append(f"intraday adjustment total: {_usdt(_g(m, 'intraday_adjustment_usdt'))} USDT")
     return out
 
 

@@ -31,6 +31,7 @@ from bt.engine.loop import EngineResult
 from bt.runs.fingerprint import canonical_json
 
 _TS = pl.Datetime("us", "UTC")
+_D = pl.Date()
 _F = pl.Float64()
 _S = pl.String()
 _B = pl.Boolean()
@@ -94,6 +95,18 @@ ORDERS_MIXED_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
 )
 MESSAGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
     {"ts": _TS, "message": _S, "fields": _S}
+)
+CHARGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
+    {
+        "ts": _TS,
+        "day": _D,
+        "stage": _S,
+        "name": _S,
+        "origin": _S,
+        "symbol": _S,
+        "order_id": _S,
+        "amount": _F,
+    }
 )
 
 
@@ -333,3 +346,21 @@ def messages_frame(result: EngineResult) -> pl.DataFrame:
         "fields": [canonical_json(dict(m.fields)) for m in msgs],
     }
     return _frame(cols, MESSAGES_SCHEMA)
+
+
+def charges_frame(result: EngineResult) -> pl.DataFrame:
+    """One row per charge line in the order it was posted: `ts` is when it hit cash (a fill-stage
+    line: the fill's ts), `day` its trading day, `order_id` null for day and intraday lines.
+    Empty for a run without charges (the engine writes the file only for a charges run)."""
+    cs = result.charges
+    cols: Mapping[str, Sequence[object]] = {
+        "ts": [c.ts for c in cs],
+        "day": [c.day for c in cs],
+        "stage": [c.stage for c in cs],
+        "name": [c.name for c in cs],
+        "origin": [c.origin for c in cs],
+        "symbol": [c.symbol for c in cs],
+        "order_id": [c.order_id for c in cs],
+        "amount": [c.amount for c in cs],
+    }
+    return _frame(cols, CHARGES_SCHEMA)
