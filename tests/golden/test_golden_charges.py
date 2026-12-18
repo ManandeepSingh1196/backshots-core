@@ -197,7 +197,7 @@ def test_cash_after_each_step_final_equity_and_fees(result: EngineResult) -> Non
     for c, w in zip(cash, want, strict=True):
         assert c == pytest.approx(w, abs=TOL)
     assert result.equity[-1].equity == pytest.approx(101_606.0392, abs=TOL)
-    m = compute_metrics(result, "1h", 100_000.0, 1.0)
+    m = compute_metrics(result, "1h", 100_000.0, 1.0, charges=True)
     assert m["cost_fees_usdt"] == pytest.approx(83.9608, abs=TOL)
     assert m["final_equity_usdt_after_tax"] == pytest.approx(101_606.0392, abs=TOL)
     # trades.parquet.fee keeps the per-fill total

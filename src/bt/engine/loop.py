@@ -4,7 +4,7 @@ the max-drawdown kill switch and the close at end of data."""
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 
 from bt.core.clock import ensure_utc
@@ -49,7 +49,6 @@ from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import FeeBound, weights_to_orders
 from bt.execution.broker import BacktestBroker
-from bt.execution.broker_sim import BrokerSim
 from bt.execution.rules import CASH_ABS_TOL, validate_order
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
@@ -605,8 +604,6 @@ def _apply(
 
 _OVERDRAFT_TOL: Final = 1e-6
 _FEE_REL_TOL: Final = 1e-9
-_RATE_LOOKAHEAD: Final = timedelta(days=10)
-_ONE_DAY: Final = timedelta(days=1)
 
 
 class _Charging:
@@ -624,12 +621,8 @@ class _Charging:
         insts: Mapping[str, Instrument],
         portfolio: _Account,
         log: EventLog,
-        order_ttl_bars: int | None = None,
     ) -> None:
         self.model = model
-        self._ttl = order_ttl_bars
-        self._bar = _ONE_DAY  # the longest gap between steps seen so far (a day until two are)
-        self._last_ts: datetime | None = None
         self._schedule: ChargeSchedule = model._schedule  # pyright: ignore[reportPrivateUsage]
         self._insts = insts
         self._portfolio = portfolio
@@ -642,9 +635,6 @@ class _Charging:
     def start_step(self, ts: datetime) -> None:
         """Post the day-end lines of every day before this step's trading day."""
         today = self.model.day_of(ts)
-        if self._last_ts is not None:
-            self._bar = max(self._bar, ts - self._last_ts)
-        self._last_ts = ts
         self._today = today
         for day in sorted(d for d in self._by_day if d < today):
             self._post(self.model.on_day_end(day, self._by_day.pop(day)), ts)
@@ -659,25 +649,18 @@ class _Charging:
         """The most the schedule can charge at fill and order stage on an order of `notional`.
 
         The order fills on a later bar, perhaps on a later trading day, so the bound is the
-        largest over today and every day within the horizon on which a row takes effect. The
-        horizon is the order's whole life: `max(10 days, ttl * bar + 1 day)`."""
+        largest over today and every later day on which a row takes effect. A rate rise that is
+        already in the schedule therefore makes the reservation conservative from today on,
+        however far off it is (a safe over-reservation, never a rejected fill)."""
         today = self._today
         if today is None:
             raise EngineError("charges: no step has started")
         kind = self._insts[symbol].kind
-        days = {today} | {
-            r.effective_from
-            for r in self._schedule.rows
-            if today < r.effective_from <= today + self._horizon()
-        }
+        days = {today} | {r.effective_from for r in self._schedule.rows if r.effective_from > today}
         return max(self._schedule.upper_bound(d, kind, side, notional) for d in days)
 
-    # shortcut: the bar is the longest step gap seen so far (a day before two steps) and a broker
-    # without a known ttl gets 10 days; upgrade when the engine gets the calendar and the ttl
-    def _horizon(self) -> timedelta:
-        if self._ttl is None:
-            return _RATE_LOOKAHEAD
-        return max(_RATE_LOOKAHEAD, self._ttl * self._bar + _ONE_DAY)
+    # shortcut: the engine has no calendar or order lifetime, so every future row counts, even
+    # one past the order's expiry; upgrade when the engine learns the order's last possible day
 
     def fee_rate(self, inst: Instrument, side: Side, notional: float) -> float:
         """`bound` as a fraction of the notional (0 for no notional)."""
@@ -752,12 +735,6 @@ def _check_charges_wiring(broker: BacktestBroker, charges: ChargeModel | None) -
             "run_engine: the broker and the engine must be given the same ChargeModel "
             f"(broker holds {type(held).__name__}, engine {type(charges).__name__})"
         )
-
-
-def _broker_ttl(broker: BacktestBroker) -> int | None:
-    """The simulator's order ttl in bars (house pattern: its private attribute); None if the
-    broker is not a BrokerSim."""
-    return broker._ttl if isinstance(broker, BrokerSim) else None  # pyright: ignore[reportPrivateUsage]
 
 
 def _book_cash(portfolio: _Account, inst: Instrument) -> float:
@@ -1004,7 +981,11 @@ def run_engine(
     first step of a later trading day (or at run end) each earlier day's lines are debited, before
     the strategy is called. Non-fill lines are costs only: positions and lots are untouched, and
     the tax model does not see them. Cash reservations use the schedule's upper bound for the
-    step's trading day instead of the instrument's fee rate.
+    step's trading day (and any later row) instead of the instrument's fee rate.
+
+    Contract: a broker used with `charges` must hold the same ChargeModel object (BrokerSim's
+    `charges=`); anything else raises EngineError, since the per-fill check cannot see a model
+    that has only per-order lines.
     """
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
@@ -1014,11 +995,7 @@ def run_engine(
     inst_by_sym = {i.symbol: i for i in instruments}
     signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
-    charging = (
-        None
-        if charges is None
-        else _Charging(charges, inst_by_sym, portfolio, log, _broker_ttl(broker))
-    )
+    charging = None if charges is None else _Charging(charges, inst_by_sym, portfolio, log)
     fee_rate = None if charging is None else charging.fee_rate
     withholding = None if taxing is None else taxing.withholding
     if has_perp and taxing is not None:

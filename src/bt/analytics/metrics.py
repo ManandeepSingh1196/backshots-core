@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, Calendar, bar_day
 from bt.core.clock import ensure_utc
-from bt.core.errors import InvariantError, TimezoneError
+from bt.core.errors import EngineError, InvariantError, TimezoneError
 from bt.core.margin import split_close
 from bt.core.rounding import QTY_REL_TOL
 from bt.core.tax import TaxEvent
@@ -460,6 +460,8 @@ def compute_metrics(
 
     `charges` is True for a charges run (`costs.fees = "charges"`): it adds the charge metrics,
     `intraday_adjustment_usdt` included even when the run traded nothing."""
+    if result.charges and not charges:
+        raise EngineError("compute_metrics: the result has charge lines but charges=False")
     snaps = result.equity
     ts = [s.ts for s in snaps]
     after = [s.equity + s.withheld_held - s.tax_payable for s in snaps]

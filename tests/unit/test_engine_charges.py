@@ -331,27 +331,19 @@ def test_all_in_buy_across_a_rate_rise_is_not_rejected_and_does_not_overdraw() -
     assert res.equity[1].cash >= -1e-6
 
 
-def test_the_reservation_horizon_covers_the_orders_whole_life() -> None:
+def test_a_rate_rise_far_ahead_is_in_the_reservation_bound() -> None:
     from bt.engine.loop import _Charging  # pyright: ignore[reportPrivateUsage]
 
-    # 0.1% now, 5% from 15 days after the first step; daily bars
+    # 0.1% now, 5% from 30 days after the first step; the order's ttl (20 bars) is irrelevant
     rows = (
-        row("brokerage", rate=0.001, effective_to=date(2025, 6, 16)),
-        row("brokerage", rate=0.05, effective_from=date(2025, 6, 17)),
+        row("brokerage", rate=0.001, effective_to=date(2025, 7, 1)),
+        row("brokerage", rate=0.05, effective_from=date(2025, 7, 2)),
     )
-    m = model(*rows)
-
-    def bound(ttl: int | None) -> float:
-        c = _Charging(m, {"AAAUSDT": SPOT}, Portfolio(1.0, [SPOT]), EventLog(), ttl)
-        c.start_step(d(0))  # 06-02
-        c.start_step(d(1))  # 06-03: daily bars; the order is decided today (06-03)
-        return c.bound("AAAUSDT", Side.BUY, 1000.0)
-
-    # ttl 3: horizon max(10d, 3 + 1 days) = 10 days reaches 06-13: the 06-17 row is not in it
-    assert bound(3) == pytest.approx(1.0, abs=1e-9)
-    assert bound(None) == pytest.approx(1.0, abs=1e-9)
-    # ttl 20: horizon 21 days reaches 06-24: the order could fill on 06-17 at 5%
-    assert bound(20) == pytest.approx(50.0, abs=1e-9)
+    c = _Charging(model(*rows), {"AAAUSDT": SPOT}, Portfolio(1.0, [SPOT]), EventLog())
+    c.start_step(d(0))  # 2025-06-02
+    assert c.bound("AAAUSDT", Side.BUY, 1000.0) == pytest.approx(50.0, abs=1e-9)
+    c.start_step(d(40))  # past the rise: still 5%
+    assert c.bound("AAAUSDT", Side.BUY, 1000.0) == pytest.approx(50.0, abs=1e-9)
 
 
 class _CashCanary(ScriptedStrategy):
@@ -440,3 +432,42 @@ def test_the_broker_and_the_engine_must_hold_the_same_model_object() -> None:
     for broker_side, engine_side in ((None, m), (m, None), (m, other)):
         with pytest.raises(EngineError, match="same ChargeModel"):
             _wiring_run(broker_side, engine_side)
+
+
+def test_spot_tax_after_a_charge_overdraft_defers_instead_of_aborting_the_run() -> None:
+    from bt.costs.tax import PerDisposalTax
+    from bt.portfolio.lots import FifoLotBook
+
+    # buy 10 @ 100 uses all the cash; a flat 20 per security sold per day then overdraws it
+    # (day 2: sell 0.05 @ 100 -> +5, charge 20: cash -15); day 3: sell 0.05 @ 200 gains 5:
+    # tax 0.3 * 5 = 1.5 cannot come out of 10 - 15 = -5 cash, so it waits as tax payable
+    m = model(row("dp", on="per_security_sold_per_day", side="sell", amount=20.0))
+    bs = [Bar("AAAUSDT", d(i), 100.0, 300.0, 50.0, 100.0, 1.0, 1000.0) for i in range(5)]
+    script = {
+        d(0): [Order("b", "AAAUSDT", Side.BUY, 10.0)],
+        d(1): [Order("s1", "AAAUSDT", Side.SELL, 0.05)],
+        d(2): [Order("s2", "AAAUSDT", Side.SELL, 0.05)],
+    }
+    broker = PartialBroker(
+        [SPOT],
+        m,
+        {d(1): [("b", 10.0, 100.0)], d(2): [("s1", 0.05, 100.0)], d(3): [("s2", 0.05, 200.0)]},
+    )
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], script),
+        MemoryFeed([SPOT], bs),
+        broker,
+        Portfolio(1000.0, [SPOT]),
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        tax=PerDisposalTax(0.3),
+        lots=FifoLotBook(),
+        charges=m,
+    )
+    last = res.equity[-1]
+    assert last.tax_payable == pytest.approx(1.5, abs=1e-9)
+    assert any(x.message == "charge_overdraft" for x in res.messages)
+
+
+def test_run_engine_docstring_states_the_broker_model_contract() -> None:
+    assert "same ChargeModel" in (run_engine.__doc__ or "")

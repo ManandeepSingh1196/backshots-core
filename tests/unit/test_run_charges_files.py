@@ -180,3 +180,26 @@ def test_a_charges_run_that_traded_nothing_still_reports_the_intraday_adjustment
     m = compute_metrics(result, "1d", 1000.0, 1.0, charges=True)
     assert m["intraday_adjustment_usdt"] == pytest.approx(0.0, abs=1e-12)
     assert "intraday_adjustment_usdt" not in compute_metrics(result, "1d", 1000.0, 1.0)
+
+
+def test_charge_lines_with_charges_false_are_refused() -> None:
+    from dataclasses import replace as _replace
+
+    from bt.analytics.metrics import compute_metrics
+    from bt.core.errors import EngineError
+    from bt.engine.loop import ChargeRecord
+
+    line = ChargeRecord(
+        datetime(2024, 1, 2, tzinfo=UTC),
+        date(2024, 1, 2),
+        "fill",
+        "flat",
+        "pack",
+        "AAAUSDT",
+        "o",
+        1.0,
+    )
+    result = _replace(run_golden(), charges=(line,))
+    with pytest.raises(EngineError, match="charges=False"):
+        compute_metrics(result, "1d", 1000.0, 1.0)
+    assert "intraday_adjustment_usdt" in compute_metrics(result, "1d", 1000.0, 1.0, charges=True)
