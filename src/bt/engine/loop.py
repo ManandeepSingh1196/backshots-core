@@ -49,6 +49,7 @@ from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import FeeBound, weights_to_orders
 from bt.execution.broker import BacktestBroker
+from bt.execution.broker_sim import BrokerSim
 from bt.execution.rules import CASH_ABS_TOL, validate_order
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
@@ -597,9 +598,8 @@ def _apply(
 
 _OVERDRAFT_TOL: Final = 1e-6
 _FEE_REL_TOL: Final = 1e-9
-# shortcut: rows starting more than 10 days ahead aren't in the bound; upgrade when the
-# engine gets the calendar or orders rest beyond 10 days
 _RATE_LOOKAHEAD: Final = timedelta(days=10)
+_ONE_DAY: Final = timedelta(days=1)
 
 
 class _Charging:
@@ -617,8 +617,12 @@ class _Charging:
         insts: Mapping[str, Instrument],
         portfolio: _Account,
         log: EventLog,
+        order_ttl_bars: int | None = None,
     ) -> None:
         self.model = model
+        self._ttl = order_ttl_bars
+        self._bar = _ONE_DAY  # the longest gap between steps seen so far (a day until two are)
+        self._last_ts: datetime | None = None
         self._schedule: ChargeSchedule = model._schedule  # pyright: ignore[reportPrivateUsage]
         self._insts = insts
         self._portfolio = portfolio
@@ -631,6 +635,9 @@ class _Charging:
     def start_step(self, ts: datetime) -> None:
         """Post the day-end lines of every day before this step's trading day."""
         today = self.model.day_of(ts)
+        if self._last_ts is not None:
+            self._bar = max(self._bar, ts - self._last_ts)
+        self._last_ts = ts
         self._today = today
         for day in sorted(d for d in self._by_day if d < today):
             self._post(self.model.on_day_end(day, self._by_day.pop(day)), ts)
@@ -645,7 +652,8 @@ class _Charging:
         """The most the schedule can charge at fill and order stage on an order of `notional`.
 
         The order fills on a later bar, perhaps on a later trading day, so the bound is the
-        largest over today and every day within `_RATE_LOOKAHEAD` on which a row takes effect."""
+        largest over today and every day within the horizon on which a row takes effect. The
+        horizon is the order's whole life: `max(10 days, ttl * bar + 1 day)`."""
         today = self._today
         if today is None:
             raise EngineError("charges: no step has started")
@@ -653,9 +661,16 @@ class _Charging:
         days = {today} | {
             r.effective_from
             for r in self._schedule.rows
-            if today < r.effective_from <= today + _RATE_LOOKAHEAD
+            if today < r.effective_from <= today + self._horizon()
         }
         return max(self._schedule.upper_bound(d, kind, side, notional) for d in days)
+
+    # shortcut: the bar is the longest step gap seen so far (a day before two steps) and a broker
+    # without a known ttl gets 10 days; upgrade when the engine gets the calendar and the ttl
+    def _horizon(self) -> timedelta:
+        if self._ttl is None:
+            return _RATE_LOOKAHEAD
+        return max(_RATE_LOOKAHEAD, self._ttl * self._bar + _ONE_DAY)
 
     def fee_rate(self, inst: Instrument, side: Side, notional: float) -> float:
         """`bound` as a fraction of the notional (0 for no notional)."""
@@ -719,10 +734,30 @@ class _Charging:
         self._record(lines, ts)
 
 
+def _check_charges_wiring(broker: BacktestBroker, charges: ChargeModel | None) -> None:
+    """EngineError unless the broker holds the very ChargeModel the engine was given (or neither
+    holds one): else fees would be charged by one model and recorded by another.
+
+    House pattern: read the broker's private `_charges`; a broker without one holds none."""
+    held = cast("object", getattr(broker, "_charges", None))
+    if held is not charges:
+        raise EngineError(
+            "run_engine: the broker and the engine must be given the same ChargeModel "
+            f"(broker holds {type(held).__name__}, engine {type(charges).__name__})"
+        )
+
+
+def _broker_ttl(broker: BacktestBroker) -> int | None:
+    """The simulator's order ttl in bars (house pattern: its private attribute); None if the
+    broker is not a BrokerSim."""
+    return broker._ttl if isinstance(broker, BrokerSim) else None  # pyright: ignore[reportPrivateUsage]
+
+
 def _book_cash(portfolio: _Account, inst: Instrument) -> float:
-    """Cash of the book `inst` lives in."""
+    """Wallet cash of the book `inst` lives in (not available cash: posted margin is the
+    wallet's, not an overdraft)."""
     if isinstance(portfolio, MixedPortfolio):
-        return portfolio.book_cash("perp" if inst.kind == InstrumentKind.PERP else "spot")
+        return portfolio.view_for("perp" if inst.kind == InstrumentKind.PERP else "spot").cash
     return portfolio.cash
 
 
@@ -966,12 +1001,17 @@ def run_engine(
     """
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
+    _check_charges_wiring(broker, charges)
     instruments, warmup, perp, mixed = _check_wiring(strategy, feed, portfolio)
     has_perp = perp or mixed
     inst_by_sym = {i.symbol: i for i in instruments}
     signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
     taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
-    charging = None if charges is None else _Charging(charges, inst_by_sym, portfolio, log)
+    charging = (
+        None
+        if charges is None
+        else _Charging(charges, inst_by_sym, portfolio, log, _broker_ttl(broker))
+    )
     fee_rate = None if charging is None else charging.fee_rate
     withholding = None if taxing is None else taxing.withholding
     if has_perp and taxing is not None:
@@ -1025,6 +1065,8 @@ def run_engine(
             charging.orders_done({o.id for o in broker.open_orders()}, ts)
         if has_perp:
             _liquidation_pass(step.bars, ts, "range", portfolio, broker, log, taxing)
+        if charging is not None:  # a liquidation cancels the symbol's orders: charge them now
+            charging.orders_done({o.id for o in broker.open_orders()}, ts)
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})

@@ -323,3 +323,114 @@ def test_all_in_buy_across_a_rate_rise_is_not_rejected_and_does_not_overdraw() -
     assert fill.qty == pytest.approx(95.238, abs=1e-9)
     assert fill.fee == pytest.approx(0.05 * fill.qty * fill.price, abs=1e-9)
     assert res.equity[1].cash >= -1e-6
+
+
+def test_the_reservation_horizon_covers_the_orders_whole_life() -> None:
+    from bt.engine.loop import _Charging  # pyright: ignore[reportPrivateUsage]
+
+    # 0.1% now, 5% from 15 days after the first step; daily bars
+    rows = (
+        row("brokerage", rate=0.001, effective_to=date(2025, 6, 16)),
+        row("brokerage", rate=0.05, effective_from=date(2025, 6, 17)),
+    )
+    m = model(*rows)
+
+    def bound(ttl: int | None) -> float:
+        c = _Charging(m, {"AAAUSDT": SPOT}, Portfolio(1.0, [SPOT]), EventLog(), ttl)
+        c.start_step(d(0))  # 06-02
+        c.start_step(d(1))  # 06-03: daily bars; the order is decided today (06-03)
+        return c.bound("AAAUSDT", Side.BUY, 1000.0)
+
+    # ttl 3: horizon max(10d, 3 + 1 days) = 10 days reaches 06-13: the 06-17 row is not in it
+    assert bound(3) == pytest.approx(1.0, abs=1e-9)
+    assert bound(None) == pytest.approx(1.0, abs=1e-9)
+    # ttl 20: horizon 21 days reaches 06-24: the order could fill on 06-17 at 5%
+    assert bound(20) == pytest.approx(50.0, abs=1e-9)
+
+
+class _CashCanary(ScriptedStrategy):
+    """Records the cash the strategy sees at each bar."""
+
+    def __init__(
+        self, instruments: Sequence[Instrument], script: Mapping[datetime, Sequence[Order]]
+    ) -> None:
+        super().__init__(ScriptedStrategy.Params(), instruments, script)
+        self.seen: dict[datetime, float] = {}
+
+    def on_bar(self, ctx: Context) -> Intent:
+        self.seen[ctx.now] = ctx.cash
+        return super().on_bar(ctx)
+
+
+def _liquidation_run(flat: float) -> tuple[EngineResult, _CashCanary]:
+    m = model(row("flat", applies_to=["perp"], on="per_order", amount=flat))
+    bs = [
+        Bar("AAAUSDT-PERP", d(0), 100.0, 101.0, 99.0, 100.0, 1.0, 100.0),
+        Bar("AAAUSDT-PERP", d(1), 100.0, 101.0, 99.0, 100.0, 1.0, 100.0),
+        Bar("AAAUSDT-PERP", d(2), 100.0, 100.0, 50.0, 60.0, 1.0, 100.0),  # crashes through
+        Bar("AAAUSDT-PERP", d(3), 60.0, 61.0, 59.0, 60.0, 1.0, 100.0),
+    ]
+    strat = _CashCanary([PERP], {d(0): [Order("p1", "AAAUSDT-PERP", Side.BUY, 2.0)]})
+    # one of two filled at d1, so the order is open until the liquidation cancels it at d2
+    broker = PartialBroker([PERP], m, {d(1): [("p1", 1.0, 100.0)]})
+    res = run_engine(
+        strat, MemoryFeed([PERP], bs), broker, Portfolio(1000.0, [PERP], margin_leverage=5.0),
+        EventLog(), EngineConfig(close_at_end=False), charges=m,
+    )  # fmt: skip
+    return res, strat
+
+
+def test_orders_cancelled_by_a_liquidation_are_charged_before_the_strategy_sees_the_step() -> None:
+    res, with_charge = _liquidation_run(7.0)
+    plain, without = _liquidation_run(0.0)
+    assert res.liquidated
+    assert [(c.ts, c.stage) for c in res.charges if c.name == "flat"] == [(d(2), "order")]
+    # the strategy at d2 already sees the 7 gone
+    assert without.seen[d(2)] - with_charge.seen[d(2)] == pytest.approx(7.0, abs=1e-9)
+    assert plain.equity[-1].cash - res.equity[-1].cash == pytest.approx(7.0, abs=1e-9)
+
+
+def test_overdraft_message_reads_wallet_cash_not_available_cash_in_a_mixed_run() -> None:
+    # perp wallet 100 with all of it posted as margin: available cash is 0; the 3 day-end charge
+    # leaves available -3 but the wallet at 97, so nothing is overdrawn
+    m = model(
+        row("dp", applies_to=["perp"], on="per_security_sold_per_day", side="sell", amount=3.0)
+    )
+    broker = PartialBroker([SPOT, PERP], m, {d(1): [("p1", 2.0, 250.0)]})
+    pf = MixedPortfolio(1000.0, 100.0, [SPOT], [PERP], margin_leverage=5.0)
+    feed = MemoryFeed([SPOT, PERP], bars("AAAUSDT", 3) + bars("AAAUSDT-PERP", 3, 250.0))
+    script = {d(0): [Order("p1", "AAAUSDT-PERP", Side.SELL, 2.0)]}
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT, PERP], script),
+        feed, broker, pf, EventLog(), EngineConfig(close_at_end=False), charges=m,
+    )  # fmt: skip
+    assert [c.amount for c in res.charges if c.name == "dp"] == [3.0]
+    assert res.books_end is not None
+    assert res.books_end.perp_wallet == pytest.approx(97.0, abs=1e-9)
+    assert pf.book_cash("perp") == pytest.approx(-3.0, abs=1e-9)  # available cash is negative
+    assert [x for x in res.messages if x.message == "charge_overdraft"] == []
+
+
+def _wiring_run(broker_charges: ChargeModel | None, engine_charges: ChargeModel | None) -> None:
+    log = EventLog()
+    pf = Portfolio(1000.0, [SPOT])
+    broker = BrokerSim([SPOT], VenueFees(), FixedBps(0), pf.view(), log, charges=broker_charges)
+    run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], {}),
+        MemoryFeed([SPOT], bars("AAAUSDT", 2)),
+        broker,
+        pf,
+        log,
+        EngineConfig(close_at_end=False),
+        charges=engine_charges,
+    )
+
+
+def test_the_broker_and_the_engine_must_hold_the_same_model_object() -> None:
+    m = model(row("flat", on="per_order", amount=1.0))
+    other = model(row("flat", on="per_order", amount=1.0))  # equal rows, a different object
+    _wiring_run(m, m)  # fine
+    _wiring_run(None, None)  # a venue run is fine
+    for broker_side, engine_side in ((None, m), (m, None), (m, other)):
+        with pytest.raises(EngineError, match="same ChargeModel"):
+            _wiring_run(broker_side, engine_side)
