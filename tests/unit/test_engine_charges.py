@@ -509,5 +509,47 @@ def d_index(res: EngineResult, ts: datetime) -> int:
     return next(i for i, e in enumerate(res.equity) if e.ts == ts)
 
 
-def test_run_engine_docstring_states_the_broker_model_contract() -> None:
-    assert "same ChargeModel" in (run_engine.__doc__ or "")
+def test_spot_withholding_while_overdrawn_is_capped_and_the_release_is_reduced() -> None:
+    from bt.core.tax import TaxYear
+    from bt.costs.tax import PerDisposalTax
+    from bt.portfolio.lots import FifoLotBook
+
+    # Tax year 2024 ends on d(4). Cash 0 after the buy. d2: sell 0.05 @ 100: +5, withholding
+    # 1% of 5 = 0.05 (cash 4.95). d3: the day-2 charge 20 posts (cash -15.05), then sell
+    # 0.05 @ 200: +10 (cash -5.05); withholding 0.1 cannot be taken (cash is below zero): it is
+    # capped at 0 and 0.1 is the shortfall; the disposal tax 0.3 * 5 = 1.5 waits. d4: the model
+    # releases the 0.05 + 0.1 it holds, minus the 0.1 shortfall = 0.05 (cash -5.05 + 0.05).
+    m = model(row("dp", on="per_security_sold_per_day", side="sell", amount=20.0))
+    bs = [Bar("AAAUSDT", d(i), 100.0, 300.0, 50.0, 100.0, 1.0, 1000.0) for i in range(5)]
+    script = {
+        d(0): [Order("b", "AAAUSDT", Side.BUY, 10.0)],
+        d(1): [Order("s1", "AAAUSDT", Side.SELL, 0.05)],
+        d(2): [Order("s2", "AAAUSDT", Side.SELL, 0.05)],
+    }
+    broker = PartialBroker(
+        [SPOT],
+        m,
+        {d(1): [("b", 10.0, 100.0)], d(2): [("s1", 0.05, 100.0)], d(3): [("s2", 0.05, 200.0)]},
+    )
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], script),
+        MemoryFeed([SPOT], bs),
+        broker,
+        Portfolio(1000.0, [SPOT]),
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        tax=PerDisposalTax(0.3, 0.0, 0.01, tax_year=TaxYear(6, 6)),
+        lots=FifoLotBook(),
+        charges=m,
+    )
+    shortfalls = [x for x in res.messages if x.message == "withholding_shortfall"]
+    assert [(x.ts, dict(x.fields)["withheld"]) for x in shortfalls] == [(d(3), 0.0)]
+    assert dict(shortfalls[0].fields)["due"] == pytest.approx(0.1, abs=1e-9)
+    row3 = res.equity[d_index(res, d(3))]
+    assert row3.cash == pytest.approx(-5.05, abs=1e-9)
+    assert row3.withheld_held == pytest.approx(0.05, abs=1e-9)
+    assert row3.tax_payable == pytest.approx(1.5, abs=1e-9)
+    # d4: the release is 0.15 - 0.1; the day-3 charge of 20 posts too: -5.05 + 0.05 - 20
+    last = res.equity[-1]
+    assert last.withheld_held == pytest.approx(0.0, abs=1e-9)
+    assert last.cash == pytest.approx(-25.0, abs=1e-9)

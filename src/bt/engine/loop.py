@@ -520,7 +520,9 @@ class _Taxing:
     model: TaxModel
     lots: LotBook
     insts: Mapping[str, Instrument]
-    # perp withholding not withheld for lack of cash, per (tax year, symbol); never released
+    # a charges run: charge lines can overdraw a spot book, so its withholding is capped too
+    charged: bool = False
+    # withholding not withheld for lack of cash, per (tax year, symbol), subtracted from the release
     shortfall: dict[tuple[int | None, str], float] = field(
         default_factory=dict[tuple[int | None, str], float]
     )
@@ -542,21 +544,31 @@ def _perp_cash(portfolio: _Account) -> float:
     return portfolio.available_cash
 
 
+def _spot_cash(portfolio: _Account) -> float:
+    """Available cash of the spot book (the whole account in a pure spot run)."""
+    if isinstance(portfolio, MixedPortfolio):
+        return portfolio.book_cash("spot")
+    return portfolio.available_cash
+
+
 def _fit(event: TaxEvent, taxing: _Taxing, portfolio: _Account, log: EventLog) -> TaxEvent | None:
-    """Perp withholding is capped at the wallet cash there is (so it can never make cash negative);
-    the shortfall is logged and later subtracted from that (fy, symbol)'s release. Everything
-    else passes through."""
+    """Perp withholding (and spot withholding in a charges run, where a charge may have overdrawn
+    the book) is capped at the book's cash (so it can never make cash more negative); the
+    shortfall is logged and later subtracted from that (fy, symbol)'s release. Everything else
+    passes through. Venue spot runs are untouched: their reservation guarantees the cash."""
     inst = taxing.insts.get(event.symbol)  # e.g. a model-level symbol like "PERP"
     perp = inst is not None and inst.kind == InstrumentKind.PERP
+    capped = perp or (taxing.charged and inst is not None)
     key = (event.tax_year, event.symbol)
-    if event.kind == "withheld" and perp:
-        paid = min(event.tax, max(_perp_cash(portfolio), 0.0))
+    if event.kind == "withheld" and capped:
+        cash = _perp_cash(portfolio) if perp else _spot_cash(portfolio)
+        paid = min(event.tax, max(cash, 0.0))
         if paid < event.tax:
             taxing.shortfall[key] = taxing.shortfall.get(key, 0.0) + event.tax - paid
             fields = (("due", event.tax), ("symbol", event.symbol), ("withheld", paid))
             log.record_message(LogRecord(event.ts, "withholding_shortfall", fields))
             return replace(event, tax=paid)
-    elif event.kind == "withholding_released" and perp:
+    elif event.kind == "withholding_released" and capped:
         missed = min(taxing.shortfall.get(key, 0.0), -event.tax)
         if missed > 0.0:
             taxing.shortfall[key] -= missed
@@ -994,7 +1006,11 @@ def run_engine(
     has_perp = perp or mixed
     inst_by_sym = {i.symbol: i for i in instruments}
     signal_insts = tuple(feed.signal_instruments()) if isinstance(feed, SignalSource) else ()
-    taxing = None if tax is None or lots is None else _Taxing(tax, lots, inst_by_sym)
+    taxing = (
+        None
+        if tax is None or lots is None
+        else _Taxing(tax, lots, inst_by_sym, charged=charges is not None)
+    )
     charging = None if charges is None else _Charging(charges, inst_by_sym, portfolio, log)
     fee_rate = None if charging is None else charging.fee_rate
     withholding = None if taxing is None else taxing.withholding
