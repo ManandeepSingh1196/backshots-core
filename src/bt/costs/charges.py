@@ -367,6 +367,8 @@ class ChargeSchedule:
         bound: a true-up after an opposite-side fill the same day can exceed it, and the cash
         check at that later fill rejects the fill if it cannot pay.
         """
+        if not (math.isfinite(notional) and notional >= 0):
+            raise InvariantError(f"reserve: notional must be finite and >= 0, got {notional}")
         rows = [r for r in self.in_force(day) if _hit(r, kind, side)]
         per_name: dict[str, float] = {}
         biggest: dict[str, float] = {}
@@ -616,14 +618,15 @@ class ChargeQuote:
     """What one fill makes due. Invariants: `lines` are the deltas against what the ledger has
     already posted (amounts may be negative); `fee` is the sum of the lines at stage `fill` and
     the `min`/`max` clamp lines (stage `day` with an order id), floored at 0; `charges` is all
-    other due lines, so `fee + charges == sum(line.amounts)` and `charges` may be negative. A
-    quote is valid only for the next `commit` of the ledger that made it."""
+    other due lines, so `charges == sum(line.amount for line in lines) - fee` and `charges` may
+    be negative. A quote is valid only for the next `commit` of the ledger that made it (a
+    quote of another ledger, or an earlier one, is refused)."""
 
     fill: FillContext
     lines: tuple[ChargeLine, ...]
     fee: float
     charges: float
-    _version: int = field(default=-1, repr=False, compare=False, kw_only=True)
+    _token: object = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 class ChargeLedger:
@@ -643,7 +646,7 @@ class ChargeLedger:
         self._posted: dict[_Key, float] = {}
         self._orders: set[str] = set()
         self._lines: list[ChargeLine] = []
-        self._version = 0
+        self._token: object = object()
 
     def _total(self, day: date, fills: Sequence[FillContext]) -> dict[_Key, ChargeLine]:
         """The model's stateless lines for these fills (one symbol, one day), summed per key."""
@@ -678,15 +681,15 @@ class ChargeLedger:
                 continue
             name, origin, stage, symbol, order_id, day = k
             due.append(ChargeLine(name, amount, origin, stage, symbol, order_id, day))
-        fee = sum(ln.amount for ln in due if _is_fee(ln))
-        total = sum(ln.amount for ln in due)
+        fee = sum((ln.amount for ln in due if _is_fee(ln)), 0.0)
+        total = sum((ln.amount for ln in due), 0.0)
         fee = max(fee, 0.0)
-        return ChargeQuote(f, tuple(due), fee, total - fee, _version=self._version)
+        return ChargeQuote(f, tuple(due), fee, total - fee, _token=self._token)
 
     def commit(self, q: ChargeQuote) -> None:
         """Record `q.fill` and post `q.lines`, after the fill was accepted. `InvariantError` if
         the ledger changed since `q` was quoted."""
-        if q._version != self._version:  # pyright: ignore[reportPrivateUsage]
+        if q._token is not self._token:  # pyright: ignore[reportPrivateUsage]
             raise InvariantError(f"stale charge quote for order {q.fill.order_id}")
         if self._day is None or q.fill.day > self._day:
             self._day, self._fills, self._posted = q.fill.day, {}, {}
@@ -695,7 +698,7 @@ class ChargeLedger:
         for ln in q.lines:
             self._posted[_key(ln)] = self._posted.get(_key(ln), 0.0) + ln.amount
         self._lines.extend(q.lines)
-        self._version += 1
+        self._token = object()  # every earlier quote is now stale
 
     def lines(self) -> tuple[ChargeLine, ...]:
         """Every committed line, in commit order."""
