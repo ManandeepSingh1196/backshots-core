@@ -13,6 +13,7 @@ from bt.core.types import Bar, Instrument, InstrumentKind, Order, Side
 from bt.costs.charges import ChargeModel, ChargeSchedule, parse_charge_rows
 from bt.engine.loop import ChargeRecord, EngineConfig, run_engine
 from bt.portfolio.portfolio import Portfolio
+from bt.runs.config import CostsSection, RunConfig
 from bt.runs.frames import CHARGES_SCHEMA, charges_frame
 from bt.runs.reader import read_run
 from bt.runs.writer import RunArtifacts, write_run
@@ -138,3 +139,44 @@ def test_a_credit_while_overdrawn_is_not_an_overdraft_message() -> None:
     )
     assert res.equity[-1].cash == pytest.approx(-31.0, abs=1e-9)
     assert len([x for x in res.messages if x.message == "charge_overdraft"]) == 1
+
+
+def _charges_config() -> RunConfig:
+    cfg = make_artifacts(run_golden()).config
+    row = {
+        "name": "flat",
+        "applies_to": ["spot"],
+        "side": "both",
+        "on": "per_order",
+        "amount": 1.0,
+        "effective_from": date(2020, 1, 1),
+    }
+    costs = CostsSection.model_validate({"fees": "charges", "charges": [row]})
+    return cfg.model_copy(update={"costs": costs})
+
+
+def test_a_charges_run_must_have_a_charges_file_even_when_empty(tmp_path: Path) -> None:
+    result = run_golden()
+    base = replace(make_artifacts(result), config=_charges_config())
+    with pytest.raises(RunError, match="needs a charges frame"):
+        write_run(tmp_path, RID, base)
+    assert not any(tmp_path.iterdir())
+    empty = replace(base, charges=charges_frame(result))  # no lines, still written
+    run_dir = write_run(tmp_path, RID, empty)
+    assert (run_dir / "charges.parquet").is_file()
+    got = read_run(run_dir).charges
+    assert got is not None
+    assert got.height == 0
+    # a charges run whose file went missing is refused by the reader
+    (run_dir / "charges.parquet").unlink()
+    with pytest.raises(RunError, match=r"missing charges\.parquet"):
+        read_run(run_dir)
+
+
+def test_a_charges_run_that_traded_nothing_still_reports_the_intraday_adjustment() -> None:
+    from bt.analytics.metrics import compute_metrics
+
+    result = run_golden()  # a venue result, as far as its (empty) charges go
+    m = compute_metrics(result, "1d", 1000.0, 1.0, charges=True)
+    assert m["intraday_adjustment_usdt"] == pytest.approx(0.0, abs=1e-12)
+    assert "intraday_adjustment_usdt" not in compute_metrics(result, "1d", 1000.0, 1.0)

@@ -146,6 +146,8 @@ def write_run(runs_dir: Path, run_id: str, artifacts: RunArtifacts) -> Path:
     _check_schema("messages", artifacts.messages, MESSAGES_SCHEMA)
     if artifacts.charges is not None:
         _check_schema("charges", artifacts.charges, CHARGES_SCHEMA)
+    elif artifacts.config.costs.fees == "charges":
+        raise RunError("a charges run (costs.fees = 'charges') needs a charges frame, even empty")
     final = runs_dir / run_id
     tmp = runs_dir / f".{run_id}.tmp"
     try:

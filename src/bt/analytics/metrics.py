@@ -454,8 +454,12 @@ def compute_metrics(
     pre_tax: EngineResult | None = None,
     ramp: RampFractions = RampFractions(0.0, 0.0),  # noqa: B008
     calendar: Calendar = ALWAYS_OPEN,
+    charges: bool = False,
 ) -> dict[str, float]:
-    """Return every metric as a flat dict of floats (NaN when undefined)."""
+    """Return every metric as a flat dict of floats (NaN when undefined).
+
+    `charges` is True for a charges run (`costs.fees = "charges"`): it adds the charge metrics,
+    `intraday_adjustment_usdt` included even when the run traded nothing."""
     snaps = result.equity
     ts = [s.ts for s in snaps]
     after = [s.equity + s.withheld_held - s.tax_payable for s in snaps]
@@ -495,7 +499,7 @@ def compute_metrics(
     m["cost_total_frac"] = float(total / initial_equity)
 
     _add_tax_and_ramp(m, result, ramp)
-    if result.charges:  # a charges run; venue runs keep exactly their old keys
+    if charges:  # a charges run; venue runs keep exactly their old keys
         m.update(_charge_metrics(result))
 
     notional = math.fsum(f.qty * f.price for f in result.fills)

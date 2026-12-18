@@ -133,6 +133,8 @@ def read_run(run_dir: Path) -> RunData:
         config = RunConfig.model_validate(_upgraded(tomllib.loads(_text(run_dir, "config.toml"))))
     except (tomllib.TOMLDecodeError, ValueError, BtError) as exc:
         raise RunError(f"cannot parse config.toml in {run_dir}: {exc}") from exc
+    if config.costs.fees == "charges" and not (run_dir / "charges.parquet").is_file():
+        raise RunError(f"run {run_dir} is a charges run but is missing charges.parquet")
     return RunData(
         run_dir=run_dir,
         config=config,

@@ -513,6 +513,7 @@ def run_backtest(
         pre_tax=pre_tax,
         ramp=_ramp_fractions(cfg),
         calendar=cal,
+        charges=charges is not None,
     )
     metrics.update(_fy_metrics(result, parts))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
