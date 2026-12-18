@@ -469,5 +469,45 @@ def test_spot_tax_after_a_charge_overdraft_defers_instead_of_aborting_the_run() 
     assert any(x.message == "charge_overdraft" for x in res.messages)
 
 
+def test_spot_tax_larger_than_the_cash_after_a_sale_defers_when_cash_was_overdrawn() -> None:
+    from bt.costs.tax import PerDisposalTax
+    from bt.portfolio.lots import FifoLotBook
+
+    # cash 0 after the buy; d2 sells 0.05 @ 100 (+5) and the flat 20 per security sold posts at
+    # the next step: cash -15. The next sale, 0.1 @ 200 (+20), brings cash to +5, and its tax,
+    # 0.6 * (200 - 100) * 0.1 = 6, is larger than that: it must wait, not raise.
+    m = model(row("dp", on="per_security_sold_per_day", side="sell", amount=20.0))
+    bs = [Bar("AAAUSDT", d(i), 100.0, 300.0, 50.0, 100.0, 1.0, 1000.0) for i in range(5)]
+    script = {
+        d(0): [Order("b", "AAAUSDT", Side.BUY, 10.0)],
+        d(1): [Order("s1", "AAAUSDT", Side.SELL, 0.05)],
+        d(2): [Order("s2", "AAAUSDT", Side.SELL, 0.1)],
+    }
+    broker = PartialBroker(
+        [SPOT],
+        m,
+        {d(1): [("b", 10.0, 100.0)], d(2): [("s1", 0.05, 100.0)], d(3): [("s2", 0.1, 200.0)]},
+    )
+    res = run_engine(
+        ScriptedStrategy(ScriptedStrategy.Params(), [SPOT], script),
+        MemoryFeed([SPOT], bs),
+        broker,
+        Portfolio(1000.0, [SPOT]),
+        EventLog(),
+        EngineConfig(close_at_end=False),
+        tax=PerDisposalTax(0.6),
+        lots=FifoLotBook(),
+        charges=m,
+    )
+    # the 5 of cash pays part of the 6; the other 1 waits
+    row3 = res.equity[d_index(res, d(3))]
+    assert row3.tax_payable == pytest.approx(1.0, abs=1e-9)
+    assert row3.cash == pytest.approx(0.0, abs=1e-9)
+
+
+def d_index(res: EngineResult, ts: datetime) -> int:
+    return next(i for i, e in enumerate(res.equity) if e.ts == ts)
+
+
 def test_run_engine_docstring_states_the_broker_model_contract() -> None:
     assert "same ChargeModel" in (run_engine.__doc__ or "")

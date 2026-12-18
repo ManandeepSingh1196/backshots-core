@@ -263,8 +263,8 @@ def test_mixed_routes_a_release_while_overdrawn() -> None:
     m.apply_charge("AAAUSDT", 1000.0, T)
     m.apply_tax(_ev("withholding_released", -1.0))
     assert m.book_cash("spot") == pytest.approx(0.0, abs=1e-9)
-    with pytest.raises(PortfolioError):
-        m.apply_tax(_ev("disposal", 0.5))
+    m.apply_tax(_ev("disposal", 0.5))  # a charged book defers what it cannot pay
+    assert m.tax_payable == pytest.approx(0.5, abs=1e-9)
 
 
 def _perp() -> Instrument:

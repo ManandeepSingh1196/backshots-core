@@ -115,6 +115,7 @@ class Portfolio:
         self._tax_paid = 0.0
         self._withheld_held = 0.0
         self._tax_payable = 0.0
+        self._charged = False  # apply_charge was called: cash may have gone negative
 
     @property
     def ts(self) -> datetime | None:
@@ -305,6 +306,7 @@ class Portfolio:
             )
         self._cash -= amount
         self._fees_paid += amount
+        self._charged = True
         self._last_event_ts = ts
         self._settle_payable()
 
@@ -329,10 +331,10 @@ class Portfolio:
             raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
         debit = tax
         owed = 0.0
-        # Perp tax beyond the available cash waits in tax_payable. A spot book gets the same only
-        # once a charge has overdrawn its cash (venue spot books never go below zero, and keep
-        # refusing tax they cannot pay).
-        capped = self._perp or self._cash < -_CASH_ABS_TOL
+        # Perp tax beyond the available cash waits in tax_payable. A spot book gets the same once
+        # apply_charge has been used on it (a charge can overdraw it, and a sale that lifts cash
+        # a little must not crash on its tax); venue spot books never call it and keep refusing.
+        capped = self._perp or self._charged
         if capped and tax > 0 and event.kind in ("disposal", "funding", "business_accrual"):
             debit = min(tax, max(self.available_cash, 0.0))
             owed = tax - debit
