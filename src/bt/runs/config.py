@@ -1060,6 +1060,24 @@ def _charge_schedule(  # pyright: ignore[reportUnusedFunction]  (used by engine.
     rows = [*kept, *own]
     if config.costs.fees == "charges" and not rows and pack_rows_known:
         raise ConfigError("costs.fees = 'charges' but there are no charge rows (pack or config)")
+    if not pack_rows_known:
+        # The pack's rows are unknown (a saved config names its pack by id only): check the rows
+        # we have, and let `of` names that no known row answers stand for the pack's rows.
+        # `_charge_model` checks the full schedule once the pack is supplied.
+        missing = sorted({n for r in rows for n in r.of} - {r.name for r in rows})
+        rows += [
+            ChargeRow(
+                index=0,
+                name=n,
+                applies_to=("*",),
+                side="both",
+                on="per_order",
+                effective_from=date.min,
+                origin="config",
+                amount=0.0,
+            )
+            for n in missing
+        ]
     return ChargeSchedule([replace(r, index=i) for i, r in enumerate(rows)])
 
 

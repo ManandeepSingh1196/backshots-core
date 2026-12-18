@@ -162,3 +162,28 @@ def test_rows_are_read_only_and_picklable(tmp_path: Path) -> None:
     assert again == cfg
     assert again.costs.charges[0]["amount"] == pytest.approx(2.5, abs=1e-12)
     assert cfg.model_dump(mode="json")["costs"]["charges"][0]["applies_to"] == ["spot"]
+
+
+_TAX_ON_PACK = (
+    '[[costs.charges]]\nname = "stamp"\napplies_to = ["spot"]\nside = "both"\non = "charges"\n'
+    'of = ["brokerage"]\nrate = 0.01\neffective_from = 2020-01-01\n'
+)
+
+
+def test_saved_config_with_rows_that_tax_a_pack_row_reloads(tmp_path: Path) -> None:
+    pack = _pack(tmp_path)
+    f = tmp_path / "c.toml"
+    f.write_text(f'[costs]\nfees = "charges"\n[market]\npack = "{pack}"\n' + _TAX_ON_PACK)
+    cfg = load_config(f, BASE)  # `of = brokerage` is answered by the pack
+    saved = tmp_path / "saved.toml"
+    saved.write_text(config_to_toml(cfg))
+    again = load_config(saved)  # the pack's rows are unknown now: not an unknown name
+    assert again.costs.charges == cfg.costs.charges
+    # with the pack supplied the full schedule resolves it
+    rows = _charge_schedule(again, load_pack(str(pack)).charges).rows
+    assert "stamp" in {r.name for r in rows}
+
+
+def test_rows_with_an_unknown_name_and_no_pack_are_still_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not a row"):
+        _cfg(tmp_path, '[costs]\nfees = "charges"\n' + FLAT + _TAX_ON_PACK)

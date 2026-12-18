@@ -333,7 +333,9 @@ class Portfolio:
             debit = min(tax, max(self.available_cash, 0.0))
             owed = tax - debit
         new_cash = self._cash - debit
-        if new_cash < -_CASH_ABS_TOL:
+        # A charge can leave cash negative; a release or a credit that does not lower it further
+        # is still fine, any further unaffordable debit is refused.
+        if debit > 0 and new_cash < -_CASH_ABS_TOL:
             raise PortfolioError(f"apply_tax: would leave cash {new_cash!r}")
         # All checks passed: mutate.
         self._cash = new_cash

@@ -218,3 +218,59 @@ def test_spot_tax_beyond_cash_still_raises() -> None:
     with pytest.raises(PortfolioError, match="would leave cash"):
         p.apply_tax(_ev("disposal", 2000.0))
     assert p.tax_payable == 0.0
+
+
+def _overdrawn() -> Portfolio:
+    """Cash 1000, 1 withheld, then a 1000 charge: cash -1 (withheld 1 is not in cash)."""
+    p = _p()
+    p.apply_tax(_ev("withheld", 1.0))  # cash 999, withheld 1
+    p.apply_charge("AAAUSDT", 1000.0, T)  # cash -1
+    assert p.cash == pytest.approx(-1.0, abs=1e-9)
+    return p
+
+
+def test_release_and_credits_are_allowed_while_a_charge_has_overdrawn_cash() -> None:
+    p = _overdrawn()
+    p.apply_tax(_ev("withholding_released", -1.0))  # raises cash to 0
+    assert p.cash == pytest.approx(0.0, abs=1e-9)
+    assert p.withheld_held == pytest.approx(0.0, abs=1e-9)
+    q = _overdrawn()
+    q.apply_tax(_ev("disposal", 0.0))  # a zero event changes nothing, and is allowed
+    assert q.cash == pytest.approx(-1.0, abs=1e-9)
+
+
+def test_a_further_debit_while_overdrawn_is_still_refused() -> None:
+    p = _overdrawn()
+    with pytest.raises(PortfolioError, match="would leave cash"):
+        p.apply_tax(_ev("disposal", 0.5))
+    with pytest.raises(PortfolioError, match="would leave cash"):
+        p.apply_tax(_ev("withheld", 0.5))
+    assert p.cash == pytest.approx(-1.0, abs=1e-9)
+    assert p.withheld_held == pytest.approx(1.0, abs=1e-9)
+
+
+def test_mixed_routes_a_release_while_overdrawn() -> None:
+    from bt.portfolio.mixed import MixedPortfolio
+
+    m = MixedPortfolio(1000.0, 500.0, [_inst()], [_perp()], margin_leverage=5.0)
+    m.apply_tax(_ev("withheld", 1.0))
+    m.apply_charge("AAAUSDT", 1000.0, T)
+    m.apply_tax(_ev("withholding_released", -1.0))
+    assert m.book_cash("spot") == pytest.approx(0.0, abs=1e-9)
+    with pytest.raises(PortfolioError):
+        m.apply_tax(_ev("disposal", 0.5))
+
+
+def _perp() -> Instrument:
+    return Instrument(
+        "AAAUSDT-PERP", "AAAUSDT", InstrumentKind.PERP, "AAA", "USDT",
+        0.0, 0.001, 0.0, 0.01, 0.0, 0.0, 20.0, 0.025,
+    )  # fmt: skip
+
+
+def test_capped_perp_tax_while_overdrawn_waits_in_tax_payable() -> None:
+    p = Portfolio(100.0, [_perp()], margin_leverage=5.0)
+    p.apply_charge("AAAUSDT-PERP", 150.0, T)  # wallet -50
+    p.apply_tax(TaxEvent(T, "AAAUSDT-PERP", "disposal", 1.0, 3.0, 2024))
+    assert p.cash == pytest.approx(-50.0, abs=1e-9)  # nothing more could be debited
+    assert p.tax_payable == pytest.approx(3.0, abs=1e-9)  # it waits
