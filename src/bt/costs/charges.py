@@ -9,7 +9,7 @@ given, and a fill is charged at the non-intraday rate until the day ends (see `o
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Final, Literal, cast
 
@@ -18,9 +18,11 @@ from bt.core.errors import ConfigError, InvariantError
 from bt.core.types import InstrumentKind, Side
 
 __all__ = [
+    "ChargeLedger",
     "ChargeLine",
     "ChargeModel",
     "ChargeOrigin",
+    "ChargeQuote",
     "ChargeRow",
     "ChargeSchedule",
     "FillContext",
@@ -354,6 +356,39 @@ class ChargeSchedule:
             if r.effective_from <= day and (r.effective_to is None or day <= r.effective_to)
         )
 
+    def reserve(self, day: date, kind: InstrumentKind, side: Side, notional: float) -> float:
+        """A sizing estimate of the charges of a fresh order of this notional with no other fill
+        of its symbol that day: per name, the largest `clamp(rate * notional, min, max)` over the
+        name's `notional` rows in force (any, true or false), plus its `per_order` amounts, plus
+        its `per_security_sold_per_day` amounts (sells only), each name times
+        `1 + the rates of the charges rows in force that name it and hit this kind and side`.
+
+        At least the `fee + charges` that `ChargeLedger.quote` gives that first fill. Not a safety
+        bound: a true-up after an opposite-side fill the same day can exceed it, and the cash
+        check at that later fill rejects the fill if it cannot pay.
+        """
+        if not (math.isfinite(notional) and notional >= 0):
+            raise InvariantError(f"reserve: notional must be finite and >= 0, got {notional}")
+        rows = [r for r in self.in_force(day) if _hit(r, kind, side)]
+        per_name: dict[str, float] = {}
+        biggest: dict[str, float] = {}
+        for r in rows:
+            if r.on == "notional" and r.rate is not None:
+                amt = _clamp(r.rate * notional, r.min, r.max)
+                biggest[r.name] = max(biggest.get(r.name, amt), amt)
+            elif r.on == "per_order" and r.amount is not None:
+                per_name[r.name] = per_name.get(r.name, 0.0) + r.amount
+            elif r.on == "per_security_sold_per_day" and r.amount is not None:
+                if side is Side.SELL:
+                    per_name[r.name] = per_name.get(r.name, 0.0) + r.amount
+        for name, amt in biggest.items():
+            per_name[name] = per_name.get(name, 0.0) + amt
+        tax_rate = {
+            name: sum(r.rate or 0.0 for r in rows if r.on == "charges" and name in r.of)
+            for name in per_name
+        }
+        return sum(amt * (1.0 + tax_rate[name]) for name, amt in per_name.items())
+
 
 # --- model -----------------------------------------------------------------------------------
 
@@ -562,3 +597,115 @@ class ChargeModel:
                         line = ChargeLine(name, amount, origin, "intraday", symbol, None, day)
                         bases.append(_Base(line, kind, side))
         return [b.line for b in bases] + _on_charges(rows, bases)
+
+
+# --- ledger ----------------------------------------------------------------------------------
+
+_Key = tuple[str, ChargeOrigin, Stage, str, str | None, date]
+
+
+def _key(ln: ChargeLine) -> _Key:
+    # the intraday lines of both sides share a key (ChargeLine has no side); they net, as in T115
+    return (ln.name, ln.origin, ln.stage, ln.symbol, ln.order_id, ln.day)
+
+
+def _is_fee(ln: ChargeLine) -> bool:
+    return ln.stage == "fill" or (ln.stage == "day" and ln.order_id is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class ChargeQuote:
+    """What one fill makes due. Invariants: `lines` are the deltas against what the ledger has
+    already posted (amounts may be negative); `fee` is the sum of the lines at stage `fill` and
+    the `min`/`max` clamp lines (stage `day` with an order id), floored at 0; `charges` is all
+    other due lines, so `charges == sum(line.amount for line in lines) - fee` and `charges` may
+    be negative. A quote is valid only for the next `commit` of the ledger that made it (a
+    quote of another ledger, or an earlier one, is refused)."""
+
+    fill: FillContext
+    lines: tuple[ChargeLine, ...]
+    fee: float
+    charges: float
+    _token: object = field(default=None, repr=False, compare=False, kw_only=True)
+
+
+class ChargeLedger:
+    """Prices every charge at the fill that makes it knowable, using `ChargeModel` for all maths.
+
+    Invariants: for each (name, origin, stage, symbol, order, day) the committed lines sum to the
+    model's stateless total over the committed fills, up to residues under 1e-9 that are carried
+    into the next quote rather than dropped. Fills are time-ordered by `day` and one fill per
+    order id (`per_order` is dated by that fill). `quote` changes nothing; `commit` is the only
+    mutation and accepts only the quote made against the current state. Not thread-safe.
+    """
+
+    def __init__(self, model: ChargeModel) -> None:
+        self._model = model
+        self._day: date | None = None
+        self._fills: dict[str, list[FillContext]] = {}
+        self._posted: dict[_Key, float] = {}
+        self._orders: set[str] = set()
+        self._lines: list[ChargeLine] = []
+        self._token: object = object()
+
+    def _total(self, day: date, fills: Sequence[FillContext]) -> dict[_Key, ChargeLine]:
+        """The model's stateless lines for these fills (one symbol, one day), summed per key."""
+        raw = [ln for f in fills for ln in self._model.on_fill(f)]
+        raw += self._model.on_day_end(day, fills)
+        raw += [ln for f in fills for ln in self._model.on_order_done(f.order_id, [f])]
+        out: dict[_Key, ChargeLine] = {}
+        for ln in raw:
+            k = _key(ln)
+            prev = out.get(k)
+            out[k] = ln if prev is None else replace(ln, amount=prev.amount + ln.amount)
+        return out
+
+    def quote(self, f: FillContext) -> ChargeQuote:
+        """The lines `f` makes due. Pure. `InvariantError` if `f.day` is before the ledger's day
+        or `f.order_id` already had a fill, or if a due amount, `fee` or `charges` is not finite."""
+        if self._day is not None and f.day < self._day:
+            raise InvariantError(f"fill of order {f.order_id} on {f.day} is before {self._day}")
+        # shortcut: per_order dated by the first fill; one fill per order. Revisit if a
+        # partial-fill broker lands.
+        if f.order_id in self._orders:
+            raise InvariantError(f"order {f.order_id} already had a fill")
+        same_day = f.day == self._day
+        fs = self._fills.get(f.symbol, []) if same_day else []
+        new = self._total(f.day, [*fs, f])
+        posted = self._posted if same_day else {}
+        due: list[ChargeLine] = []
+        for k in [*new, *(k for k in posted if k[3] == f.symbol and k not in new)]:
+            ln = new.get(k)
+            amount = (ln.amount if ln else 0.0) - posted.get(k, 0.0)
+            if abs(amount) < _ZERO:  # residue: stays unposted, so the next quote carries it
+                continue
+            name, origin, stage, symbol, order_id, day = k
+            due.append(ChargeLine(name, amount, origin, stage, symbol, order_id, day))
+        fee = sum((ln.amount for ln in due if _is_fee(ln)), 0.0)
+        total = sum((ln.amount for ln in due), 0.0)
+        fee = max(fee, 0.0)
+        if not all(math.isfinite(x) for x in (fee, total - fee, *(ln.amount for ln in due))):
+            raise InvariantError(f"charges of order {f.order_id} are not finite")
+        return ChargeQuote(f, tuple(due), fee, total - fee, _token=self._token)
+
+    def commit(self, q: ChargeQuote) -> None:
+        """Record `q.fill` and post `q.lines`, after the fill was accepted. `InvariantError` if
+        the ledger changed since `q` was quoted, or if `q`'s lines, fee or charges are not what
+        the ledger quotes for `q.fill` now (an altered quote)."""
+        if q._token is not self._token:  # pyright: ignore[reportPrivateUsage]
+            raise InvariantError(f"stale charge quote for order {q.fill.order_id}")
+        fresh = self.quote(q.fill)
+        if (fresh.lines, fresh.fee, fresh.charges) != (q.lines, q.fee, q.charges):
+            raise InvariantError(f"charge quote for order {q.fill.order_id} was altered")
+        if self._day is None or q.fill.day > self._day:
+            self._day, self._fills, self._posted = q.fill.day, {}, {}
+        self._fills.setdefault(q.fill.symbol, []).append(q.fill)
+        self._orders.add(q.fill.order_id)
+        for ln in q.lines:
+            self._posted[_key(ln)] = self._posted.get(_key(ln), 0.0) + ln.amount
+        self._lines.extend(q.lines)
+        self._token = object()  # every earlier quote is now stale
+
+    def lines(self) -> tuple[ChargeLine, ...]:
+        """Every committed line, in commit order."""
+        return tuple(self._lines)
