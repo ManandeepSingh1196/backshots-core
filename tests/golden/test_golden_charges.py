@@ -205,7 +205,7 @@ def test_cash_after_each_step_final_equity_and_fees(result: EngineResult) -> Non
 
 
 def test_charge_metrics(result: EngineResult) -> None:
-    cm = compute_metrics(result, "1h", 100_000.0, 1.0)
+    cm = compute_metrics(result, "1h", 100_000.0, 1.0, charges=True)
     # brokerage: fills 100+66+26.25+16.2 = 208.45; day -80-46-22.45 = -148.45; intraday -24.44
     assert cm["charges_by_name.brokerage"] == pytest.approx(35.56, abs=TOL)
     assert cm["charges_by_name.sales_tax"] == pytest.approx(6.4008, abs=TOL)

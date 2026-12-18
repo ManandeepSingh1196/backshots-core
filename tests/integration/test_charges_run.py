@@ -191,3 +191,54 @@ def test_a_pack_that_is_not_the_configs_pack_is_refused_before_any_data(tmp_path
             sources=sources,
             pack=wrong,
         )
+
+
+def test_fixed_prices_known_orders_and_hand_computed_amounts(tmp_path: Path) -> None:
+    """Golden-fixture bars (daily AAAUSDT 2024-01-01..05), BuyOnce 5 AAA, slippage 10 bps, one
+    pack row brokerage 0.0004 on notional. Hand-computed:
+      buy decided day 1, filled day 2 at open 102 * 1.001 = 102.102: notional 510.51,
+        brokerage 0.0004 * 510.51 = 0.204204
+      closed at the end (day 5) at close 114 * 0.999 = 113.886: notional 569.43,
+        brokerage 0.0004 * 569.43 = 0.227772
+      fees 0.431976; cash 1000 - 510.51 - 0.204204 + 569.43 - 0.227772 = 1058.488024
+    """
+    from datetime import UTC, datetime
+
+    from tests.support.buy_once import BuyOnce  # registers test_buy_once
+    from tests.support.make_golden_fixture import FIXTURE_DIR
+
+    assert BuyOnce is not None
+    pack = tmp_path / "pack"
+    shutil.copytree(FIXTURE, pack)
+    (pack / "pack.toml").write_text((pack / "pack.toml").read_text().replace("USD", "USDT"))
+    (pack / "charges.toml").write_text(
+        '[[charges]]\nname = "brokerage"\napplies_to = ["spot"]\nside = "both"\n'
+        'on = "notional"\nrate = 0.0004\neffective_from = 2020-01-01\nsource = "s"\n'
+    )
+    cfg_file = tmp_path / "run.toml"
+    cfg_file.write_text(
+        '[run]\nstrategy = "test_buy_once"\nstart = 2024-01-01\nend = 2024-01-05\n'
+        'initial_equity = 1000\n[universe]\nsymbols = ["BBBUSDT", "AAAUSDT"]\nkind = "spot"\n'
+        "[params]\nbuys = { AAAUSDT = 5.0 }\n"
+        '[costs]\nfees = "charges"\n[costs.slippage]\nmodel = "fixed_bps"\nbps = 10\n'
+        f'[market]\npack = "{pack}"\n'
+    )
+    cfg, sources, loaded = load_run_layers(cfg_file, ())
+    res = run_backtest(
+        cfg, data_dir=FIXTURE_DIR, runs_dir=tmp_path / "runs", sources=sources, pack=loaded
+    )
+    data = read_run(res.run_dir)
+    assert data.charges is not None
+    lines = list(data.charges.iter_rows(named=True))
+    assert [(r["ts"], r["stage"], r["name"], r["origin"]) for r in lines] == [
+        (datetime(2024, 1, 2, tzinfo=UTC), "fill", "brokerage", "pack"),
+        (datetime(2024, 1, 5, tzinfo=UTC), "fill", "brokerage", "pack"),
+    ]
+    assert [r["amount"] for r in lines] == pytest.approx([0.204204, 0.227772], abs=1e-9)
+    assert data.metrics["cost_fees_usdt"] == pytest.approx(0.431976, abs=1e-9)
+    assert data.metrics["charges_by_name.brokerage"] == pytest.approx(0.431976, abs=1e-9)
+    assert data.metrics["final_equity_usdt_after_tax"] == pytest.approx(1058.488024, abs=1e-9)
+    assert data.equity["cash"].to_list()[-1] == pytest.approx(1058.488024, abs=1e-9)
+    assert data.trades.filter(pl.col("event") == "fill")["fee"].to_list() == pytest.approx(
+        [0.204204, 0.227772], abs=1e-9
+    )
