@@ -1,0 +1,376 @@
+"""ChargeLedger and ChargeSchedule.reserve (ticket T117). Expected numbers are hand-computed."""
+
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from bt.core.errors import InvariantError
+from bt.core.types import InstrumentKind, Side
+from bt.costs.charges import (
+    ChargeLedger,
+    ChargeLine,
+    ChargeModel,
+    ChargeSchedule,
+    FillContext,
+    parse_charge_rows,
+)
+
+D = date(2025, 3, 3)
+D2 = D + timedelta(days=1)
+TOL = 1e-9
+SPOT = InstrumentKind.SPOT
+
+
+def row(name: str, /, **kw: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "name": name,
+        "applies_to": ["spot"],
+        "side": "both",
+        "on": "notional",
+        "effective_from": date(2020, 1, 1),
+        "source": "x",
+    }
+    return {**base, **kw}
+
+
+def schedule(*rows: dict[str, object]) -> ChargeSchedule:
+    return ChargeSchedule(parse_charge_rows(list(rows), "pack"))
+
+
+def ledger(*rows: dict[str, object]) -> ChargeLedger:
+    return ChargeLedger(ChargeModel(schedule(*rows)))
+
+
+def fill(
+    side: Side = Side.BUY,
+    qty: float = 10,
+    price: float = 100,
+    symbol: str = "AAA",
+    order_id: str = "o1",
+    day: date = D,
+) -> FillContext:
+    return FillContext(
+        order_id, symbol, SPOT, side, qty, price, datetime(2025, 3, 3, 5, tzinfo=UTC), day
+    )
+
+
+def take(led: ChargeLedger, f: FillContext) -> tuple[float, float]:
+    """Quote, commit, and return (fee, charges)."""
+    q = led.quote(f)
+    led.commit(q)
+    return q.fee, q.charges
+
+
+def test_min_up_front() -> None:
+    led = ledger(row("brokerage", rate=0.0003, min=20.0))
+    # 0.0003 * 1,000 = 0.3 at the fill, clamp +19.7 up to 20: fee 20 at the first fill
+    fee, charges = take(led, fill(qty=10, price=100))
+    assert fee == pytest.approx(20.0, abs=TOL)
+    assert charges == pytest.approx(0.0, abs=TOL)
+
+
+def test_max_per_order_matches_t115() -> None:
+    cap = row("brokerage", rate=0.0003, max=20.0)
+    led = ledger(cap)
+    # 0.0003 * 50,000 = 15 and 0.0003 * 30,000 = 9, both under the cap: each order alone
+    assert take(led, fill(qty=500, price=100, order_id="a"))[0] == pytest.approx(15.0, abs=TOL)
+    assert take(led, fill(qty=300, price=100, order_id="b"))[0] == pytest.approx(9.0, abs=TOL)
+    # one order of 100,000: fill line 30, clamp -10 -> fee 20 at the fill (never 30 then -10 later)
+    q = ledger(cap).quote(fill(qty=1000, price=100))
+    assert q.fee == pytest.approx(20.0, abs=TOL)
+    assert sorted(ln.amount for ln in q.lines) == [
+        pytest.approx(-10.0, abs=TOL),
+        pytest.approx(30.0, abs=TOL),
+    ]
+
+
+def test_per_order_plus_rate() -> None:
+    led = ledger(row("brokerage", rate=0.125), row("flat", on="per_order", amount=16.0))
+    q = led.quote(fill(qty=128, price=1))  # notional 128: 0.125 * 128 = 16 fee; flat 16
+    assert q.fee == pytest.approx(16.0, abs=TOL)
+    assert q.charges == pytest.approx(16.0, abs=TOL)
+    assert sum(ln.amount for ln in q.lines) == pytest.approx(32.0, abs=TOL)
+
+
+def _capped() -> ChargeLedger:
+    return ledger(
+        row("brokerage", rate=0.005, max=20.0, intraday=False),
+        row("brokerage", rate=0.0003, intraday=True),
+    )
+
+
+def test_true_up_at_the_sell() -> None:
+    """T115 `test_capped_delivery_with_uncapped_intraday_never_negative` (4b), per fill.
+
+    Both orders are 1000 @ 100 = 100,000. Delivery 0.005 * 100,000 = 500, capped to 20;
+    intraday 0.0003 * 100,000 = 30, no cap.
+    Buy: fill line 500, clamp -480 -> fee 20; no sell yet, so no true-up: charges 0.
+    Sell: fill 500, clamp -480 -> fee 20. The true-up now covers both sides (share 1 each):
+    (-20 + 30) + (-20 + 30) = 20, so charges 20 (the buy's 10 and the sell's 10).
+    Day total 20 + 20 + 20 = 60 = T115's 4b.
+    """
+    led = _capped()
+    fee, charges = take(led, fill(Side.BUY, 1000, 100, order_id="b"))
+    assert (fee, charges) == (pytest.approx(20.0, abs=TOL), pytest.approx(0.0, abs=TOL))
+    fee2, charges2 = take(led, fill(Side.SELL, 1000, 100, order_id="s"))
+    assert fee2 == pytest.approx(20.0, abs=TOL)
+    assert charges2 == pytest.approx(20.0, abs=TOL)
+    assert sum(ln.amount for ln in led.lines()) == pytest.approx(60.0, abs=TOL)
+
+
+def test_per_security_on_the_first_sell_only() -> None:
+    led = ledger(row("dp", on="per_security_sold_per_day", amount=13.5, side="sell"))
+    assert take(led, fill(Side.SELL, 1, 10, order_id="a")) == (0.0, pytest.approx(13.5, abs=TOL))
+    q = led.quote(fill(Side.SELL, 1, 10, order_id="b"))
+    assert (q.lines, q.fee, q.charges) == ((), 0.0, 0.0)
+    led.commit(q)
+    # a buy never pays it
+    assert led.quote(fill(Side.BUY, 1, 10, order_id="c")).lines == ()
+    # the next day it is due again
+    assert take(led, fill(Side.SELL, 1, 10, order_id="d", day=D2))[1] == pytest.approx(
+        13.5, abs=TOL
+    )
+
+
+def test_charges_row_on_brokerage_is_fee() -> None:
+    led = ledger(
+        row("brokerage", rate=0.001), row("gst", on="charges", of=["brokerage"], rate=0.18)
+    )
+    fee, charges = take(led, fill(qty=100, price=100))  # notional 10,000: 10 + 0.18 * 10
+    assert fee == pytest.approx(11.8, abs=TOL)
+    assert charges == pytest.approx(0.0, abs=TOL)
+
+
+def test_residue_is_carried_not_dropped() -> None:
+    """Intraday-only row, rate 0.001 on notional.
+    b1 buy 1000 @ 1, s1 sell 1000 @ 1: q = 1000, each side share 1, 0.001 * 1000 = 1 each.
+    s1 makes 2.0 due. b2 buys 5e-7 @ 1: buy side qty 1000.0000005, share 1000/1000.0000005, and
+    the side charge is share * (1 + 5e-10) = 1 up to float noise: nothing is due, no line.
+    s2 sells 500 @ 1: sell side qty 1500, q = 1000.0000005, buy share 1 (1.0 + 5e-10); sell share
+    q / 1500 on 1.0 + 0.5. The committed lines must end equal to T115's stateless total."""
+    sch = schedule(row("tt", rate=0.001, intraday=True))
+    led = ChargeLedger(ChargeModel(sch))
+    fills = [
+        fill(Side.BUY, 1000, 1, order_id="b1"),
+        fill(Side.SELL, 1000, 1, order_id="s1"),
+        fill(Side.BUY, 5e-7, 1, order_id="b2"),
+        fill(Side.SELL, 500, 1, order_id="s2"),
+    ]
+    due: list[float] = []
+    for f in fills:
+        q = led.quote(f)
+        led.commit(q)
+        due.append(q.charges)
+    assert due[0] == 0.0
+    assert due[1] == pytest.approx(2.0, abs=TOL)
+    assert abs(due[2]) < 1e-9  # a sub-1e-9 delta is not emitted ...
+    model = ChargeModel(sch)
+    total = [ln for f in fills for ln in model.on_fill(f)] + model.on_day_end(D, fills)
+    # ... yet the final committed sum is still exactly T115's total
+    assert sum(ln.amount for ln in led.lines()) == pytest.approx(
+        sum(ln.amount for ln in total), abs=1e-12 * len(fills)
+    )
+
+
+def test_residue_below_zero_is_skipped_and_unposted() -> None:
+    # fill-stage line of 1e-13 * 1,000 = 1e-10 is under 1e-9: no line, no fee
+    led = ledger(row("tiny", rate=1e-13))
+    q = led.quote(fill(qty=10, price=100))
+    assert (q.lines, q.fee, q.charges) == ((), 0.0, 0.0)
+    led.commit(q)
+    assert led.lines() == ()
+
+
+def test_invariants() -> None:
+    led = ledger(row("brokerage", rate=0.001))
+    take(led, fill(order_id="a"))
+    with pytest.raises(InvariantError):  # a second fill of order a
+        led.quote(fill(order_id="a"))
+    take(led, fill(order_id="c", day=D2))
+    with pytest.raises(InvariantError):  # earlier day
+        led.quote(fill(order_id="d", day=D))
+    q1 = led.quote(fill(order_id="e", day=D2))
+    q2 = led.quote(fill(order_id="f", day=D2))
+    assert q1 == led.quote(fill(order_id="e", day=D2))  # quote changes nothing
+    led.commit(q1)
+    with pytest.raises(InvariantError):  # q2 was quoted before q1 was committed
+        led.commit(q2)
+    with pytest.raises(InvariantError):  # committing q1 twice
+        led.commit(q1)
+    assert len(led.lines()) == 3
+
+
+def test_empty_ledger_has_no_lines() -> None:
+    assert ledger(row("brokerage", rate=0.001)).lines() == ()
+
+
+def test_day_rollover_ignores_earlier_fills() -> None:
+    led = ledger(row("tt", rate=0.01, intraday=True))
+    take(led, fill(Side.BUY, 1000, 100, order_id="b"))
+    # a sell the next day has no same-day buy to match: no true-up
+    q = led.quote(fill(Side.SELL, 1000, 100, order_id="s", day=D2))
+    assert q.lines == ()
+    led.commit(q)
+    # but a same-day sell does match: 0.01 * 100,000 on each side
+    led2 = ledger(row("tt", rate=0.01, intraday=True))
+    take(led2, fill(Side.BUY, 1000, 100, order_id="b"))
+    assert take(led2, fill(Side.SELL, 1000, 100, order_id="s"))[1] == pytest.approx(2000.0, abs=TOL)
+
+
+def test_dated_rows() -> None:
+    led = ledger(
+        row("brokerage", rate=0.0003, effective_to=D),
+        row("brokerage", rate=0.0005, effective_from=D2),
+    )
+    assert take(led, fill(order_id="a", day=D))[0] == pytest.approx(0.3, abs=TOL)  # 0.0003 * 1000
+    assert take(led, fill(order_id="b", day=D2))[0] == pytest.approx(0.5, abs=TOL)  # 0.0005 * 1000
+
+
+# --- reserve ---------------------------------------------------------------------------------
+
+
+def test_reserve_hand_numbers() -> None:
+    sch = schedule(
+        row("brokerage", rate=0.0003, min=20.0),
+        row("gst", on="charges", of=["brokerage", "flat"], rate=0.1),
+        row("flat", on="per_order", amount=5.0),
+        row("dp", on="per_security_sold_per_day", amount=13.5, side="sell"),
+    )
+    # buy: brokerage clamp(0.3, 20) = 20 and flat 5, each times 1.1 -> 27.5
+    assert sch.reserve(D, SPOT, Side.BUY, 1000) == pytest.approx(27.5, abs=TOL)
+    # sell adds dp 13.5 (not in gst's of): 27.5 + 13.5
+    assert sch.reserve(D, SPOT, Side.SELL, 1000) == pytest.approx(41.0, abs=TOL)
+
+
+def test_reserve_edges() -> None:
+    assert schedule().reserve(D, SPOT, Side.BUY, 1000) == 0.0
+    sch = schedule(row("b", rate=0.001), row("p", applies_to=["perp"], rate=0.5))
+    assert sch.reserve(D, SPOT, Side.BUY, 0.0) == 0.0
+    assert sch.reserve(D, SPOT, Side.BUY, 1000) == pytest.approx(1.0, abs=TOL)  # perp row ignored
+    # the larger of the any/true/false rows of one name, not their sum
+    two = schedule(row("b", rate=0.001, intraday=False), row("b", rate=0.002, intraday=True))
+    assert two.reserve(D, SPOT, Side.BUY, 1000) == pytest.approx(2.0, abs=TOL)
+    # not in force that day
+    old = schedule(row("b", rate=0.001, effective_to=D))
+    assert old.reserve(D2, SPOT, Side.BUY, 1000) == 0.0
+    assert old.reserve(D, SPOT, Side.BUY, 1000) == pytest.approx(1.0, abs=TOL)
+
+
+# --- properties ------------------------------------------------------------------------------
+
+_rate = st.floats(min_value=0.0, max_value=0.01, allow_nan=False)
+_amt = st.floats(min_value=0.0, max_value=50.0, allow_nan=False)
+_side = st.sampled_from(["both", "buy", "sell"])
+
+
+@st.composite
+def schedules(draw: st.DrawFn) -> ChargeSchedule:
+    rows: list[dict[str, object]] = []
+    plain: list[str] = []
+    for i in range(draw(st.integers(0, 3))):
+        name = f"n{i}"
+        plain.append(name)
+        lo = draw(st.one_of(st.none(), st.floats(0.0, 30.0)))
+        hi = None if lo is None else draw(st.one_of(st.none(), st.floats(lo, 60.0)))
+        extra: dict[str, object] = {k: v for k, v in (("min", lo), ("max", hi)) if v is not None}
+        side = draw(_side)
+        if draw(st.booleans()):
+            rows.append(row(name, rate=draw(_rate), side=side, **extra))
+        else:
+            hi2 = draw(st.one_of(st.none(), st.floats(0.0, 60.0)))
+            rows.append(row(name, rate=draw(_rate), side=side, intraday=False, **extra))
+            rows.append(
+                row(
+                    name,
+                    rate=draw(_rate),
+                    side=side,
+                    intraday=True,
+                    **({} if hi2 is None else {"max": hi2}),
+                )
+            )
+    if draw(st.booleans()):
+        plain.append("po")
+        rows.append(row("po", on="per_order", amount=draw(_amt), side=draw(_side)))
+    if draw(st.booleans()):
+        plain.append("ps")
+        rows.append(
+            row(
+                "ps",
+                on="per_security_sold_per_day",
+                amount=draw(_amt),
+                side=draw(st.sampled_from(["sell", "both"])),
+            )
+        )
+    if plain and draw(st.booleans()):
+        of = draw(st.lists(st.sampled_from(plain), min_size=1, max_size=len(plain), unique=True))
+        rows.append(
+            row("tax", on="charges", of=of, rate=draw(st.floats(0.0, 0.5)), side=draw(_side))
+        )
+    return schedule(*rows)
+
+
+_fills = st.lists(
+    st.tuples(
+        st.sampled_from(["AAA", "BBB"]),
+        st.sampled_from([Side.BUY, Side.SELL]),
+        st.floats(0.5, 2000.0),
+        st.floats(0.5, 500.0),
+    ),
+    max_size=8,
+)
+_PROP = settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+
+
+def _key(ln: ChargeLine) -> tuple[str, str, str]:
+    return (ln.name, ln.origin, ln.symbol)
+
+
+@_PROP
+@given(sch=schedules(), spec=_fills)
+def test_committed_lines_equal_t115_total(
+    sch: ChargeSchedule, spec: list[tuple[str, Side, float, float]]
+) -> None:
+    model = ChargeModel(sch)
+    led = ChargeLedger(model)
+    fills = [fill(s, q, p, sym, f"o{i}") for i, (sym, s, q, p) in enumerate(spec)]
+    for f in fills:
+        q = led.quote(f)
+        assert q.fee >= 0.0
+        raw_fee = sum(
+            ln.amount
+            for ln in q.lines
+            if ln.stage == "fill" or (ln.stage == "day" and ln.order_id is not None)
+        )
+        assert raw_fee >= -1e-9 * max(1.0, abs(q.fee + q.charges))  # the floor hides no real loss
+        assert q.fee + q.charges == pytest.approx(
+            sum(ln.amount for ln in q.lines), abs=1e-12 * max(1.0, abs(q.fee + q.charges))
+        )
+        led.commit(q)
+    want = [ln for f in fills for ln in model.on_fill(f)] + model.on_day_end(D, fills)
+    want += [ln for f in fills for ln in model.on_order_done(f.order_id, [f])]
+    got: dict[tuple[str, str, str], float] = {}
+    exp: dict[tuple[str, str, str], float] = {}
+    for ln in led.lines():
+        got[_key(ln)] = got.get(_key(ln), 0.0) + ln.amount
+    for ln in want:
+        exp[_key(ln)] = exp.get(_key(ln), 0.0) + ln.amount
+    scale = max(1.0, sum(abs(v) for v in exp.values()))
+    for k in got.keys() | exp.keys():
+        assert got.get(k, 0.0) == pytest.approx(exp.get(k, 0.0), abs=1e-9 * scale)
+
+
+@_PROP
+@given(
+    sch=schedules(),
+    side=st.sampled_from([Side.BUY, Side.SELL]),
+    qty=st.floats(0.5, 2000.0),
+    price=st.floats(0.5, 500.0),
+)
+def test_reserve_covers_the_first_fill(
+    sch: ChargeSchedule, side: Side, qty: float, price: float
+) -> None:
+    q = ChargeLedger(ChargeModel(sch)).quote(fill(side, qty, price))
+    cap = sch.reserve(D, SPOT, side, qty * price)
+    assert q.fee + q.charges <= cap + 1e-9 * max(1.0, cap)
