@@ -662,7 +662,7 @@ class ChargeLedger:
 
     def quote(self, f: FillContext) -> ChargeQuote:
         """The lines `f` makes due. Pure. `InvariantError` if `f.day` is before the ledger's day
-        or `f.order_id` already had a fill."""
+        or `f.order_id` already had a fill, or if a due amount, `fee` or `charges` is not finite."""
         if self._day is not None and f.day < self._day:
             raise InvariantError(f"fill of order {f.order_id} on {f.day} is before {self._day}")
         # shortcut: per_order dated by the first fill; one fill per order. Revisit if a
@@ -684,13 +684,19 @@ class ChargeLedger:
         fee = sum((ln.amount for ln in due if _is_fee(ln)), 0.0)
         total = sum((ln.amount for ln in due), 0.0)
         fee = max(fee, 0.0)
+        if not all(math.isfinite(x) for x in (fee, total - fee, *(ln.amount for ln in due))):
+            raise InvariantError(f"charges of order {f.order_id} are not finite")
         return ChargeQuote(f, tuple(due), fee, total - fee, _token=self._token)
 
     def commit(self, q: ChargeQuote) -> None:
         """Record `q.fill` and post `q.lines`, after the fill was accepted. `InvariantError` if
-        the ledger changed since `q` was quoted."""
+        the ledger changed since `q` was quoted, or if `q`'s lines, fee or charges are not what
+        the ledger quotes for `q.fill` now (an altered quote)."""
         if q._token is not self._token:  # pyright: ignore[reportPrivateUsage]
             raise InvariantError(f"stale charge quote for order {q.fill.order_id}")
+        fresh = self.quote(q.fill)
+        if (fresh.lines, fresh.fee, fresh.charges) != (q.lines, q.fee, q.charges):
+            raise InvariantError(f"charge quote for order {q.fill.order_id} was altered")
         if self._day is None or q.fill.day > self._day:
             self._day, self._fills, self._posted = q.fill.day, {}, {}
         self._fills.setdefault(q.fill.symbol, []).append(q.fill)

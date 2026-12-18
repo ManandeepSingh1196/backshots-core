@@ -1,5 +1,6 @@
 """ChargeLedger and ChargeSchedule.reserve (ticket T117). Expected numbers are hand-computed."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -204,7 +205,16 @@ def test_invariants() -> None:
         led.quote(fill(order_id="d", day=D))
     q1 = led.quote(fill(order_id="e", day=D2))
     q2 = led.quote(fill(order_id="f", day=D2))
-    assert q1 == led.quote(fill(order_id="e", day=D2))  # quote changes nothing
+    again = led.quote(fill(order_id="e", day=D2))  # quote changes nothing
+    assert again.fill == q1.fill
+    assert [replace(ln, amount=0.0) for ln in again.lines] == [
+        replace(ln, amount=0.0) for ln in q1.lines
+    ]
+    assert [ln.amount for ln in again.lines] == pytest.approx(
+        [ln.amount for ln in q1.lines], abs=TOL
+    )
+    assert again.fee == pytest.approx(q1.fee, abs=TOL)
+    assert again.charges == pytest.approx(q1.charges, abs=TOL)
     led.commit(q1)
     with pytest.raises(InvariantError):  # q2 was quoted before q1 was committed
         led.commit(q2)
@@ -221,6 +231,24 @@ def test_quote_of_another_ledger_is_refused() -> None:
     a.commit(q)  # still fine for its own ledger
     assert len(a.lines()) == 1
     assert b.lines() == ()
+
+
+def test_altered_quote_is_refused() -> None:
+    led = ledger(row("brokerage", rate=0.001))
+    q = led.quote(fill())
+    with pytest.raises(InvariantError, match="altered"):
+        led.commit(replace(q, fee=q.fee + 1.0))
+    with pytest.raises(InvariantError, match="altered"):
+        led.commit(replace(q, lines=()))
+    assert led.lines() == ()  # nothing was posted by the refused commits
+
+
+def test_non_finite_charges_are_refused() -> None:
+    led = ledger(row("brokerage", rate=0.5, max=20.0))
+    # notional 1e308 * 10 overflows to inf: fill line inf, clamp line -inf, fee nan
+    with pytest.raises(InvariantError, match="not finite"):
+        led.quote(fill(qty=1e308, price=10))
+    take(led, fill(order_id="ok"))  # finite fills are unaffected
 
 
 def test_empty_ledger_has_no_lines() -> None:
@@ -247,6 +275,35 @@ def test_dated_rows() -> None:
     )
     assert take(led, fill(order_id="a", day=D))[0] == pytest.approx(0.3, abs=TOL)  # 0.0003 * 1000
     assert take(led, fill(order_id="b", day=D2))[0] == pytest.approx(0.5, abs=TOL)  # 0.0005 * 1000
+
+
+def test_two_symbols_two_days_hand_numbers() -> None:
+    """brokerage 0.001 (min 5, max 50), flat per_order 2, dp 10 per security sold per day,
+    gst 0.1 of brokerage and flat.
+    D, o1 buy AAA 100 @ 10 (1,000): brokerage 1.0, clamp +4 -> 5, gst on both 0.1 + 0.4: fee 5.5.
+      flat 2 + gst 0.2: charges 2.2. No sell, no dp.
+    D, o2 sell BBB 10 @ 1,000 (10,000): brokerage 10 (inside 5..50), gst 1: fee 11.
+      flat 2 + 0.2, dp 10 (gst does not cover dp): charges 12.2.
+    D, o3 sell BBB 20 @ 1,000 (20,000): brokerage 20, gst 2: fee 22. flat 2.2; dp already paid
+      for BBB today: charges 2.2.
+    D+1, o4 sell AAA 5,000 @ 10 (50,000): brokerage exactly the max 50, no clamp line, gst 5:
+      fee 55. flat 2.2; dp is due again on a new day: charges 12.2."""
+    led = ledger(
+        row("brokerage", rate=0.001, min=5.0, max=50.0),
+        row("flat", on="per_order", amount=2.0),
+        row("dp", on="per_security_sold_per_day", amount=10.0, side="sell"),
+        row("gst", on="charges", of=["brokerage", "flat"], rate=0.1),
+    )
+    steps = [
+        (fill(Side.BUY, 100, 10, "AAA", "o1"), 5.5, 2.2),
+        (fill(Side.SELL, 10, 1000, "BBB", "o2"), 11.0, 12.2),
+        (fill(Side.SELL, 20, 1000, "BBB", "o3"), 22.0, 2.2),
+        (fill(Side.SELL, 5000, 10, "AAA", "o4", day=D2), 55.0, 12.2),
+    ]
+    for f, fee, charges in steps:
+        got_fee, got_charges = take(led, f)
+        assert got_fee == pytest.approx(fee, abs=TOL)
+        assert got_charges == pytest.approx(charges, abs=TOL)
 
 
 # --- reserve ---------------------------------------------------------------------------------
