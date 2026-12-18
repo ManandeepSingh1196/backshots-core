@@ -809,8 +809,10 @@ def test_upper_bound_hand_computed() -> None:
     assert sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, 1000.0) == pytest.approx(10.9, abs=TOL)
     # sell, notional 100: brokerage max(0.5, 3)=3 -> 3.54; flat 5; sell_only 1.0 -> 9.54
     assert sch.upper_bound(D, InstrumentKind.SPOT, Side.SELL, 100.0) == pytest.approx(9.54, abs=TOL)
-    assert sch.upper_bound(D, InstrumentKind.PERP, Side.BUY, 1000.0) == 0.0  # applies_to spot
-    assert sch.upper_bound(date(2000, 1, 1), InstrumentKind.SPOT, Side.BUY, 1.0) == 0.0
+    perp = sch.upper_bound(D, InstrumentKind.PERP, Side.BUY, 1000.0)  # applies_to spot
+    assert perp == pytest.approx(0.0, abs=TOL)
+    old = sch.upper_bound(date(2000, 1, 1), InstrumentKind.SPOT, Side.BUY, 1.0)  # no rows yet
+    assert old == pytest.approx(0.0, abs=TOL)
     assert sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, 0.0) == pytest.approx(8.54, abs=TOL)
     with pytest.raises(ConfigError):
         sch.upper_bound(D, InstrumentKind.SPOT, Side.BUY, float("nan"))

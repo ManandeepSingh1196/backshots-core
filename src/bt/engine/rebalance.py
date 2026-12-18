@@ -293,7 +293,8 @@ def _spot_orders(
         else:
             k = _largest_k(
                 lambda x: math.fsum(
-                    (x * c.delta + fee_bound(c.symbol, Side.BUY, x * c.delta)) * (1 + cash_buffer)
+                    x * c.delta * (1 + cash_buffer)
+                    + fee_bound(c.symbol, Side.BUY, x * c.delta * (1 + cash_buffer))
                     for c in buys
                 ),
                 budget,
@@ -312,21 +313,23 @@ def _spot_orders(
 def _sale_net(
     symbol: str, qty: float, ref: float, rate: float, buffer: float, bound: FeeBound | None
 ) -> float:
-    """Haircut proceeds of a market sell: the venue rate, or the charge bound when given."""
+    """Haircut proceeds of a market sell: the venue rate, or the charge bound when given. The
+    price buffer worsens the notional; a fixed charge is not discounted by it."""
     if bound is None:
         return qty * ref * (1 - rate) * (1 - buffer)
     n = qty * ref
-    return (n - bound(symbol, Side.SELL, n)) * (1 - buffer)
+    return n * (1 - buffer) - bound(symbol, Side.SELL, n)
 
 
 def _buy_cost(
     symbol: str, qty: float, price: float, rate: float, buffer: float, bound: FeeBound | None
 ) -> float:
-    """Cash a buy reserves: notional plus fee, with the buffer on both."""
+    """Cash a buy reserves: the notional worsened by the buffer plus the fee (the venue rate on
+    both, or the charge bound on the worsened notional)."""
     if bound is None:
         return qty * price * (1 + rate) * (1 + buffer)
-    n = qty * price
-    return (n + bound(symbol, Side.BUY, n)) * (1 + buffer)
+    n = qty * price * (1 + buffer)
+    return n + bound(symbol, Side.BUY, n)
 
 
 def _floor(value: float, inst: Instrument) -> float:
@@ -392,7 +395,10 @@ def _credit(
     if closing <= 0:
         return closing, 0.0
     if bound is not None:
-        rate = bound(symbol, side, closing * ref) / (closing * ref)
+        # close_credit takes fee = closing * p * rate at the buffered price p; the fixed charge
+        # is the bound on the unbuffered notional, whatever the buffer does to the price
+        sgn = 1.0 if run.qty > 0 else -1.0
+        rate = bound(symbol, side, closing * ref) / (closing * ref * (1 - sgn * buffer))
     return closing, close_credit(run.qty, run.avg_entry, run.posted, closing, ref, rate, buffer)
 
 
@@ -518,8 +524,8 @@ def _perp_orders(
             opening = o.qty - closing
             p = _order_price(o, ref)
             if opening > 0 and fee_bound is not None:
-                n = opening * p
-                reserves.append((n / lev + fee_bound(o.symbol, o.side, n)) * (1 + cash_buffer))
+                n = opening * p * (1 + cash_buffer)
+                reserves.append(n / lev + fee_bound(o.symbol, o.side, n))
             elif opening > 0:
                 reserves.append(opening * p * (1 / lev + rate) * (1 + cash_buffer))
             _advance(run, o.side, o.qty, p, lev)
@@ -542,8 +548,8 @@ def _perp_orders(
         else:
             k = _largest_k(
                 lambda x: math.fsum(
-                    (x * abs(c.delta) / lev + fee_bound(c.symbol, c.side, x * abs(c.delta)))
-                    * (1 + cash_buffer)
+                    x * abs(c.delta) * (1 + cash_buffer) / lev
+                    + fee_bound(c.symbol, c.side, x * abs(c.delta) * (1 + cash_buffer))
                     for c, _ in grows
                 ),
                 budget,

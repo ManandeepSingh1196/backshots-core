@@ -786,7 +786,9 @@ def test_fee_bound_sizes_the_buy_to_the_bound() -> None:
 def test_fee_bound_none_is_the_venue_arithmetic() -> None:
     a, _ = weights_to_orders({"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF)
     b, _ = weights_to_orders({"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=None)
-    assert a == b
+    # hand-computed: 1000 / (1000 * 1.001 * 1.006) of the 10 units, floored to 9.930
+    check(a, [("A", Side.BUY, 9.930)])
+    check(b, [("A", Side.BUY, 9.930)])
 
 
 def test_fee_bound_reserves_for_open_buys_and_credits_sells_net_of_the_bound() -> None:
@@ -815,3 +817,28 @@ def test_fee_bound_perp_buy_fits_the_margin_budget() -> None:
         fee_bound=lambda _s, _d, n: 5.0 + 0.0 * n,
     )
     check(orders, [("A", Side.BUY, 9.890)])
+
+
+def test_fee_bound_is_not_discounted_by_the_price_buffer() -> None:
+    # all-in on A at ref 100, cash 1000, buffer 0.006, a fixed charge of 50: the buffer worsens
+    # the notional, the 50 is added as it is: n * 1.006 + 50 <= 1000 -> n = 950 / 1.006 =
+    # 944.334, qty floors to 9.443. (Discounting the fixed charge too would give n = 944.04,
+    # qty 9.440.)
+    orders, _ = weights_to_orders(
+        {"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=lambda *_: 50.0
+    )
+    check(orders, [("A", Side.BUY, 9.443)])
+    # the same call without a bound is the venue arithmetic: 9.930 (the old result)
+    venue, _ = weights_to_orders({"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF)
+    check(venue, [("A", Side.BUY, 9.930)])
+
+
+def test_a_sale_is_credited_at_the_buffered_price_less_the_whole_fixed_charge() -> None:
+    from bt.engine.loop import _spot_credit  # pyright: ignore[reportPrivateUsage]
+
+    inst = _inst("A")
+    # 2 at 100, buffer 0.006, charge bound 50: 200 * 0.994 - 50 = 148.8 (not (200 - 50) * 0.994)
+    got = _spot_credit(inst, 2.0, 100.0, BUF, None, 0.0, lambda *_: 50.0 / 200.0)
+    assert got == pytest.approx(148.8, abs=1e-9)
+    # without a charge model: 200 * (1 - 0.001) * 0.994, the venue arithmetic
+    assert _spot_credit(inst, 2.0, 100.0, BUF, None, 0.0) == pytest.approx(198.6012, abs=1e-9)

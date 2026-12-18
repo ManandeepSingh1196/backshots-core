@@ -99,10 +99,8 @@ def test_config_rows_replace_pack_rows_by_name(tmp_path: Path) -> None:
         'on = "notional"\nrate = 0.001\neffective_from = 2020-01-01\n',
     )
     rows = _charge_schedule(cfg, pack.charges).rows
-    assert [(r.name, r.origin, r.rate) for r in rows] == [
-        ("sales_tax", "pack", 0.18),
-        ("brokerage", "config", 0.001),
-    ]
+    assert [(r.name, r.origin) for r in rows] == [("sales_tax", "pack"), ("brokerage", "config")]
+    assert [r.rate for r in rows] == pytest.approx([0.18, 0.001], abs=1e-12)
     assert [r.index for r in rows] == [0, 1]
     # a name the config does not use keeps every pack row (both dated brokerage rows here)
     none = _cfg(tmp_path, '[costs]\nfees = "charges"\n' + FLAT)

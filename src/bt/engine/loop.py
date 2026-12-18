@@ -223,8 +223,10 @@ def _spot_credit(
     """Haircut net proceeds of a market sell: qty * ref * (1 - max fee) * (1 - buffer) minus the
     sale's withholding (FIFO-consistent after `skip_qty` already credited). A charges run's fee
     rate is the charge bound on this sale's notional."""
-    rate = _venue_rate(inst) if fee_rate is None else fee_rate(inst, Side.SELL, qty * ref)
-    net = qty * ref * (1 - rate) * (1 - buffer)
+    if fee_rate is None:
+        net = qty * ref * (1 - _venue_rate(inst)) * (1 - buffer)
+    else:  # the buffer worsens the price; a fixed charge is not discounted by it
+        net = qty * ref * (1 - buffer) - fee_rate(inst, Side.SELL, qty * ref) * qty * ref
     if withholding is not None:
         net -= withholding(inst.symbol, qty, ref, skip_qty)
     return net
@@ -360,6 +362,11 @@ class _ReservingView:
                 return
             ref = self._last_close[order.symbol]
             rate = self._rate(inst, order.side, closing * ref)
+            if self._fee_rate is not None:
+                # close_credit takes fee = closing * p * rate at the buffered price p; the charge
+                # bound is on the unbuffered notional, not discounted by the buffer
+                sgn = 1.0 if held > 0 else -1.0
+                rate /= 1 - sgn * buffer
             net = close_credit(held, avg_entry, posted, closing, ref, rate, buffer)
             base_qty = self._base.position(order.symbol).qty
             if self._withholding is not None and base_qty * held > 0:  # held lots only

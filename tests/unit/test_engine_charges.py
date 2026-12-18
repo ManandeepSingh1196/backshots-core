@@ -98,11 +98,12 @@ def test_order_stage_for_filled_cancelled_expired_and_open_at_run_end() -> None:
     # `full` is done the step it fills (d1); `part_drop` (partly filled, then expired/cancelled)
     # the step it leaves (d2); `part_open` is still open at the end and is charged at the last
     # step, after the end-of-data cancel. `none` never filled: no line.
-    assert got == [
-        (d(1), "flat", "full", 5.0),
-        (d(2), "flat", "part_drop", 5.0),
-        (d(3), "flat", "part_open", 5.0),
+    assert [(ts, name, oid) for ts, name, oid, _ in got] == [
+        (d(1), "flat", "full"),
+        (d(2), "flat", "part_drop"),
+        (d(3), "flat", "part_open"),
     ]
+    assert [amount for *_, amount in got] == pytest.approx([5.0, 5.0, 5.0], abs=TOL)
     assert ("part_open", "end_of_data") in broker.cancelled
     # the cash saw them: 4 fills of 2+2+4 = 8 * 100 = 800 out, 15 charged
     assert res.equity[-1].cash == pytest.approx(100_000.0 - 800.0 - 15.0, abs=TOL)
@@ -214,7 +215,12 @@ def test_all_in_buy_never_overdraws_with_flat_and_min_charges(cash: float) -> No
     day = T0.date()
 
     def need(notional: float) -> float:
-        return notional + sched.upper_bound(day, InstrumentKind.SPOT, Side.BUY, notional)
+        # by hand: brokerage max(0.003 n, 15) and the flat 5, both taxed at 18%
+        return notional + 1.18 * (max(0.003 * notional, 15.0) + 5.0)
+
+    assert need(n) == pytest.approx(
+        n + sched.upper_bound(day, InstrumentKind.SPOT, Side.BUY, n), abs=1e-9
+    )
 
     assert need(n) <= cash + 1e-6
     assert need(n + 0.001 * fill.price) > cash
