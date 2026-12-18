@@ -40,7 +40,7 @@ Other `*.toml` files (`tax.toml`, `contracts.toml`) are allowed, copied and hash
 
 ## charges.toml
 
-Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`; no run uses them yet (`costs.fees = "charges"` comes later). Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
+Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`. A run uses them when it sets `costs.fees = "charges"` (see `configuration.md`); `bt research` and `bt gate` do not support that yet. Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
 
 ```toml
 [[charges]]
