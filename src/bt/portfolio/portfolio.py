@@ -329,7 +329,11 @@ class Portfolio:
             raise PortfolioError(f"apply_tax: {event.kind} tax must be >= 0, got {tax!r}")
         debit = tax
         owed = 0.0
-        if self._perp and tax > 0 and event.kind in ("disposal", "funding", "business_accrual"):
+        # Perp tax beyond the available cash waits in tax_payable. A spot book gets the same only
+        # once a charge has overdrawn its cash (venue spot books never go below zero, and keep
+        # refusing tax they cannot pay).
+        capped = self._perp or self._cash < -_CASH_ABS_TOL
+        if capped and tax > 0 and event.kind in ("disposal", "funding", "business_accrual"):
             debit = min(tax, max(self.available_cash, 0.0))
             owed = tax - debit
         new_cash = self._cash - debit

@@ -239,14 +239,20 @@ def test_release_and_credits_are_allowed_while_a_charge_has_overdrawn_cash() -> 
     assert q.cash == pytest.approx(-1.0, abs=1e-9)
 
 
-def test_a_further_debit_while_overdrawn_is_still_refused() -> None:
+def test_spot_tax_while_overdrawn_waits_in_tax_payable_and_is_paid_later() -> None:
+    # Was: a further debit was refused. A refusal aborted the run for a tax the strategy cannot
+    # avoid, so a spot book overdrawn by a charge now defers the tax like a perp book does.
     p = _overdrawn()
+    p.apply_tax(_ev("disposal", 0.5))
+    assert p.cash == pytest.approx(-1.0, abs=1e-9)  # nothing more could be debited
+    assert p.tax_payable == pytest.approx(0.5, abs=1e-9)
+    p.apply_charge("AAAUSDT", -3.0, T)  # a credit brings cash to 2: the tax is paid out of it
+    p.settle_tax_payable()
+    assert p.tax_payable == pytest.approx(0.0, abs=1e-9)
+    assert p.cash == pytest.approx(1.5, abs=1e-9)
+    # a withholding is not deferred: that debit is still refused
     with pytest.raises(PortfolioError, match="would leave cash"):
-        p.apply_tax(_ev("disposal", 0.5))
-    with pytest.raises(PortfolioError, match="would leave cash"):
-        p.apply_tax(_ev("withheld", 0.5))
-    assert p.cash == pytest.approx(-1.0, abs=1e-9)
-    assert p.withheld_held == pytest.approx(1.0, abs=1e-9)
+        _overdrawn().apply_tax(_ev("withheld", 0.5))
 
 
 def test_mixed_routes_a_release_while_overdrawn() -> None:
