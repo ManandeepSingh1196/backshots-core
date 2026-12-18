@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.4.0
+
+Markets beyond 24/7 crypto: trading calendars, market packs and user profiles, with the config layers that tie them together. Everything is opt-in; runs without these settings give the same results and run hashes as 0.3.0.
+
 ### Added
 
 - `run.base_currency` (optional). When it's set, every traded and signal instrument must quote in that currency, or the run stops with a config error naming the instrument. The BTC benchmark is left out if it quotes in another currency, and `bt gate` says why its BTC-relative check fails. Left unset, runs and run hashes are unchanged. Thanks to @mystic-06 (#9).
