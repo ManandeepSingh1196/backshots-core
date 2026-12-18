@@ -825,7 +825,7 @@ def test_fee_bound_is_not_discounted_by_the_price_buffer() -> None:
     # 944.334, qty floors to 9.443. (Discounting the fixed charge too would give n = 944.04,
     # qty 9.440.)
     orders, _ = weights_to_orders(
-        {"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=lambda *_: 50.0
+        {"A": 1.0}, FakeCtx(), 0.02, 2.0, cash_buffer=BUF, fee_bound=lambda _s, _d, _n: 50.0
     )
     check(orders, [("A", Side.BUY, 9.443)])
     # the same call without a bound is the venue arithmetic: 9.930 (the old result)
@@ -838,7 +838,7 @@ def test_a_sale_is_credited_at_the_buffered_price_less_the_whole_fixed_charge() 
 
     inst = _inst("A")
     # 2 at 100, buffer 0.006, charge bound 50: 200 * 0.994 - 50 = 148.8 (not (200 - 50) * 0.994)
-    got = _spot_credit(inst, 2.0, 100.0, BUF, None, 0.0, lambda *_: 50.0 / 200.0)
+    got = _spot_credit(inst, 2.0, 100.0, BUF, None, 0.0, lambda _i, _d, _n: 50.0 / 200.0)
     assert got == pytest.approx(148.8, abs=1e-9)
     # without a charge model: 200 * (1 - 0.001) * 0.994, the venue arithmetic
     assert _spot_credit(inst, 2.0, 100.0, BUF, None, 0.0) == pytest.approx(198.6012, abs=1e-9)
