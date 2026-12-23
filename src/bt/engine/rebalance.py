@@ -138,7 +138,8 @@ def weights_to_orders(
     (symbol, qty, ref, skip_qty) -> cash withheld on a sale; it is subtracted from each market
     sell's proceeds, so buys shrink by the existing scale factor instead of being rejected.
     fee_bound (spot only; None = the instruments' maker/taker rates) gives the charges of an
-    order from its notional at the buffered fill price; buys then get the largest common scale
+    order from its notional (buys and reserves at the buffered fill price, sales at the reference
+    price); buys then get the largest common scale
     whose floored quantities, charges included, fit the budget. With perp instruments a
     fee_bound is refused (EngineError), never ignored.
     """
@@ -150,6 +151,8 @@ def weights_to_orders(
     if len(kinds) > 1:
         raise EngineError("weights_to_orders: mixed spot and perp instruments")
     perp = kinds == {InstrumentKind.PERP}
+    if perp and fee_bound is not None:
+        raise EngineError("weights_to_orders: fee_bound is spot only")
     w_in = _check_weights(weights, symbols, allow_negative=perp)
     equity = float(ctx.equity)
     if not math.isfinite(equity):
@@ -170,8 +173,6 @@ def weights_to_orders(
         if o.symbol not in insts:
             raise EngineError(f"weights_to_orders: open order {o.id} for unknown {o.symbol!r}")
 
-    if perp and fee_bound is not None:
-        raise EngineError("weights_to_orders: fee_bound is spot only")
     if perp:
         return _perp_orders(
             ctx, insts, symbols, w_in, equity, cash, band, max_gross_leverage,
@@ -218,8 +219,9 @@ def _fit_scale(
 def _net_sale(
     fee_bound: FeeBound, inst: Instrument, qty: float, ref: float, buffer: float
 ) -> float:
-    n = qty * ref * (1 - buffer)
-    return n - _checked_fee(fee_bound, inst, Side.SELL, n)
+    """Sale proceeds: the buffer haircuts the proceeds, the charge stays on qty * ref."""
+    n = qty * ref
+    return n * (1 - buffer) - _checked_fee(fee_bound, inst, Side.SELL, n)
 
 
 def _spot_orders(

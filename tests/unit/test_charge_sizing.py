@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from bt.core.errors import EngineError, ExecutionError, InvariantError
+from bt.core.errors import EngineError, ExecutionError, InvariantError, PortfolioError
 from bt.core.types import Fill, Instrument, InstrumentKind, Order, OrderStatus, OrderType, Side
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.rules import FeeBound, validate_order
@@ -44,8 +44,10 @@ def fill(side: Side, qty: float, price: float, fee: float, charges: float) -> Fi
 
 
 def test_fill_charges_default_zero_and_finite() -> None:
-    assert Fill("o", "A", TS, Side.BUY, 1, 1, 0.0, 0.0, False).charges == 0.0
-    assert fill(Side.BUY, 1, 1, 0.0, -2.0).charges == -2.0
+    assert Fill("o", "A", TS, Side.BUY, 1, 1, 0.0, 0.0, False).charges == pytest.approx(
+        0.0, abs=ABS
+    )
+    assert fill(Side.BUY, 1, 1, 0.0, -2.0).charges == pytest.approx(-2.0, abs=ABS)
     with pytest.raises(InvariantError):
         fill(Side.BUY, 1, 1, 0.0, math.nan)
 
@@ -96,7 +98,7 @@ def test_old_minus_eight_case_sizes_to_what_fits() -> None:
     def bound(i: Instrument, side: Side, n: float) -> float:
         return 0.125 * n + 16.0
 
-    assert qtys({"A": 1.0}, ctx, bound) == {"A": 113.0}
+    assert qtys({"A": 1.0}, ctx, bound) == {"A": pytest.approx(113.0, abs=ABS)}
     pf = Portfolio(144.0, [inst()])
     pf.apply_fill(fill(Side.BUY, 113, 1, 0.125 * 113, 16.0))
     assert pf.cash == pytest.approx(0.875, abs=ABS)
@@ -126,7 +128,10 @@ def test_no_cash_no_buy() -> None:
 def test_new_sell_proceeds_are_net_of_bound() -> None:
     """Sell 10 B @ 50 funds 500 - 16 = 484; 100 q + 16 <= 484 gives q = 4.68."""
     ctx = FakeCtx(equity=500.0, cash=0.0, held={"B": 10.0}, insts={"A": inst(), "B": inst("B")})
-    assert qtys({"A": 1.0}, ctx, flat16) == {"A": pytest.approx(4.68, abs=ABS), "B": 10.0}
+    assert qtys({"A": 1.0}, ctx, flat16) == {
+        "A": pytest.approx(4.68, abs=ABS),
+        "B": pytest.approx(10.0, abs=ABS),
+    }
 
 
 def test_open_orders_reserve_and_credit_with_bound() -> None:
@@ -160,3 +165,44 @@ def test_bad_bound_is_refused(bad: float) -> None:
         )
     with pytest.raises(ExecutionError):
         qtys({"A": 1.0}, FakeCtx(refs={"A": 100.0}, insts={"A": inst()}), lambda i, s, n: bad)
+
+
+def test_haircut_lowers_sale_proceeds_but_not_their_charge() -> None:
+    """Sell B 1 @ 100, buffer 0.1, bound 1.71 n: the charge is on 100, not 90, so the sale nets
+    90 - 171 = -81 and leaves 100 - 81 = 19: q * 1.1 <= 19 gives 17 A. The sale at 100 leaves
+    100 + 100 - 171 = 29, which covers them. The same for an open market sell."""
+    insts = {"A": inst(step=1.0), "B": inst("B", step=1.0)}
+
+    def bound(i: Instrument, side: Side, n: float) -> float:
+        return 1.71 * n if i.symbol == "B" else 0.0
+
+    refs: dict[str, float | None] = {"A": 1.0, "B": 100.0}
+    ctx = FakeCtx(equity=200.0, cash=100.0, held={"B": 1.0}, refs=refs, insts=insts)
+    got = qtys({"A": 1.0}, ctx, bound, cash_buffer=0.1)
+    assert got == {"A": pytest.approx(17.0, abs=ABS), "B": pytest.approx(1.0, abs=ABS)}
+    sell = Order("y", "B", Side.SELL, 1.0, OrderType.MARKET)
+    got = qtys({"A": 0.5}, ctx, bound, cash_buffer=0.1, open_orders=[sell])
+    assert got == {"A": pytest.approx(17.0, abs=ABS)}
+
+
+@pytest.mark.parametrize("equity", [0.0, -1.0])
+def test_bound_is_refused_for_perps_without_equity(equity: float) -> None:
+    ctx = FakeCtx(equity=equity, insts={"A": inst(kind=InstrumentKind.PERP)}, refs={"A": 100.0})
+    with pytest.raises(EngineError):
+        qtys({}, ctx, flat16)
+    assert weights_to_orders({}, ctx, 0.0, 1.0) == ([], [])
+
+
+def test_sale_that_lowers_cash_below_zero_is_refused() -> None:
+    """Cash 1 - 1 = 0 after the buy; selling 1 @ 1 with charges 2 would leave -1. With charges
+    1 it leaves 0, and a sale that raises cash is taken."""
+    pf = Portfolio(1.0, [inst()])
+    pf.apply_fill(fill(Side.BUY, 1, 1, 0.0, 0.0))
+    with pytest.raises(PortfolioError):
+        pf.apply_fill(fill(Side.SELL, 1, 1, 0.0, 2.0))
+    assert pf.cash == pytest.approx(0.0, abs=ABS)
+    assert pf.position("A").qty == pytest.approx(1.0, abs=ABS)
+    pf.mark(TS, {})
+    assert pf.snapshot().fees_paid == pytest.approx(0.0, abs=ABS)
+    pf.apply_fill(fill(Side.SELL, 1, 1, 0.0, 1.0))
+    assert pf.cash == pytest.approx(0.0, abs=ABS)
