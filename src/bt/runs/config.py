@@ -661,6 +661,10 @@ class ResearchSection(BaseModel):
     @model_validator(mode="after")
     def _check(self) -> "ResearchSection":
         s = self.splits
+        if s.validation_end.year >= date.max.year:  # the holdout starts the day after
+            raise ConfigError(
+                f"research.splits.validation_end {s.validation_end} must be before 9999-01-01"
+            )
         if s.design_end >= s.validation_end:
             raise ConfigError(
                 f"research.splits.design_end {s.design_end} must be before "
@@ -1119,6 +1123,19 @@ def _named_ref(
 
 
 def _load_layers(
+    path: Path | None,
+    overrides: Sequence[str],
+    pack: Mapping[str, object] | None,
+    profile: Mapping[str, object] | None,
+) -> tuple[RunConfig, dict[str, Layer], "Pack | None"]:
+    try:
+        return _merge_layers(path, overrides, pack, profile)
+    except RecursionError as exc:  # a very long key or header: parses, then overflows the merge
+        where = "config" if path is None else f"config {path}"
+        raise ConfigError(f"{where}: tables nested too deeply (file or pack)") from exc
+
+
+def _merge_layers(
     path: Path | None,
     overrides: Sequence[str],
     pack: Mapping[str, object] | None,

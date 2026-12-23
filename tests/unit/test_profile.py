@@ -140,3 +140,9 @@ def test_undecodable_profile_is_still_cannot_read(tmp_path: Path) -> None:
     p.write_bytes(b"\xff\xfe")
     with pytest.raises(ConfigError, match="cannot read profile"):
         load_profile(p)
+
+
+def test_very_long_key_in_profile_is_a_config_error(tmp_path: Path) -> None:
+    p = _write(tmp_path, "long.toml", "[costs." + ".".join(["a"] * 995) + "]\nx = 1\n")
+    with pytest.raises(ConfigError):
+        load_config(None, [*BASE, f"market.profile='{p}'"])

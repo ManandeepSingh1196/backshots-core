@@ -412,3 +412,10 @@ def test_big_int_in_a_pack_file_is_a_config_error(tmp_path: Path, name: str) -> 
     with pytest.raises(ConfigError, match=rf"bad {name}"):
         load_pack(str(p))
     assert any(f"bad {name}" in x for x in check_pack(p))
+
+
+def test_very_long_key_in_a_pack_calendar_is_a_config_error(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    (p / "calendar.toml").write_text("[" + ".".join(["a"] * 995) + "]\nx = 1\n")
+    with pytest.raises(ConfigError, match="nested too deeply"):
+        load_config(None, [*BASE, f"market.pack='{p}'"])

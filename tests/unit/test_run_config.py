@@ -1087,3 +1087,30 @@ def test_cli_prints_config_error_without_traceback(tmp_path: Path, override: str
     assert isinstance(res.exception, SystemExit)
     assert "error: ConfigError" in res.output
     assert "Traceback" not in res.output
+
+
+_LONG_KEY = ".".join(["a"] * 995)  # under tomllib's 1000-part limit, over the merge's stack
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"[{_LONG_KEY}]\nx = 1\n",
+        f"[params.{_LONG_KEY}]\nx = 1\n",
+        f"[market.calendar]\n{_LONG_KEY} = 1\n",
+    ],
+    ids=["header", "params_header", "dotted_key"],
+)
+def test_very_long_key_in_config_file_is_config_error(tmp_path: Path, text: str) -> None:
+    p = tmp_path / "long.toml"
+    p.write_text(text)
+    with pytest.raises(ConfigError, match=r"long\.toml"):
+        load_config(p, ["run.strategy=cfg_test", "run.start=2022-01-01", "run.end=2022-02-01"])
+
+
+def test_validation_end_at_the_calendar_limit_is_refused() -> None:
+    base = ["run.strategy=cfg_test", "run.start=2022-01-01", "run.end=2022-02-01"]
+    with pytest.raises(ConfigError, match=r"validation_end"):
+        load_config(None, [*base, "research.splits.validation_end=9999-01-01"])
+    cfg = load_config(None, [*base, "research.splits.validation_end=9998-12-31"])
+    assert Splits.from_config(cfg).holdout_start == date(9999, 1, 1)
