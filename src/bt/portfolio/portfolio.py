@@ -491,7 +491,9 @@ class Portfolio:
             fees_paid=self._fees_paid,
             slippage_paid=self._slippage_paid,
             funding_paid=self._funding_paid,
-            tax_paid=self._tax_paid,
+            # exactly >= 0 (a year's liability never is below 0), but accruals that rise
+            # and are refunded can sum to -1e-16; anything larger still fails the snapshot
+            tax_paid=0.0 if -_CASH_ABS_TOL <= self._tax_paid < 0 else self._tax_paid,
             withheld_held=self._withheld_held,
             tax_payable=self._tax_payable,
         )
@@ -508,6 +510,10 @@ class _PortfolioViewProxy:
 
     def __init__(self, portfolio: Portfolio) -> None:
         self._p = portfolio
+
+    @property
+    def _tax_payable(self) -> float:  # for BrokerSim, not part of PortfolioView
+        return self._p.tax_payable
 
     @property
     def ts(self) -> datetime | None:
