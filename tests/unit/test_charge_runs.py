@@ -209,7 +209,10 @@ def test_of_errors_on_merged_rows_say_where_each_row_is_from(tmp_path: Path) -> 
     raw["market"] = {"pack_id": pack.pack_id}
     raw["costs"]["charges"] = [{**clash, "effective_from": "2020-01-01"}]
     cfg = type(config([FLAT], [])).model_validate(raw)
-    with pytest.raises(ConfigError, match=r"config charges\[0\] \(brokerage_tax\)"):
+    with pytest.raises(
+        ConfigError,
+        match=r"\(brokerage_tax\): of names 'nothing', which is not a row \(config row\)",
+    ):
         run_backtest(cfg, data_dir=tmp_path / "none", pack=pack)
 
 

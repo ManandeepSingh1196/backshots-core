@@ -151,8 +151,8 @@ class ChargeRow:
 
     @property
     def label(self) -> str:
-        """`pack charges[3] (brokerage)`, for messages; the index counts within its own file."""
-        return f"{self.origin} {_label(self.index, self.name)}"
+        """`charges[3] (brokerage)`, for messages."""
+        return _label(self.index, self.name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,9 +340,13 @@ class ChargeSchedule:
         for r in self._rows:
             for n in r.of:
                 if n in taxes:
-                    raise ConfigError(f"{r.label}: of names {n!r}, which is itself a charges row")
+                    raise ConfigError(
+                        f"{r.label}: of names {n!r}, which is itself a charges row ({r.origin} row)"
+                    )
                 if n not in plain:
-                    raise ConfigError(f"{r.label}: of names {n!r}, which is not a row")
+                    raise ConfigError(
+                        f"{r.label}: of names {n!r}, which is not a row ({r.origin} row)"
+                    )
 
     @property
     def rows(self) -> tuple[ChargeRow, ...]:
