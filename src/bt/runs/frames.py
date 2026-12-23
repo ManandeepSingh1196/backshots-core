@@ -155,7 +155,9 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     liquidation 3. A disposal or withheld row has its fill's rank and follows the last fill
     of the same symbol and ts (else the end of rank 2); the tax row's side is null. On spot
     cash_flow is signed (BUY pays notional + fee); on perps it is the change in wallet cash:
-    a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost."""
+    a fill's closing PnL minus its fee, a funding row's amount, a liquidation's -margin_lost.
+    A fill's cash_flow also pays Fill.charges, which has no column of its own, so
+    fees_paid = sum(fee) + the fills' charges (the charge lines not in fee)."""
     tags = {r.order.id: r.order.tag for r in result.orders}
     fills = result.fills
     is_perp = _is_perp_fn(result)
@@ -194,9 +196,10 @@ def trades_frame(result: EngineResult) -> pl.DataFrame:
     for i, f in enumerate(fills):
         n = f.qty * f.price
         if is_perp(f.symbol):
-            flow = realized[i] - f.fee
+            flow = realized[i] - (f.fee + f.charges)
         else:
-            flow = -(n + f.fee) if f.side == Side.BUY else n - f.fee
+            paid = f.fee + f.charges
+            flow = -(n + paid) if f.side == Side.BUY else n - paid
         rows.append(
             (
                 f.ts,
