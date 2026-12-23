@@ -346,7 +346,11 @@ def _engine_pass(
 ) -> EngineResult:
     """One engine run on fresh components; the pre-tax shadow pass passes None for both.
 
-    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress)."""
+    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress).
+    Every run, sweep, stress, walk-forward and gate pass goes through here, so charge configs
+    are refused here: ConfigError."""
+    if cfg.costs.fees == "charges":
+        raise ConfigError('costs.fees = "charges" is not supported by runs yet')
     delay = cfg.engine.signal_delay_bars + extra_delay_bars
     if delay > 0:
         strategy = DelayedStrategy(strategy, delay)

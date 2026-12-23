@@ -1,10 +1,11 @@
 """Run configuration: validated TOML schema, dotted overrides, resolution, TOML writer."""
 
+import contextlib
 import copy
 import math
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast, get_args
@@ -20,6 +21,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     ValidationInfo,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
@@ -29,6 +31,7 @@ from bt.core._renamed import RENAMED_TAX_KEYS, RENAMED_TAX_MODELS
 from bt.core.calendar import ALWAYS_OPEN, Calendar, Parts, SessionCalendar
 from bt.core.errors import ConfigError, DataError
 from bt.core.tax import TaxYear
+from bt.costs.charges import ChargeOrigin, ChargeRow, ChargeSchedule, parse_charge_rows
 from bt.costs.tax import TAX_TARGET_PATTERN
 from bt.data.catalog import SOURCE_PATTERN
 from bt.data.validate import TIMEFRAME_DELTA, Market, Timeframe, check_symbol
@@ -397,12 +400,74 @@ class AssumedRampConfig(BaseModel):
         return v
 
 
+def _iso_dates(row: object) -> object:
+    """`row` with ISO date strings (a JSON dump re-validated) read as dates, like `run.start`;
+    anything else is left for `parse_charge_rows` to refuse."""
+    if not isinstance(row, Mapping):
+        return row
+    out = dict(cast("Mapping[object, object]", row))
+    for key in ("effective_from", "effective_to"):
+        v = out.get(key)
+        if isinstance(v, str):
+            with contextlib.suppress(ValueError):
+                out[key] = date.fromisoformat(v)
+    return out
+
+
+def _charge_dict(r: ChargeRow) -> dict[str, object]:
+    """A row as the config keeps it: canonical key order, tuples, unset keys left out."""
+    values: dict[str, object] = {
+        "name": r.name,
+        "applies_to": r.applies_to,
+        "side": r.side,
+        "on": r.on,
+        "rate": r.rate,
+        "amount": r.amount,
+        "of": r.of or None,
+        "min": r.min,
+        "max": r.max,
+        "intraday": r.intraday,
+        "effective_from": r.effective_from,
+        "effective_to": r.effective_to,
+        "source": r.source,
+    }
+    return {k: v for k, v in values.items() if v is not None}
+
+
+class _FrozenRow(Mapping[str, object]):
+    """A read-only, picklable charge row. Invariants: a private copy of its dict, whose values
+    are immutable (scalars, dates, tuples)."""
+
+    __slots__ = ("_d",)
+
+    def __init__(self, d: Mapping[str, object]) -> None:
+        self._d = dict(d)
+
+    def __getitem__(self, key: str) -> object:
+        return self._d[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __reduce__(self) -> tuple[type["_FrozenRow"], tuple[dict[str, object]]]:
+        return (_FrozenRow, (self._d,))
+
+    def __repr__(self) -> str:
+        return f"_FrozenRow({self._d!r})"
+
+
 class CostsSection(BaseModel):
-    """Cost models. Invariants: frozen; tax is discriminated on `model`."""
+    """Cost models. Invariants: frozen, charge rows included (read-only mappings in canonical
+    key order, each valid on its own); rows need fees = "charges"; tax is discriminated on
+    `model`. Cross-row checks need the pack's rows, so loading a config does them."""
 
     model_config = _MODEL
 
-    fees: Literal["venue"] = "venue"
+    fees: Literal["venue", "charges"] = "venue"
+    charges: tuple[Mapping[str, object], ...] = ()
     slippage: FixedBpsSlippage = FixedBpsSlippage()
     tax: Annotated[
         NoTaxConfig | PerDisposalTaxConfig | YearlyNetTaxConfig | PluginTaxConfig,
@@ -415,6 +480,43 @@ class CostsSection(BaseModel):
     def _renamed(cls, v: object) -> object:
         _check_renamed_tax(v)
         return v
+
+    @field_validator("charges", mode="before")
+    @classmethod
+    def _check_charges(cls, v: object) -> object:
+        if isinstance(v, list | tuple):
+            v = [_iso_dates(row) for row in cast("Sequence[object]", v)]
+        return tuple(_charge_dict(r) for r in parse_charge_rows(v, "config"))
+
+    @field_validator("charges", mode="after")
+    @classmethod
+    def _freeze_charges(
+        cls, v: tuple[Mapping[str, object], ...]
+    ) -> tuple[Mapping[str, object], ...]:
+        return tuple(_FrozenRow(r) for r in v)
+
+    @field_serializer("charges")
+    def _dump_charges(self, v: tuple[Mapping[str, object], ...]) -> list[dict[str, object]]:
+        return [
+            {
+                k: list(cast("tuple[object, ...]", x)) if isinstance(x, tuple) else x
+                for k, x in r.items()
+            }
+            for r in v
+        ]
+
+    @model_validator(mode="after")
+    def _check_fees(self) -> "CostsSection":
+        if self.charges and self.fees != "charges":
+            raise ConfigError("costs.charges rows need costs.fees = 'charges'")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        out = cast("dict[str, object]", handler(self))
+        if not self.charges:
+            out.pop("charges", None)  # keeps hashes of runs without charge rows unchanged
+        return out
 
 
 class EngineSection(BaseModel):
@@ -945,6 +1047,48 @@ def _project_sources(sources: Mapping[str, Layer], resolved: RunConfig) -> dict[
     return out
 
 
+def _charge_schedule(
+    config: RunConfig,
+    pack_rows: Sequence[ChargeRow],
+    config_origin: ChargeOrigin = "config",
+    *,
+    pack_rows_known: bool = True,
+) -> ChargeSchedule:
+    """The charge rows in force: the pack's, minus every pack row whose name `costs.charges`
+    also uses (replaced by name, never merged), then the config's. `ConfigError` for overlaps,
+    bad `of` names, or `fees = "charges"` with no rows.
+
+    `pack_rows_known=False` is a saved config, which names its pack by id only: an `of` name no
+    known row answers is taken to be a pack row, and having no rows is not an error."""
+    own = parse_charge_rows([dict(r) for r in config.costs.charges], config_origin)
+    named = {r.name for r in own}
+    rows = [*(r for r in pack_rows if r.name not in named), *own]
+    if not pack_rows_known:
+        # A free per_order placeholder stands in for each unanswered name.
+        rows += [
+            ChargeRow(
+                index=0,
+                name=n,
+                applies_to=("*",),
+                side="both",
+                on="per_order",
+                effective_from=date.min,
+                origin="config",
+                amount=0.0,
+            )
+            for n in sorted({n for r in rows for n in r.of} - {r.name for r in rows})
+        ]
+    elif config.costs.fees == "charges" and not rows:
+        raise ConfigError("costs.fees = 'charges' but there are no charge rows (pack or config)")
+    return ChargeSchedule(rows)
+
+
+def _charge_origin(sources: Mapping[str, Layer] | None) -> ChargeOrigin:
+    """ "profile" when the profile layer set `costs.charges`, else "config"."""
+    profile = sources is not None and sources.get("costs.charges") == "profile"
+    return "profile" if profile else "config"
+
+
 def _named_ref(
     file_raw: Mapping[str, object], overrides: Sequence[str], key: str
 ) -> tuple[str, Layer] | None:
@@ -1032,6 +1176,13 @@ def _load_layers(
         for layer, paths in touched:
             if any(_touches(leaf, p) for p in paths):
                 sources[leaf] = layer
+    if config.costs.fees == "charges":  # built once here so a bad row fails at load
+        _charge_schedule(
+            config,
+            () if loaded is None else loaded.charges,
+            _charge_origin(sources),
+            pack_rows_known=loaded is not None or config.market.pack_id is None,
+        )
     return config, sources, loaded
 
 
