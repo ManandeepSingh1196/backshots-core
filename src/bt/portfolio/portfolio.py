@@ -314,7 +314,9 @@ class Portfolio:
             debit = min(tax, max(self.available_cash, 0.0))
             owed = tax - debit
         new_cash = self._cash - debit
-        if new_cash < -_CASH_ABS_TOL:
+        # only an event that takes money can overdraw: funding may already have left the
+        # wallet negative, and a tax of 0, a refund or a tax that waits as payable is fine then
+        if debit > 0 and new_cash < -_CASH_ABS_TOL:
             raise PortfolioError(f"apply_tax: would leave cash {new_cash!r}")
         # All checks passed: mutate.
         self._cash = new_cash
