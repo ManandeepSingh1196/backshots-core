@@ -31,6 +31,21 @@ def bucket(name: str, rate: float = 0.3, **kw: object) -> dict[str, object]:
     return {"name": name, "netting": "per_tax_year", "rate": rate, **kw}
 
 
+def assert_carried(actual: Sequence[OpeningLoss], *expected: tuple[str, int, float]) -> None:
+    assert [(o.bucket, o.year) for o in actual] == [(b, y) for b, y, _ in expected]
+    assert [o.amount for o in actual] == pytest.approx([a for _, _, a in expected], abs=ABS)
+
+
+def assert_bucket(
+    b: TaxBucket, expected: tuple[object, ...], numbers: tuple[float, float, float]
+) -> None:
+    """`expected`: name, kinds, intraday, held_more_than, netting, carry_forward_years;
+    `numbers`: rate, multiplier, exemption."""
+    exact = (b.name, b.kinds, b.intraday, b.held_more_than, b.netting, b.carry_forward_years)
+    assert exact == expected
+    assert (b.rate, b.multiplier, b.exemption) == pytest.approx(numbers, abs=ABS)
+
+
 def rules_of(*buckets: dict[str, object], offsets: Sequence[tuple[str, str]] = ()) -> TaxRules:
     raw = {"buckets": list(buckets), "offsets": [{"loss": a, "gain": b} for a, b in offsets]}
     return parse_tax_rules(raw, {})
@@ -41,9 +56,9 @@ def rules_of(*buckets: dict[str, object], offsets: Sequence[tuple[str, str]] = (
 
 def test_parse_defaults() -> None:
     rules = parse_tax_rules({"buckets": [bucket("a")]}, {})
-    assert rules == TaxRules(
-        (TaxBucket("a", ("*",), None, None, "per_tax_year", 0.3, 1.0, 0.0, 0),), ()
-    )
+    (a,) = rules.buckets
+    assert_bucket(a, ("a", ("*",), None, None, "per_tax_year", 0), (0.3, 1.0, 0.0))
+    assert rules.offsets == ()
 
 
 def test_parse_every_key_and_profile_values() -> None:
@@ -66,8 +81,10 @@ def test_parse_every_key_and_profile_values() -> None:
     }
     rules = parse_tax_rules(raw, {"tax.rate": 0.125, "tax.exempt": 100.0})
     long, day, rest = rules.buckets
-    assert long == TaxBucket(
-        "long", ("spot",), False, Holding(12, None), "per_tax_year", 0.125, 1.04, 100.0, 8
+    assert_bucket(
+        long,
+        ("long", ("spot",), False, Holding(12, None), "per_tax_year", 8),
+        (0.125, 1.04, 100.0),
     )
     assert (day.intraday, day.held_more_than) == (True, Holding(None, 365))
     assert rest.intraday is None
@@ -307,7 +324,7 @@ def test_offset_is_one_way() -> None:
     )
     (year,) = assess_years(rules, [GainItem(1, "short", 100.0), GainItem(1, "long", -100.0)])
     assert year.tax == pytest.approx(20.0, abs=ABS)
-    assert year.carried_out == (OpeningLoss("long", 1, 100.0),)
+    assert_carried(year.carried_out, ("long", 1, 100.0))
 
 
 def test_carried_loss_reduces_own_bucket_first_then_targets() -> None:
@@ -334,7 +351,7 @@ def test_same_year_losses_go_by_rule_order_after_year() -> None:
         offsets=[("b", "c"), ("a", "c")],
     )
     items = [GainItem(1, "b", -50.0), GainItem(1, "a", -50.0), GainItem(2, "c", 60.0)]
-    assert assess_years(rules, items)[1].carried_out == (OpeningLoss("b", 1, 40.0),)
+    assert_carried(assess_years(rules, items)[1].carried_out, ("b", 1, 40.0))
 
 
 def test_per_disposal_ignores_losses() -> None:
@@ -357,6 +374,15 @@ def test_unused_exemption_is_lost() -> None:
     assert second.buckets[0].taxable == pytest.approx(50.0, abs=ABS)
 
 
+def test_per_disposal_exemption() -> None:
+    """+100 and -60, exemption 30: the loss is ignored, taxable 100 - 30 = 70, at 0.3 = 21."""
+    rules = rules_of(bucket("a", netting="per_disposal", exemption=30))
+    (year,) = assess_years(rules, [GainItem(1, "a", 100.0), GainItem(1, "a", -60.0)])
+    assert year.buckets[0].exemption_used == pytest.approx(30.0, abs=ABS)
+    assert year.buckets[0].taxable == pytest.approx(70.0, abs=ABS)
+    assert year.tax == pytest.approx(21.0, abs=ABS)
+
+
 def test_multiplier() -> None:
     """100 * 0.3 * 1.04 = 31.2."""
     rules = rules_of(bucket("a", multiplier=1.04))
@@ -369,7 +395,7 @@ def test_opening_losses_used_oldest_first() -> None:
     opening = [OpeningLoss("a", 2021, 50.0), OpeningLoss("a", 2020, 30.0)]
     (year,) = assess_years(rules, [GainItem(2024, "a", 40.0)], opening)
     assert year.tax == pytest.approx(0.0, abs=ABS)
-    assert year.carried_out == (OpeningLoss("a", 2021, 40.0),)
+    assert_carried(year.carried_out, ("a", 2021, 40.0))
 
 
 def test_expired_opening_losses_are_ignored() -> None:
@@ -428,6 +454,40 @@ def test_float_residue_is_not_carried() -> None:
     rules = rules_of(bucket("a", carry_forward_years=5))
     items = [GainItem(1, "a", -0.3), GainItem(2, "a", 0.1), GainItem(3, "a", 0.2)]
     assert assess_years(rules, items)[-1].carried_out == ()
+
+
+@pytest.mark.parametrize("as_opening", [False, True])
+def test_float_residue_of_large_amounts_is_not_carried(as_opening: bool) -> None:
+    """A loss of exactly the sum of three later gains; taking them off one at a time leaves
+    about 1.5e-08."""
+    rules = rules_of(bucket("a", carry_forward_years=5))
+    gains = [58259340.72, 67005105.08, 73156666.32]
+    loss = math.fsum(gains)
+    items = [GainItem(2 + n, "a", g) for n, g in enumerate(gains)]
+    if as_opening:
+        years = assess_years(rules, items, [OpeningLoss("a", 1, loss)])
+    else:
+        years = assess_years(rules, [GainItem(1, "a", -loss), *items])
+    assert years[-1].carried_out == ()
+
+
+@pytest.mark.parametrize(
+    ("items", "opening"),
+    [
+        ([GainItem(1, "a", 1e308), GainItem(1, "a", 1e308)], []),
+        ([GainItem(1, "a", -1e308), GainItem(1, "a", -1e308)], []),
+        ([GainItem(2, "a", 1.0)], [OpeningLoss("a", 1, 1e308), OpeningLoss("a", 1, 1e308)]),
+    ],
+)
+def test_amounts_too_large_to_add_up(items: list[GainItem], opening: list[OpeningLoss]) -> None:
+    with pytest.raises(InvariantError, match="too large"):
+        assess_years(rules_of(bucket("a", carry_forward_years=2)), items, opening)
+
+
+def test_year_tax_too_large_to_add_up() -> None:
+    rules = rules_of(bucket("a", 0.9), bucket("b", 0.9))
+    with pytest.raises(InvariantError, match="too large"):
+        assess_years(rules, [GainItem(1, "a", 1.5e308), GainItem(1, "b", 1.5e308)])
 
 
 @pytest.mark.parametrize(

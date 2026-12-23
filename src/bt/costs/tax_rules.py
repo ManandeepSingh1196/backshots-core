@@ -7,7 +7,7 @@ are never rounded. A tax year is an integer label chosen by the caller.
 
 import calendar
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final, Literal, cast
@@ -46,7 +46,9 @@ _BUCKET_KEYS: Final = frozenset(
 )
 _LATER: Final = frozenset({"effective_from", "source", "includes", "withholding"})
 _KINDS: Final = frozenset(k.value for k in InstrumentKind)
-_ZERO: Final = 1e-9  # a carried loss smaller than this is float residue, not a loss
+# a carried loss no bigger than this (absolute, or relative to the loss as made) is float residue
+_ZERO: Final = 1e-9
+_ZERO_REL: Final = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +345,13 @@ def parse_tax_rules(raw: Mapping[str, object], profile: Mapping[str, float]) -> 
 # --- assessment ------------------------------------------------------------------------------
 
 
+def _sum(values: Iterable[float]) -> float:
+    try:
+        return math.fsum(values)
+    except OverflowError:
+        raise InvariantError("tax amounts are too large to add up") from None
+
+
 def assess_years(
     rules: TaxRules,
     items: Sequence[GainItem],
@@ -396,11 +405,13 @@ def assess_years(
 
     # unused losses, keyed (year made, bucket position) so that sorting gives the order of use
     carried: dict[tuple[int, int], float] = {}
+    residue: dict[tuple[int, int], float] = {}
     for year, i in {(o.year, index[o.bucket]) for o in opening}:
         if year + rules.buckets[i].carry_forward_years >= first:
-            carried[year, i] = math.fsum(
+            carried[year, i] = _sum(
                 o.amount for o in opening if (o.year, index[o.bucket]) == (year, i)
             )
+            residue[year, i] = max(_ZERO, _ZERO_REL * carried[year, i])
 
     out: list[YearAssessment] = []
     for year in range(first, last + 1):
@@ -410,12 +421,13 @@ def assess_years(
         loss_left: dict[str, float] = {}
         for b in rules.buckets:
             values = amounts.get((year, b.name), [])
-            gains[b.name] = math.fsum(v for v in values if v > 0)
-            losses[b.name] = math.fsum(-v for v in values if v < 0)
-            net = math.fsum(values)
+            gains[b.name] = _sum(v for v in values if v > 0)
+            losses[b.name] = _sum(-v for v in values if v < 0)
+            net = _sum(values)
             per_year = b.netting == "per_tax_year"
             gain_left[b.name] = max(net, 0.0) if per_year else gains[b.name]
             loss_left[b.name] = max(-net, 0.0) if per_year else 0.0
+        made_now = dict(loss_left)  # before offsets eat into them
 
         offset_used = dict.fromkeys(index, 0.0)
         for o in rules.offsets:
@@ -451,17 +463,18 @@ def assess_years(
                 )
             )
             carried[year, i] = loss_left[b.name]
+            residue[year, i] = max(_ZERO, _ZERO_REL * made_now[b.name])
 
         carried = {
             (made, i): left
             for (made, i), left in carried.items()
-            if left > _ZERO and made + rules.buckets[i].carry_forward_years > year
+            if left > residue[made, i] and made + rules.buckets[i].carry_forward_years > year
         }
         out.append(
             YearAssessment(
                 year=year,
                 buckets=tuple(rows),
-                tax=math.fsum(r.tax for r in rows),
+                tax=_sum(r.tax for r in rows),
                 carried_out=tuple(
                     OpeningLoss(rules.buckets[i].name, made, left)
                     for (made, i), left in sorted(carried.items())
