@@ -181,3 +181,24 @@ def test_perp_defaults_do_not_leak_into_spot(tmp_path: Path) -> None:
     assert spot.max_leverage == pytest.approx(1.0, abs=1e-12)
     assert spot.maint_margin_rate == pytest.approx(0.0, abs=1e-12)
     assert perp.max_leverage == pytest.approx(5.0, abs=1e-12)
+
+
+_ENTRY = "[[instrument]]\nvenue_symbol = 'A'\nkind = 'spot'\nbase = 'A'\nquote = 'USDT'\n"
+_HEX = "0x" + "f" * 5000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x = " + "9" * 5000 + "\n",
+        f"[defaults]\nmin_notional = {_HEX}\n" + _ENTRY,
+        _ENTRY.replace("'A'", _HEX, 1),
+        "x = " + "[" * 5000 + "]" * 5000 + "\n",
+    ],
+    ids=["big_int", "big_hex_number", "big_hex_string", "deep"],
+)
+def test_huge_integer_and_deep_nesting_are_data_errors(tmp_path: Path, text: str) -> None:
+    p = tmp_path / "i.toml"
+    p.write_text(text)
+    with pytest.raises(DataError, match=r"i\.toml"):
+        load_instruments_file(p)
