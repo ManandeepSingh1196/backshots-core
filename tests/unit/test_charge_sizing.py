@@ -4,7 +4,7 @@ Expected numbers are hand-computed; the working is in each docstring.
 """
 
 import math
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -16,7 +16,6 @@ from bt.portfolio.portfolio import Portfolio
 from tests.unit.test_rebalance import FakeCtx
 
 TS = datetime(2024, 1, 1, tzinfo=UTC)
-D = date(2024, 1, 1)
 ABS = 1e-9
 
 
