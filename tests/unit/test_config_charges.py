@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from bt.cli.main import app
 from bt.core.errors import ConfigError
+from bt.engine.backtest import run_backtest
 from bt.runs.config import (
     RunConfig,
     _charge_origin,  # pyright: ignore[reportPrivateUsage]
@@ -206,3 +207,14 @@ def test_runs_refuse_charge_configs(tmp_path: Path, command: str) -> None:
     assert isinstance(res.exception, SystemExit)  # reported, not a traceback
     assert "not supported by runs yet" in " ".join(res.output.split())
     assert sorted(runs.rglob("*")) == before  # nothing written
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_run_backtest_refuses_charges_before_reading_data(tmp_path: Path, empty: bool) -> None:
+    data = tmp_path / "data"
+    if empty:
+        data.mkdir()
+    cfg = _cfg(tmp_path, CHARGES + FLAT)
+    with pytest.raises(ConfigError, match="not supported by runs yet"):
+        run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "runs")
+    assert not (tmp_path / "runs").exists()
