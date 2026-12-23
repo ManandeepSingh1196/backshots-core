@@ -10,7 +10,6 @@ from typer.testing import CliRunner
 
 from bt.cli.main import app
 from bt.core.errors import ConfigError
-from bt.engine.backtest import run_backtest
 from bt.runs.config import (
     RunConfig,
     _charge_origin,  # pyright: ignore[reportPrivateUsage]
@@ -175,8 +174,8 @@ def test_set_fees_charges_works_with_rows(tmp_path: Path) -> None:
         load_config(None, [*BASE, "costs.fees=charges"])
 
 
-@pytest.mark.parametrize("command", ["run", "sweep", "gate", "stress"])
-def test_runs_refuse_charge_configs(tmp_path: Path, command: str) -> None:
+@pytest.mark.parametrize("command", ["sweep", "gate", "stress", "walkforward"])
+def test_research_commands_refuse_charge_configs(tmp_path: Path, command: str) -> None:
     runs = tmp_path / "runs"
     sets = [
         "run.strategy=ma_cross",
@@ -190,13 +189,15 @@ def test_runs_refuse_charge_configs(tmp_path: Path, command: str) -> None:
     charges = ["--set", "costs.fees=charges", "--set", f"market.pack='{pack}'"]
     charges += ["--set", "run.base_currency=USDT"]  # the fixture pack says USD
     args = [command, *(a for s in sets for a in ("--set", s)), *charges]
-    if command in ("sweep", "gate"):
+    if command in ("sweep", "gate", "walkforward"):
         grid = tmp_path / "grid.toml"
         grid.write_text("[params]\nfast = [10, 20]\nslow = [50, 100]\n")
         args += ["--grid", str(grid)]
     if command == "gate":
         args += ["--prior-trials", "1", "--dataset", "design", "--walk-start", "2023-01-01"]
         args += ["--walk-end", "2023-12-31", "--train-months", "6", "--test-months", "2"]
+    if command == "walkforward":
+        args += ["--train-months", "6", "--test-months", "2"]
     if command == "stress":  # replays a stored venue-fee run with the override
         stored = CliRunner().invoke(app, ["run", *(a for s in sets for a in ("--set", s)), *common])
         assert stored.exit_code == 0, stored.output
@@ -205,16 +206,5 @@ def test_runs_refuse_charge_configs(tmp_path: Path, command: str) -> None:
     res = CliRunner().invoke(app, [*args, *common])
     assert res.exit_code == 2, res.output
     assert isinstance(res.exception, SystemExit)  # reported, not a traceback
-    assert "not supported by runs yet" in " ".join(res.output.split())
+    assert "not supported by research commands" in " ".join(res.output.split())
     assert sorted(runs.rglob("*")) == before  # nothing written
-
-
-@pytest.mark.parametrize("empty", [True, False])
-def test_run_backtest_refuses_charges_before_reading_data(tmp_path: Path, empty: bool) -> None:
-    data = tmp_path / "data"
-    if empty:
-        data.mkdir()
-    cfg = _cfg(tmp_path, CHARGES + FLAT)
-    with pytest.raises(ConfigError, match="not supported by runs yet"):
-        run_backtest(cfg, data_dir=data, runs_dir=tmp_path / "runs")
-    assert not (tmp_path / "runs").exists()

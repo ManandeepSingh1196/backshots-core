@@ -40,7 +40,7 @@ from bt.costs.tax import _label_tax_year  # pyright: ignore[reportPrivateUsage]
 from bt.data.feed import DataFeed
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.broker import BacktestBroker
-from bt.execution.rules import CASH_ABS_TOL, validate_order
+from bt.execution.rules import CASH_ABS_TOL, FeeBound, validate_order
 from bt.portfolio.mixed import MixedPortfolio
 from bt.portfolio.portfolio import Portfolio
 from bt.strategy.base import NoAction, Orders, Strategy, TargetWeights, Transfer
@@ -178,11 +178,17 @@ def _spot_credit(
     buffer: float,
     withholding: _Withholding | None,
     skip_qty: float,
+    fee_bound: FeeBound | None = None,
 ) -> float:
     """Haircut net proceeds of a market sell: qty * ref * (1 - max fee) * (1 - buffer) minus the
-    sale's withholding (FIFO-consistent after `skip_qty` already credited)."""
-    rate = max(inst.maker_fee, inst.taker_fee, 0.0)
-    net = qty * ref * (1 - rate) * (1 - buffer)
+    sale's withholding (FIFO-consistent after `skip_qty` already credited). With `fee_bound`
+    (charge runs) the fee is the bound on the haircut notional instead of the max fee."""
+    if fee_bound is None:
+        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        net = qty * ref * (1 - rate) * (1 - buffer)
+    else:
+        n = qty * ref * (1 - buffer)
+        net = n - fee_bound(inst, Side.SELL, n)
     if withholding is not None:
         net -= withholding(inst.symbol, qty, ref, skip_qty)
     return net
@@ -197,7 +203,8 @@ class _ReservingView:
     sale's withholding, FIFO-consistent across the credited sells of a symbol; on perps the
     withholding covers the closing quantity only);
     position(sym).qty == base qty - reserved sells (never below zero); everything else
-    delegates to the base view.
+    delegates to the base view. With `fee_bound` (charge runs, spot only) pending buys reserve
+    and sales are credited with that bound instead of the maker/taker rate.
     On perps, position(sym).qty is signed, held + pending buys - pending sells, keeps the
     base posted_margin, and reserve/credit_sale follow the perp margin rules.
     In a mixed run (`books` given) every rule is chosen by the order's own symbol, the reserved
@@ -212,8 +219,10 @@ class _ReservingView:
         last_close: Mapping[str, float],
         withholding: _Withholding | None = None,
         books: Mapping[Book, PortfolioView] | None = None,
+        fee_bound: FeeBound | None = None,
     ) -> None:
         self._base = base
+        self.fee_bound = fee_bound
         self._withholding = withholding
         self._credited: dict[str, float] = {}
         self._inst = instruments
@@ -280,7 +289,11 @@ class _ReservingView:
             return
         inst = self._inst[order.symbol]
         p = self._price(order)
-        self._cash_by["spot"] += order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        if self.fee_bound is None:
+            need = order.qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        else:
+            need = order.qty * p + self.fee_bound(inst, Side.BUY, order.qty * p)
+        self._cash_by["spot"] += need
 
     def _reserve_perp(self, order: Order) -> None:
         inst = self._inst[order.symbol]
@@ -319,7 +332,9 @@ class _ReservingView:
             return
         skip = self._credited.get(order.symbol, 0.0)
         ref = self._last_close[order.symbol]
-        self._cash_by["spot"] -= _spot_credit(inst, order.qty, ref, buffer, self._withholding, skip)
+        self._cash_by["spot"] -= _spot_credit(
+            inst, order.qty, ref, buffer, self._withholding, skip, self.fee_bound
+        )
         self._credited[order.symbol] = skip + order.qty
 
     def credited(self, symbol: str) -> float:
@@ -426,6 +441,7 @@ def _new_view(
     inst_by_sym: Mapping[str, Instrument],
     last_close: Mapping[str, float],
     withholding: _Withholding | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> _ReservingView:
     """A fresh reserving view of the account (per-book views for a mixed run)."""
     if isinstance(portfolio, MixedPortfolio):
@@ -434,7 +450,9 @@ def _new_view(
             "perp": portfolio.view_for("perp"),
         }
         return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding, books)
-    return _ReservingView(portfolio.view(), inst_by_sym, last_close, withholding)
+    return _ReservingView(
+        portfolio.view(), inst_by_sym, last_close, withholding, fee_bound=fee_bound
+    )
 
 
 def _guard[**P, T](
@@ -591,13 +609,14 @@ def _submit_kill(
     seen: set[str],
     kill_ids: dict[str, str],
     only: set[str] | None,
+    fee_bound: FeeBound | None = None,
 ) -> None:
     """Submit the close-out orders of the kill switch (for `only` symbols, when given).
 
     Perp kill orders skip validation: a dust position below min_qty must still be closable,
     and the broker's perp fill path has no size floor.
     """
-    view = _new_view(portfolio, inst_by_sym, last_close)
+    view = _new_view(portfolio, inst_by_sym, last_close, fee_bound=fee_bound)
     accepted: list[Order] = []
     for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", inst_by_sym):
         if only is not None and order.symbol not in only:
@@ -610,6 +629,7 @@ def _submit_kill(
                 inst_by_sym[order.symbol],
                 last_close[order.symbol],
                 view.for_symbol(order.symbol),
+                fee_bound=fee_bound,
             )
             if ack.status == OrderStatus.REJECTED:
                 log.record_order(OrderRecord(ts, order, OrderStatus.REJECTED, ack.reason))
@@ -622,7 +642,8 @@ def _submit_kill(
 def _lapsed_kills(
     portfolio: _Account, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
 ) -> set[str]:
-    """Symbols still held, with no open order, whose last kill order expired (ttl_expired)."""
+    """Symbols still held, with no open order, whose last kill order expired (ttl_expired) or
+    could not pay its charges at the fill."""
     held = {sym for sym in portfolio.positions() if sym in kill_ids}
     if not held:
         return set()
@@ -636,8 +657,10 @@ def _lapsed_kills(
         sym
         for sym in held
         if (r := last.get(kill_ids[sym])) is not None
-        and r.status == OrderStatus.CANCELED
-        and r.reason == "ttl_expired"
+        and (
+            (r.status == OrderStatus.CANCELED and r.reason == "ttl_expired")
+            or (r.status == OrderStatus.REJECTED and r.reason == "insufficient_cash_at_fill")
+        )
     }
 
 
@@ -768,6 +791,24 @@ def run_engine(
     run first at the step's time. The perp rules (funding, liquidation, trailing funding) apply
     to the perp book only.
     """
+    return _run_engine(strategy, feed, broker, portfolio, log, config, tax=tax, lots=lots)
+
+
+def _run_engine(
+    strategy: Strategy,
+    feed: DataFeed,
+    broker: BacktestBroker,
+    portfolio: Portfolio | MixedPortfolio,
+    log: EventLog,
+    config: EngineConfig,
+    *,
+    tax: TaxModel | None = None,
+    lots: LotBook | None = None,
+    fee_bound_for: Callable[[datetime], FeeBound] | None = None,
+) -> EngineResult:
+    """`run_engine`, plus `fee_bound_for(step ts)` for charge runs: the sizing estimate of a
+    fill's charges, used wherever an order is sized, validated or reserved (the broker's check
+    at the fill decides)."""
     if (tax is None) != (lots is None):
         raise EngineError("run_engine: tax and lots must be given together")
     instruments, warmup, perp, mixed = _check_wiring(strategy, feed, portfolio)
@@ -825,6 +866,7 @@ def run_engine(
         for sym, bar in step.bars.items():
             last_close[sym] = bar.close
         portfolio.mark(ts, {sym: bar.close for sym, bar in step.bars.items()})
+        fee_bound = None if fee_bound_for is None else fee_bound_for(ts)
         ctx = StepContext(
             ts,
             feed,
@@ -833,7 +875,13 @@ def run_engine(
             log,
             config.buy_buffer,
             _sale_credit_fn(
-                portfolio, broker, inst_by_sym, last_close, config.buy_buffer, withholding
+                portfolio,
+                broker,
+                inst_by_sym,
+                last_close,
+                config.buy_buffer,
+                withholding,
+                fee_bound,
             ),
             signal_insts,
         )
@@ -858,7 +906,16 @@ def run_engine(
                 )
                 broker.cancel_all("kill_switch")
                 _submit_kill(
-                    ts, portfolio, broker, log, inst_by_sym, last_close, seen, kill_ids, None
+                    ts,
+                    portfolio,
+                    broker,
+                    log,
+                    inst_by_sym,
+                    last_close,
+                    seen,
+                    kill_ids,
+                    None,
+                    fee_bound,
                 )
         elif killed_at is not None:
             # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
@@ -874,6 +931,7 @@ def run_engine(
                     seen,
                     kill_ids,
                     lapsed,
+                    fee_bound,
                 )
 
         if killed_at is None:
@@ -890,7 +948,7 @@ def run_engine(
                 raw: object = _guard("on_bar", ts, strategy.on_bar, ctx)
                 _submit_intent(
                     raw, ctx, config, broker, log, inst_by_sym, last_close, seen, portfolio,
-                    withholding, delisted,
+                    withholding, delisted, fee_bound,
                 )  # fmt: skip
         pending = portfolio.snapshot()
 
@@ -904,7 +962,8 @@ def run_engine(
         _apply(broker.settle_at_close(last_ts, orders), portfolio, log, taxing)
     log.record_equity(portfolio.snapshot())
     deferred = 0.0
-    if taxing is not None and not config.close_at_end:
+    # With close_at_end, positions are left only when the broker rejected a closing sell.
+    if taxing is not None and (not config.close_at_end or portfolio.positions()):
         deferred = _deferred_tax(portfolio, taxing, last_close)
     return EngineResult(
         equity=log.equity(),
@@ -939,7 +998,10 @@ def _books_end(portfolio: MixedPortfolio) -> BookBalances:
 
 def _deferred_model(taxing: _Taxing) -> DeferredTaxModel:
     if not isinstance(taxing.model, DeferredTaxModel):
-        raise ConfigError("the tax model has no deferred_tax: add it or set close_at_end = true")
+        raise ConfigError(
+            "the tax model has no deferred_tax: add it or set close_at_end = true "
+            "(it is also needed when a closing sell could not pay its charges)"
+        )
     return taxing.model
 
 
@@ -975,6 +1037,7 @@ def _sale_credit_fn(
     last_close: Mapping[str, float],
     buffer: float,
     withholding: _Withholding | None,
+    fee_bound: FeeBound | None = None,
 ) -> Callable[[str, float], float]:
     """Context.sale_credit: what a MARKET SELL of qty would credit right now (spot only).
 
@@ -989,7 +1052,7 @@ def _sale_credit_fn(
             return 0.0
         if not math.isfinite(qty) or qty <= 0:
             return 0.0
-        view = _new_view(portfolio, inst_by_sym, last_close, withholding)
+        view = _new_view(portfolio, inst_by_sym, last_close, withholding, fee_bound)
         open_orders = broker.open_orders()
         for o in open_orders:
             view.reserve(o)
@@ -1002,7 +1065,8 @@ def _sale_credit_fn(
                 view.credit_sale(o, buffer)
         if qty > view.position(symbol).qty:
             return 0.0
-        return _spot_credit(inst, qty, ref, buffer, withholding, view.credited(symbol))
+        skip = view.credited(symbol)
+        return _spot_credit(inst, qty, ref, buffer, withholding, skip, fee_bound)
 
     return credit
 
@@ -1029,6 +1093,7 @@ def _submit_intent(
     portfolio: _Account,
     withholding: _Withholding | None = None,
     delisted: set[str] | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> None:
     if isinstance(raw, NoAction):
         return
@@ -1041,7 +1106,7 @@ def _submit_intent(
     for sym in named:
         if ctx.is_signal(sym):
             raise StrategyError(f"{sym!r} is a signal symbol and cannot be traded")
-    view = _new_view(portfolio, inst_by_sym, last_close, withholding)  # live: sees transfers
+    view = _new_view(portfolio, inst_by_sym, last_close, withholding, fee_bound)  # live
     open_orders = broker.open_orders()
     for o in open_orders:
         view.reserve(o)
@@ -1109,6 +1174,14 @@ def _target_orders(
     Plain spot runs get exactly the call they always got.
     """
     args = (raw.weights, ctx, config.rebalance_band, config.global_max_leverage)
+    if view.fee_bound is not None:  # charge runs are spot only
+        return weights_to_orders(
+            *args,
+            open_orders=open_orders,
+            cash_buffer=config.buy_buffer,
+            sale_withholding=withholding,
+            fee_bound=view.fee_bound,
+        )
     if view.perp:
         return weights_to_orders(
             *args,
@@ -1165,6 +1238,7 @@ def _admit(
                 inst_by_sym[order.symbol],
                 last_close[order.symbol],
                 view.for_symbol(order.symbol),
+                fee_bound=view.fee_bound,
             )
             reason = ack.reason
         if reason:
