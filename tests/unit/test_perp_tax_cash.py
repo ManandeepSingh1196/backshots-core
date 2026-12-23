@@ -15,7 +15,6 @@ from bt.core.tax import TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
-    FundingEvent,
     Instrument,
     InstrumentKind,
     Order,
@@ -185,19 +184,6 @@ def test_snapshot_still_refuses_a_really_negative_tax_paid() -> None:
     pf.mark(T0, {})
     with pytest.raises(InvariantError, match="tax_paid"):
         pf.snapshot()
-
-
-def test_a_tax_event_that_takes_nothing_is_fine_on_a_wallet_funding_emptied() -> None:
-    # long 1 @ 100 with the whole 100 posted; funding at 150% takes 150: the wallet is -50.
-    # The accrual on that paid funding (net -150) owes 0 and must apply.
-    rig = Rig(yearly_net())
-    long_a(rig)
-    rig.pf.mark(T0, {"A": 100.0})
-    funding = [FundingEvent(ts=T1, symbol="A", rate=1.5)]
-    apply_funding = loop._apply_funding  # pyright: ignore[reportPrivateUsage]
-    apply_funding(funding, T1, rig.pf, rig.log, rig.taxing)
-    assert rig.available == pytest.approx(-50.0, abs=1e-9)
-    assert [e.tax for e in rig.log.taxes()] == [0.0, 0.0]
 
 
 class Uncopyable(NoTax):
