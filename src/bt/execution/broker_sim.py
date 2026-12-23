@@ -88,6 +88,7 @@ class _Run:
     sold: dict[str, float] = field(default_factory=dict[str, float])  # qty sold/closed this walk
     start: dict[str, float] = field(default_factory=dict[str, float])  # start-of-step perp qty
     wallet: float = 0.0  # start-of-step available perp cash
+    closed: bool = False  # a perp fill of this walk has closed something
     delta: float = 0.0  # cash change (before tax) of the perp fill being settled
     pending: list[tuple[Fill, float]] = field(default_factory=list[tuple[Fill, float]])
     shadow: tuple[TaxModel, _Wallet] | None = None
@@ -436,7 +437,8 @@ class BrokerSim:
         accrual, gains on lots opened this step, tax still payable). Only an exact PerDisposalTax
         or YearlyNetTax is previewed: a plugin or subclass cannot be copied safely, so it keeps
         the running check alone."""
-        if self._tax is None or self._lots is None:
+        # before a close there is no tax to preview; checking `closed` only saves the copy
+        if self._tax is None or self._lots is None or not run.closed:
             return False
         if run.shadow is None:
             # looked up on the type, so an object forwarding attributes to a built-in has none
@@ -526,7 +528,7 @@ class BrokerSim:
         delta = avail - run.cash["perp"]
         if opening > 0 and self._overdraws(run, delta):
             return "insufficient_margin_at_fill"
-        run.delta = delta
+        run.delta, run.closed = delta, run.closed or closing > 0
         run.cash["perp"] = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
         run.sold[sym] = sold
         run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg
