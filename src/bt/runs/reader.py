@@ -17,8 +17,10 @@ from bt.core._renamed import (
     upgrade_archived_tax_table,
 )
 from bt.core.errors import BtError, RunError
+from bt.costs.charges import ChargeOrigin, Stage
 from bt.runs.config import Layer, RunConfig
 from bt.runs.frames import (
+    CHARGES_SCHEMA,
     EQUITY_SCHEMA,
     MESSAGES_SCHEMA,
     ORDERS_MIXED_SCHEMA,
@@ -27,7 +29,7 @@ from bt.runs.frames import (
     TRADES_SCHEMA,
 )
 from bt.runs.meta import RunMeta, meta_from_json
-from bt.runs.writer import RUN_FILES
+from bt.runs.writer import CHARGES_FILE, RUN_FILES
 
 _MIN_HASH_REF = 4
 
@@ -35,7 +37,9 @@ _MIN_HASH_REF = 4
 @dataclass(frozen=True, slots=True)
 class RunData:
     """One run directory, parsed. Invariants: every RUN_FILES entry existed and parsed; frames
-    match their *_SCHEMA; metrics null values are NaN."""
+    match their *_SCHEMA; metrics null values are NaN; `charges` is set exactly for a charges
+    run, with no null but order_id (set on fill and order lines, null on intraday ones), known
+    stages and origins, non-empty names and finite amounts."""
 
     run_dir: Path
     config: RunConfig
@@ -47,6 +51,7 @@ class RunData:
     messages: pl.DataFrame
     report: str
     sources: Mapping[str, Layer] | None = None  # sources.json, if the run wrote one
+    charges: pl.DataFrame | None = None  # charges.parquet of a charges run
 
 
 def _text(run_dir: Path, name: str) -> str:
@@ -89,6 +94,31 @@ def _frame(run_dir: Path, name: str, schema: Mapping[str, pl.DataType]) -> pl.Da
         )
     if df.columns != list(schema) or dict(df.schema) != dict(schema):
         raise RunError(f"{name} in {run_dir} does not match its schema: {dict(df.schema)}")
+    return df
+
+
+def _charges(run_dir: Path, config: RunConfig) -> pl.DataFrame | None:
+    """charges.parquet: required for a charges run, refused for a venue run."""
+    path = run_dir / CHARGES_FILE
+    if config.costs.fees != "charges":
+        if path.exists():
+            raise RunError(f"run {run_dir} has {CHARGES_FILE} but did not use charges")
+        return None
+    if not path.is_file():
+        raise RunError(f"run {run_dir} is missing {CHARGES_FILE}")
+    df = _frame(run_dir, CHARGES_FILE, CHARGES_SCHEMA)
+    stage, no_order = df["stage"], df["order_id"].is_null()
+    ok = (
+        not (stage.is_in(["fill", "order"]) & no_order).any()
+        and not ((stage == "intraday") & ~no_order).any()
+        and (df["name"] != "").all()
+        and all(df[c].null_count() == 0 for c in df.columns if c != "order_id")
+        and df["stage"].is_in(get_args(Stage)).all()
+        and df["origin"].is_in(get_args(ChargeOrigin)).all()
+        and df["amount"].is_finite().all()
+    )
+    if not ok:
+        raise RunError(f"{CHARGES_FILE} in {run_dir} holds values no run writes")
     return df
 
 
@@ -142,6 +172,7 @@ def read_run(run_dir: Path) -> RunData:
         messages=_frame(run_dir, "messages.parquet", MESSAGES_SCHEMA),
         report=_text(run_dir, "report.txt"),
         sources=_sources(run_dir),
+        charges=_charges(run_dir, config),
     )
 
 

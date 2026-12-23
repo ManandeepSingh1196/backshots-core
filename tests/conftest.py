@@ -8,7 +8,7 @@ from bt.strategy import registry
 from tests.support.examples import EXAMPLES_PREFIX, EXAMPLES_SOURCE
 
 # Registered at import by design (tests/support); every other test-only name must not leak.
-_ALLOWED = frozenset({"test_buy_once", "test_weights"})
+_ALLOWED = frozenset({"test_buy_once", "test_charge_script", "test_weights"})
 
 
 @pytest.fixture(scope="session", autouse=True)

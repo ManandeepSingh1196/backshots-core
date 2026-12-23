@@ -1,9 +1,10 @@
 """run_backtest: RunConfig -> components -> engine -> run directory."""
 
 import hashlib
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -13,12 +14,19 @@ from bt.analytics.benchmark import (
     benchmark_metrics,
     buy_hold_curve,
 )
-from bt.analytics.metrics import RampFractions, compute_metrics, tax_by_fiscal_year
+from bt.analytics.metrics import (
+    RampFractions,
+    _charge_metrics,  # pyright: ignore[reportPrivateUsage]
+    compute_metrics,
+    tax_by_fiscal_year,
+)
 from bt.analytics.report import delist_note, render_report, transfer_note
+from bt.core.calendar import Calendar, bar_day
 from bt.core.errors import ConfigError, DataError, EngineError, InvariantError
 from bt.core.events import EventLog
 from bt.core.tax import LotBook, TaxModel
-from bt.core.types import Instrument, InstrumentKind
+from bt.core.types import Instrument, InstrumentKind, Side
+from bt.costs.charges import ChargeLedger, ChargeModel, ChargeSchedule
 from bt.costs.tax import (
     NoTax,
     PerDisposalTax,
@@ -29,10 +37,17 @@ from bt.costs.tax import (
 )
 from bt.data.catalog import Catalog, resolve_source
 from bt.data.feed import DataFeed, ParquetFeed
+from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.delay import DelayedStrategy
-from bt.engine.loop import EngineConfig, EngineResult, run_engine
+from bt.engine.loop import (
+    EngineConfig,
+    EngineResult,
+    _run_engine,  # pyright: ignore[reportPrivateUsage]
+    run_engine,
+)
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
+from bt.execution.rules import FeeBound
 from bt.execution.slippage import FixedBps, SlippageModel
 from bt.portfolio.lots import FifoLotBook
 from bt.portfolio.mixed import MixedPortfolio
@@ -42,6 +57,8 @@ from bt.runs.config import (
     Layer,
     RunConfig,
     RunSection,
+    _charge_origin,  # pyright: ignore[reportPrivateUsage]
+    _charge_schedule,  # pyright: ignore[reportPrivateUsage]
     _project_sources,  # pyright: ignore[reportPrivateUsage]
     calendar_of,
     resolve_config,
@@ -54,7 +71,13 @@ from bt.runs.fingerprint import (
     funding_gaps,
     window_coverage,
 )
-from bt.runs.frames import equity_frame, messages_frame, orders_frame, trades_frame
+from bt.runs.frames import (
+    charges_frame,
+    equity_frame,
+    messages_frame,
+    orders_frame,
+    trades_frame,
+)
 from bt.runs.meta import (
     RunMeta,
     git_info,
@@ -332,10 +355,76 @@ def _new_portfolio(
     return Portfolio(initial, insts, margin_leverage=lev if _has_perp(cfg) else 1.0)
 
 
-def _refuse_charges(cfg: RunConfig) -> None:
-    """ConfigError for a charge config: no engine pass can price it yet."""
-    if cfg.costs.fees == "charges":
-        raise ConfigError('costs.fees = "charges" is not supported by runs yet')
+@dataclass(frozen=True, slots=True)
+class _ChargeParts:
+    """One engine pass's charge rows and ledger (the ledger is stateful: never reused)."""
+
+    schedule: ChargeSchedule
+    ledger: ChargeLedger
+
+
+def _run_schedule(
+    cfg: RunConfig, sources: Mapping[str, Layer] | None, pack: Pack | None
+) -> ChargeSchedule | None:
+    """The charge rows of a charges run (None for venue fees), with the pack's real rows.
+
+    ConfigError for a traded perp, or when the pack given is not the one market.pack_id names."""
+    if cfg.costs.fees != "charges":
+        return None
+    if _has_perp(cfg):
+        raise ConfigError(
+            'costs.fees = "charges" is spot only: perps can be signals, but cannot be traded'
+        )
+    given = None if pack is None else pack.pack_id
+    if given != cfg.market.pack_id:
+        raise ConfigError(
+            f"market.pack_id is {cfg.market.pack_id!r} but the pack given is {given!r}; "
+            "set market.pack to the pack the config was made with"
+        )
+    rows = () if pack is None else pack.charges
+    return _charge_schedule(cfg, rows, _charge_origin(sources))
+
+
+def _trading_day(calendar: Calendar, timeframe: Timeframe) -> Callable[[datetime], date]:
+    """The trading day of the bar opening at a ts; InvariantError outside every session."""
+    cache: dict[date, list[tuple[datetime, datetime]]] = {}
+
+    def day(ts: datetime) -> date:
+        d = bar_day(calendar, ts, timeframe, cache)
+        if d is None:
+            raise InvariantError(f"no trading day for {ts.isoformat()}: outside every session")
+        return d
+
+    return day
+
+
+def _fee_bounds(
+    schedule: ChargeSchedule, calendar: Calendar, timeframe: Timeframe
+) -> Callable[[datetime], FeeBound]:
+    """step ts -> the sizing bound for orders decided at that step.
+
+    The order fills on the next bar: its day for 1d bars is the next trading day; intraday it is
+    the day of the bar one timeframe on when that is in a session, else (not known) the larger of
+    the step's day and the next trading day."""
+    today = _trading_day(calendar, timeframe)
+    cache: dict[date, list[tuple[datetime, datetime]]] = {}
+
+    def at(ts: datetime) -> FeeBound:
+        day = today(ts)
+        if timeframe == "1d":
+            days = (calendar.next_trading_day(day),)
+        else:
+            nxt = bar_day(calendar, ts + TIMEFRAME_DELTA[timeframe], timeframe, cache)
+            days = (day, calendar.next_trading_day(day)) if nxt is None else (nxt,)
+
+        def bound(inst: Instrument, side: Side, notional: float) -> float:
+            if not math.isfinite(notional):  # an absurd order: validation rejects it for cash
+                return 0.0
+            return max(schedule.reserve(d, inst.kind, side, notional) for d in days)
+
+        return bound
+
+    return at
 
 
 def _engine_pass(
@@ -349,13 +438,20 @@ def _engine_pass(
     engine_tax: _TaxParts | None,
     slippage: SlippageModel | None = None,
     extra_delay_bars: int = 0,
+    charges: _ChargeParts | None = None,
 ) -> EngineResult:
     """One engine run on fresh components; the pre-tax shadow pass passes None for both.
 
     The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress).
-    Every run, sweep, stress, walk-forward and gate pass goes through here, so charge configs
-    are refused here: ConfigError."""
-    _refuse_charges(cfg)
+    Every run, sweep, stress, walk-forward and gate pass goes through here. A charge config
+    needs `charges` (only `run_backtest` builds it), else ConfigError."""
+    if cfg.costs.fees == "charges" and charges is None:
+        raise ConfigError(
+            'costs.fees = "charges" is not supported by research commands '
+            "(sweep, stress, walkforward, gate) yet"
+        )
+    cal = None if charges is None else calendar_of(cfg)
+    tf = cfg.run.timeframe
     delay = cfg.engine.signal_delay_bars + extra_delay_bars
     if delay > 0:
         strategy = DelayedStrategy(strategy, delay)
@@ -371,7 +467,21 @@ def _engine_pass(
         ttl_bars=cfg.engine.order_ttl_bars,
         tax=None if broker_tax is None else broker_tax.model,
         lots=None if broker_tax is None else broker_tax.lots,
+        charges=None if charges is None else charges.ledger,
+        trading_day=None if cal is None else _trading_day(cal, tf),
     )
+    if charges is not None and cal is not None:
+        return _run_engine(
+            strategy,
+            feed,
+            broker,
+            pf,
+            log,
+            ecfg,
+            tax=None if engine_tax is None else engine_tax.model,
+            lots=None if engine_tax is None else engine_tax.lots,
+            fee_bound_for=_fee_bounds(charges.schedule, cal, tf),
+        )
     if engine_tax is None:
         return run_engine(strategy, feed, broker, pf, log, ecfg)
     return run_engine(
@@ -391,9 +501,11 @@ def run_backtest(
     """Run one backtest and write its run directory; BtErrors propagate, nothing is written then.
 
     The window is checked against the data split before any data is read: it may not reach the
-    holdout set unless `allow_holdout` is True."""
-    _refuse_charges(config)  # before any data is read
+    holdout set unless `allow_holdout` is True.
+
+    With costs.fees = "charges" (spot only) `pack` must be the one market.pack_id names."""
     cfg = resolve_config(config)
+    schedule = _run_schedule(cfg, sources, pack)  # before any data is read
     saved = None if sources is None else _project_sources(sources, cfg)
     check_window(
         cfg.run.start,
@@ -448,12 +560,19 @@ def run_backtest(
 
     oi_notes: list[tuple[str, ...]] = []  # of the last pass; the feed itself is not kept
 
+    ledgers: list[ChargeLedger] = []  # of the last pass (the taxed one, which is written)
+
     def one_pass(p: _TaxParts | None) -> EngineResult:
         # Fresh strategy and feed per pass: both are stateful.
         feed = ParquetFeed(
             catalog, insts, tf, start, end, warmup_bars=warmup, signals=signals, calendar=cal
         )
-        out = _engine_pass(cfg, insts, strategy_cls(params, insts), feed, ecfg, initial, p, p)
+        charges = None
+        if schedule is not None:
+            charges = _ChargeParts(schedule, ChargeLedger(ChargeModel(schedule)))
+            ledgers[:] = [charges.ledger]
+        strategy = strategy_cls(params, insts)
+        out = _engine_pass(cfg, insts, strategy, feed, ecfg, initial, p, p, charges=charges)
         oi_notes[:] = [_open_interest_notes(feed)]
         return out
 
@@ -471,6 +590,8 @@ def run_backtest(
         calendar=cal,
     )
     metrics.update(_fy_metrics(result, parts))
+    if ledgers:
+        metrics.update(_charge_metrics(ledgers[0].lines()))
     equity = equity_frame(result, tf, pre_tax=pre_tax)
     if bench is not None:
         bars = catalog.read_klines("spot", tf, BENCHMARK_SYMBOL)
@@ -546,6 +667,7 @@ def run_backtest(
         report=report,
         sources=saved,
         pack=pack,
+        charges=charges_frame(ledgers[0].quotes()) if ledgers else None,
     )
     run_dir = write_run(runs_dir, run_id, artifacts)
     return RunResult(run_dir, dict(metrics), result.liquidated)

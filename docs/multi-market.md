@@ -99,7 +99,7 @@ Charges are worked out in three stages, because not everything can be decided fr
 
 Charges on other charges (a sales tax on brokerage, for example) are worked out last at each stage.
 
-Whether a trade is intraday isn't known when it fills, because the position might be closed later the same day. Using it at fill time would be look-ahead. So fills are charged at the non-intraday rate first, and the difference is posted at the end of the trading day once it's known. The report shows these adjustments as their own lines.
+Whether a trade is intraday isn't known when it fills, because the position might be closed later the same day. Using it at fill time would be look-ahead. So fills are charged at the non-intraday rate first, and the difference is posted at the end of the trading day once it's known. The report shows these adjustments as their own lines. The end-of-day figures are day totals: a run posts, at each fill, the change that fill makes to them, so `day` and `intraday` lines can be of either sign and add up to the day's total.
 
 ```python
 class CostModel(Protocol):
@@ -108,7 +108,7 @@ class CostModel(Protocol):
     def on_day_end(self, day: date, fills: Sequence[FillContext]) -> list[ChargeLine]: ...
 ```
 
-Each `ChargeLine` has a name, an amount, and where it came from (pack or profile). For runs that use charge lines, the per-line breakdown goes into a new `charges.parquet`. `trades.parquet` keeps its current columns: its `fee` column holds the fee part only, and `cash_flow` also pays the other charges (`Fill.charges`).
+Each `ChargeLine` has a name, an amount, and where it came from (pack, profile or config). For runs that use charge lines, the per-line breakdown goes into `charges.parquet`. `trades.parquet` keeps its current columns: its `fee` column holds the fee part only, and `cash_flow` also pays the other charges (`Fill.charges`).
 
 A charge row looks like this:
 

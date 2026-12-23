@@ -18,6 +18,7 @@ from bt.core.margin import split_close
 from bt.core.rounding import QTY_REL_TOL
 from bt.core.tax import TaxEvent
 from bt.core.types import OrderStatus, Side
+from bt.costs.charges import ChargeLine
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
 
@@ -424,6 +425,24 @@ def _add_tax_and_ramp(m: dict[str, float], result: EngineResult, ramp: RampFract
         out = m[f"final_equity_report_{sfx}"] * (1.0 - ramp.off)
         m[f"fiat_out_report_{sfx}"] = float(out)
         m[f"return_after_ramp_{sfx}"] = float(out / fiat_in - 1.0)
+
+
+def _charge_metrics(  # pyright: ignore[reportUnusedFunction]  (used by engine.backtest)
+    lines: Sequence[ChargeLine],
+) -> dict[str, float]:
+    """The extra metrics of a charges run, in USDT, from the committed lines:
+    `charges_by_name.<name>` (every line of the name), `charges_intraday_by_name.<name>` (its
+    intraday-stage lines) and `intraday_adjustment_usdt` (all intraday-stage lines, charges on
+    them included)."""
+    out: dict[str, float] = {}
+    for name in sorted({c.name for c in lines}):
+        mine = [c for c in lines if c.name == name]
+        out[f"charges_by_name.{name}"] = math.fsum(c.amount for c in mine)
+        out[f"charges_intraday_by_name.{name}"] = math.fsum(
+            c.amount for c in mine if c.stage == "intraday"
+        )
+    out["intraday_adjustment_usdt"] = math.fsum(c.amount for c in lines if c.stage == "intraday")
+    return out
 
 
 def compute_metrics(

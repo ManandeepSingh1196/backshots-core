@@ -37,7 +37,7 @@ seed = 7                       # seed for anything random
 
 Set `run.base_currency` to require every traded and signal instrument to use that quote currency. An automatic benchmark with a different quote is omitted. `bt gate` requires a usable BTCUSDT benchmark for its BTC-relative check. If the benchmark is excluded because of its quote, that check fails and the gate report names both currencies. The setting is saved and hashed when present. Omitting it preserves the existing behavior and run hash. Amounts use the existing report conventions.
 
-With `close_at_end = false` the positions stay open at the end. With a tax model on, the run still reports the after-tax equity it has realised, and also a liquidation value: the after-tax equity minus the tax that would be due if every open position were closed at the last close (no fee on that hypothetical close). The report adds a row for it, the metrics have `deferred_tax_usdt` and `final_equity_usdt_after_tax_liquidation`, and `bt gate` judges the liquidation value. A tax plugin needs a `deferred_tax(positions, lots)` method for this; without one the run stops with a config error (or set `close_at_end = true`).
+With `close_at_end = false` the positions stay open at the end. With a tax model on, the run still reports the after-tax equity it has realised, and also a liquidation value: the after-tax equity minus the tax that would be due if every open position were closed at the last close (no fee on that hypothetical close). The report adds a row for it, the metrics have `deferred_tax_usdt` and `final_equity_usdt_after_tax_liquidation`, and `bt gate` judges the liquidation value. A tax plugin needs a `deferred_tax(positions, lots)` method for this; without one the run stops with a config error (or set `close_at_end = true`). A charges run needs the method even with `close_at_end = true`, because a closing sell that can't pay its charges leaves the position open.
 
 Sharpe, volatility and Sortino are computed on daily returns whatever the timeframe (the equity curve is sampled once per UTC day, annualised with 365), so a 1h run and a 1d run compare directly. Total return, CAGR, drawdown and Calmar use every bar. The BTC benchmark is built from bars at the run's own timeframe and its correlation is also measured on daily returns.
 
@@ -106,7 +106,7 @@ model = "none"                 # "none" or "assumed"
 
 ### Charges
 
-`fees = "charges"` prices fills with dated charge rows instead of the venue's maker/taker fee. **Runs do not support it yet:** the config loads and is validated, but `run`, `sweep`, `stress`, `walkforward` and `gate` refuse it with a config error.
+`fees = "charges"` prices fills with dated charge rows instead of the venue's maker/taker fee. `bt run` supports it for spot: a traded perp is a config error (a perp used only as a signal is fine). **The research commands (`sweep`, `stress`, `walkforward`, `gate`) do not support it yet** and refuse it with a config error.
 
 The rows come from the market pack's `charges.toml` and from `[[costs.charges]]` in a profile or config file. They have the same keys as [a pack's rows](packs.md#chargestoml), except that `source` is optional:
 
@@ -125,7 +125,19 @@ effective_from = 2025-04-01
 
 A config row replaces by name: every pack row with that `name`, of any date, side or kind, is dropped, and only your rows of that name apply. Rows are never merged field by field. Pack rows with other names stay. Like any list, `costs.charges` from a later layer (config over profile) replaces the earlier list as a whole.
 
-Loading the config checks every row, that rows of one name don't overlap and that every `of` names a row. Rows with `fees = "venue"`, or `fees = "charges"` with no rows from the pack or the config, are config errors. A saved `config.toml` keeps only `market.pack_id`, so reloading it can't check `of` names that point at pack rows, or that the pack had rows at all. The rows are saved and hashed; with none, the key is left out and run hashes don't change.
+Loading the config checks every row, that rows of one name don't overlap and that every `of` names a row. Rows with `fees = "venue"`, or `fees = "charges"` with no rows from the pack or the config, are config errors. A saved `config.toml` keeps only `market.pack_id`, so reloading it can't check `of` names that point at pack rows, or that the pack had rows at all. The rows are saved and hashed; with none, the key is left out and run hashes don't change. If the config has a `market.pack_id`, the run needs that exact pack (set `market.pack` to it).
+
+How a charges run behaves:
+
+- Every charge is priced and paid at a fill, in cash. A fill that would leave cash below zero after notional, fee and charges is rejected, sells included.
+- Rows are picked by the fill's trading day: the bar's day for `1d` bars, else the day its session opened on.
+- Orders are sized, checked and reserved with an estimate of their charges (also in `ctx.sale_credit`). The check at the fill is what decides.
+- A closing sell at the end of the run (`run.close_at_end`) that can't pay is rejected (`close_at_end_rejected` in `messages.parquet`): the position stays open and its tax is reported as deferred. A kill-switch order rejected the same way is tried again on later bars.
+- The closing sells are tried once, in symbol order, so a position too small to pay its own charges can be rejected even if a later sell would have covered it.
+- A delisting at the last price (`engine.delisted_mark = "last"`) pays no fee and no charges.
+- The buy-and-hold benchmark still pays the venue's taker fee, not your charge rows.
+
+Besides the usual files, the run folder gets `charges.parquet`, one row per charge line: `ts` (of the fill that caused it), `day`, `stage` (`fill`, `order`, `day` or `intraday`), `name`, `origin` (`pack`, `profile` or `config`), `symbol`, `order_id` (empty for per-security and intraday lines) and `amount`. `day` and `intraday` lines are increments posted at each fill, with buys and sells netted, so they can be of either sign; their sum over a day is the day's total. The file is written even when empty. The metrics gain `charges_by_name.<name>`, `charges_intraday_by_name.<name>` and `intraday_adjustment_usdt`; `cost_fees_usdt` includes every line, and the report has a Charges table. `trades.parquet` keeps its columns: `fee` is the fee part only, and `cash_flow` also pays the other charges.
 
 ### Tax
 
