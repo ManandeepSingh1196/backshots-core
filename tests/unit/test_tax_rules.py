@@ -1,7 +1,7 @@
 import math
 from collections import UserList
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from types import MappingProxyType
 
 import pytest
@@ -131,6 +131,9 @@ def test_parse_accepts_any_mapping_and_sequence() -> None:
         ({"exemption": -1}, "exemption"),
         ({"exemption": math.inf}, "exemption"),
         ({"exemption": False}, "exemption"),
+        ({"rate": 10**400}, "rate is too large"),
+        ({"multiplier": 10**400}, "multiplier is too large"),
+        ({"exemption": 10**400}, "exemption is too large"),
         ({"carry_forward_years": -1}, "carry_forward_years"),
         ({"carry_forward_years": 1.0}, "carry_forward_years"),
         ({"carry_forward_years": True}, "carry_forward_years"),
@@ -200,6 +203,11 @@ def test_parse_checks_profile_values(value: float) -> None:
         parse_tax_rules({"buckets": [{**bucket("a"), "rate": "profile:r"}]}, {"r": value})
 
 
+def test_parse_refuses_a_huge_profile_value() -> None:
+    with pytest.raises(ConfigError, match=r"buckets\[0\] \(a\): rate is too large"):
+        parse_tax_rules({"buckets": [{**bucket("a"), "rate": "profile:r"}]}, {"r": 10**400})
+
+
 # --- bucket_for ------------------------------------------------------------------------------
 
 
@@ -260,6 +268,20 @@ def test_bucket_for_first_match_intraday_and_kind() -> None:
         rules.bucket_for(PERP, d, date(2024, 1, 2), intraday=False)
     with pytest.raises(InvariantError, match="before"):
         rules.bucket_for(SPOT, d, date(2023, 12, 31), intraday=False)
+
+
+@pytest.mark.parametrize(
+    ("opened", "closed"),
+    [
+        (datetime(2023, 1, 1, 23, tzinfo=UTC), datetime(2024, 1, 2, 1, tzinfo=UTC)),
+        (date(2023, 1, 1), datetime(2024, 1, 2, tzinfo=UTC)),
+        (datetime(2023, 1, 1, tzinfo=UTC), date(2024, 1, 2)),
+    ],
+)
+def test_bucket_for_refuses_datetimes(opened: date, closed: date) -> None:
+    rules = rules_of(bucket("long", held_more_than={"days": 365}), bucket("short"))
+    with pytest.raises(InvariantError, match="datetime"):
+        rules.bucket_for(SPOT, opened, closed, intraday=False)
 
 
 # --- assess_years ----------------------------------------------------------------------------
@@ -372,11 +394,33 @@ def test_year_range() -> None:
     assert assess_years(rules, [], [OpeningLoss("a", 2020, 5.0)]) == ()
     opened = assess_years(rules, [], [OpeningLoss("a", 2020, 5.0)], through=2022)
     assert [y.year for y in opened] == [2021, 2022]
-    gap = assess_years(rules, [GainItem(2020, "a", 1.0), GainItem(2023, "a", 1.0)], through=2021)
+    gap = assess_years(rules, [GainItem(2020, "a", 1.0), GainItem(2023, "a", 1.0)])
     assert [y.year for y in gap] == [2020, 2021, 2022, 2023]
     longer = assess_years(rules, [GainItem(2020, "a", 1.0)], through=2022)
     assert [y.year for y in longer] == [2020, 2021, 2022]
     assert longer[2].tax == pytest.approx(0.0, abs=ABS)
+    assert assess_years(rules, [], through=2022) == ()
+
+
+@pytest.mark.parametrize(
+    ("items", "opening", "through"),
+    [
+        ([GainItem(2020, "a", 1.0), GainItem(2023, "a", 1.0)], [], 2022),
+        ([GainItem(2020, "a", 1.0)], [], 2019),
+        ([], [OpeningLoss("a", 2020, 5.0)], 2020),
+    ],
+)
+def test_through_before_the_last_year_is_refused(
+    items: list[GainItem], opening: list[OpeningLoss], through: int
+) -> None:
+    with pytest.raises(InvariantError, match="through"):
+        assess_years(rules_of(bucket("a")), items, opening, through=through)
+
+
+def test_opening_loss_of_a_per_disposal_bucket_is_refused() -> None:
+    rules = rules_of(bucket("flat", netting="per_disposal"))
+    with pytest.raises(InvariantError, match="'flat' is per_disposal"):
+        assess_years(rules, [GainItem(2, "flat", 1.0)], [OpeningLoss("flat", 1, 1.0)])
 
 
 def test_float_residue_is_not_carried() -> None:

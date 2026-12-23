@@ -9,7 +9,7 @@ import calendar
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Final, Literal, cast
 
 from bt.core.errors import ConfigError, InvariantError
@@ -162,7 +162,9 @@ class TaxRules:
         self, kind: InstrumentKind, opened: date, closed: date, *, intraday: bool
     ) -> TaxBucket:
         """The first bucket in rule order that matches. `ConfigError` if none does,
-        `InvariantError` if `closed` is before `opened`."""
+        `InvariantError` if `closed` is before `opened` or either is a datetime."""
+        if isinstance(opened, datetime) or isinstance(closed, datetime):
+            raise InvariantError(f"disposal needs dates, not datetimes: {opened!r}, {closed!r}")
         if closed < opened:
             raise InvariantError(f"disposal closed {closed} before it was opened {opened}")
         for b in self.buckets:
@@ -255,9 +257,15 @@ def _keys(table: Mapping[str, object], known: frozenset[str], lab: str) -> None:
 
 
 def _number(v: object, key: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
+    if isinstance(v, bool) or not isinstance(v, int | float):
         raise ConfigError(f"{key} must be a finite number, got {v!r}")
-    return float(v)
+    try:
+        number = float(v)
+    except OverflowError:  # an int too large for a float
+        raise ConfigError(f"{key} is too large to be a number") from None
+    if not math.isfinite(number):
+        raise ConfigError(f"{key} must be a finite number, got {v!r}")
+    return number
 
 
 def _value(v: object, key: str, profile: Mapping[str, float]) -> float:
@@ -343,15 +351,17 @@ def assess_years(
     through: int | None = None,
 ) -> tuple[YearAssessment, ...]:
     """Work out every tax year from the first item (without items: the year after the latest
-    opening loss) to the later of the last item and `through`, years without items included.
+    opening loss) to `through` (by default the last item), years without items included.
+    Without items the result is empty unless there are opening losses and `through`.
 
     In each year: net each `per_tax_year` bucket (`per_disposal` buckets ignore losses); set
     this year's losses against this year's gains in offset-table order; then carried losses,
     oldest year first and then in rule order, against their own bucket and then its offset
     targets; then the exemption. A loss of year Y is usable up to and including year
     `Y + carry_forward_years`; expired opening losses are ignored. `InvariantError` for a
-    non-finite amount, an unknown bucket, an opening amount `<= 0`, or an opening loss that is
-    not from before the first assessed year.
+    non-finite amount, an unknown bucket, an opening amount `<= 0`, an opening loss of a
+    `per_disposal` bucket or one not from before the first assessed year, or a `through` before
+    the last item (without items: before the first assessed year).
     """
     index = {b.name: i for i, b in enumerate(rules.buckets)}
     for entry in (*items, *opening):
@@ -359,23 +369,28 @@ def assess_years(
             raise InvariantError(f"unknown tax bucket {entry.bucket!r} in {entry}")
         if not math.isfinite(entry.amount):
             raise InvariantError(f"non-finite amount in {entry}")
-    if any(o.amount <= 0 for o in opening):
-        raise InvariantError("an opening loss amount must be > 0")
+    for o in opening:
+        if o.amount <= 0:
+            raise InvariantError(f"an opening loss amount must be > 0: {o}")
+        if rules.buckets[index[o.bucket]].netting == "per_disposal":
+            raise InvariantError(
+                f"bucket {o.bucket!r} is per_disposal and takes no opening loss: {o}"
+            )
 
     amounts: dict[tuple[int, str], list[float]] = {}
     for item in items:
         amounts.setdefault((item.year, item.bucket), []).append(item.amount)
-    ends = [year for year, _ in amounts]
-    if ends:
-        first = min(ends)
-    elif opening:
-        first = max(o.year for o in opening) + 1
+    if items:
+        first = min(item.year for item in items)
+        last = max(item.year for item in items)
+    elif opening and through is not None:
+        first = last = max(o.year for o in opening) + 1
     else:
         return ()
     if through is not None:
-        ends.append(through)
-    if not ends:
-        return ()
+        if through < last:
+            raise InvariantError(f"through={through} is before the last year to assess, {last}")
+        last = through
     if any(o.year >= first for o in opening):
         raise InvariantError(f"an opening loss must be from before the first year, {first}")
 
@@ -388,7 +403,7 @@ def assess_years(
             )
 
     out: list[YearAssessment] = []
-    for year in range(first, max(ends) + 1):
+    for year in range(first, last + 1):
         gains: dict[str, float] = {}
         losses: dict[str, float] = {}
         gain_left: dict[str, float] = {}
