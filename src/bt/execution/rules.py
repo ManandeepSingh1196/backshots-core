@@ -28,10 +28,12 @@ _GRID_ABS_TOL: Final = 1e-6
 type FeeBound = Callable[[Instrument, Side, float], float]
 
 
-def _fee_need(inst: Instrument, side: Side, notional: float, fee_bound: FeeBound | None) -> float:
-    if fee_bound is None:
-        return notional * max(inst.maker_fee, inst.taker_fee, 0.0)
-    return fee_bound(inst, side, notional)
+def checked_fee(fee_bound: FeeBound, inst: Instrument, side: Side, notional: float) -> float:
+    """fee_bound's result; ExecutionError unless it is finite and >= 0."""
+    fee = fee_bound(inst, side, notional)
+    if not (math.isfinite(fee) and fee >= 0):
+        raise ExecutionError(f"fee_bound for {inst.symbol} must be finite and >= 0, got {fee!r}")
+    return fee
 
 
 def _dec(x: float) -> Decimal:
@@ -86,9 +88,7 @@ def _reject(order: Order, reason: RejectReason) -> OrderAck:
     return OrderAck(order.id, OrderStatus.REJECTED, reason)
 
 
-def _validate_perp(
-    order: Order, inst: Instrument, p: float, portfolio: PortfolioView, fee_bound: FeeBound | None
-) -> OrderAck:
+def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: PortfolioView) -> OrderAck:
     """Perp checks, steps 2-5; qty min and step checks are done by the caller."""
     qty = order.qty
     if not order.reduce_only and qty * p < inst.min_notional * (1 - QTY_REL_TOL):
@@ -100,9 +100,8 @@ def _validate_perp(
     if order.reduce_only and opening > close_tolerance(held, inst.qty_step):
         return _reject(order, "reduce_only_increases")
     if opening > 0:
-        need = opening * p / portfolio.margin_leverage + _fee_need(
-            inst, order.side, qty * p, fee_bound
-        )
+        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
+        need = opening * p / portfolio.margin_leverage + qty * p * rate
         if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_margin")
     return OrderAck(order.id, OrderStatus.NEW)
@@ -120,14 +119,16 @@ def validate_order(
 
     Returns a NEW ack or a REJECTED ack carrying the first failing RejectReason.
     Raises ExecutionError only for programmer errors (wrong instrument, bad ref_price).
-    fee_bound (None = the instrument's maker/taker rate) is the cost a buy or a perp opening
-    must have room for.
+    fee_bound (None = the instrument's maker/taker rate) is the cost a spot buy must have room
+    for. It is spot only: with a perp instrument it raises ExecutionError.
     """
     if order.symbol != inst.symbol:
         raise ExecutionError(f"order {order.id} is for {order.symbol}, not {inst.symbol}")
     if not math.isfinite(ref_price) or ref_price <= 0:
         raise ExecutionError(f"ref_price must be finite and > 0, got {ref_price!r}")
     perp = inst.kind == InstrumentKind.PERP
+    if perp and fee_bound is not None:
+        raise ExecutionError(f"order {order.id}: fee_bound is spot only")
     if perp and order.type != OrderType.MARKET:
         return _reject(order, "unsupported_order_type")
     qty = order.qty
@@ -136,7 +137,7 @@ def validate_order(
     if not _on_grid(qty, inst.qty_step):
         return _reject(order, "qty_off_step")
     if perp:
-        return _validate_perp(order, inst, ref_price, portfolio, fee_bound)
+        return _validate_perp(order, inst, ref_price, portfolio)
     if order.type == OrderType.LIMIT:
         assert order.limit_price is not None
         p = order.limit_price
@@ -155,7 +156,7 @@ def validate_order(
         if fee_bound is None:
             need = qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
         else:
-            need = qty * p + fee_bound(inst, order.side, qty * p)
+            need = qty * p + checked_fee(fee_bound, inst, order.side, qty * p)
         if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_cash")
     else:

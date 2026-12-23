@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from bt.core.errors import InvariantError
+from bt.core.errors import EngineError, ExecutionError, InvariantError
 from bt.core.types import Fill, Instrument, InstrumentKind, Order, OrderStatus, OrderType, Side
 from bt.engine.rebalance import weights_to_orders
 from bt.execution.rules import FeeBound, validate_order
@@ -86,17 +86,6 @@ def test_validate_spot_buy_with_bound(cash: float, status: OrderStatus) -> None:
     assert validate_order(order, inst(), 100.0, view, fee_bound=flat16).status == status
 
 
-@pytest.mark.parametrize(
-    ("cash", "status"), [(116.0, OrderStatus.NEW), (115.9, OrderStatus.REJECTED)]
-)
-def test_validate_perp_open_with_bound(cash: float, status: OrderStatus) -> None:
-    """Open 1 @ 100 at leverage 1: margin 100 + 16."""
-    p = inst(kind=InstrumentKind.PERP)
-    order = Order("o", "A", Side.SELL, 1.0, OrderType.MARKET)
-    view = Portfolio(cash, [p]).view()
-    assert validate_order(order, p, 100.0, view, fee_bound=flat16).status == status
-
-
 # --- sizing ----------------------------------------------------------------------------------
 
 
@@ -154,34 +143,21 @@ def test_open_orders_reserve_and_credit_with_bound() -> None:
     assert got == {"A": pytest.approx(4.68, abs=ABS)}
 
 
-def test_perp_grow_fits_margin_plus_bound() -> None:
-    """q * 100 + 16 + 0.125 * q * 100 <= 1000 gives q <= 8.7467, floored 8.746."""
-    ctx = FakeCtx(refs={"A": 100.0}, insts={"A": inst(kind=InstrumentKind.PERP)})
-    got = qtys({"A": 1.0}, ctx, lambda i, s, n: 16.0 + 0.125 * n)
-    assert got == {"A": pytest.approx(8.746, abs=ABS)}
+def test_bound_is_refused_for_perps() -> None:
+    p = inst(kind=InstrumentKind.PERP)
+    order = Order("o", "A", Side.BUY, 1.0, OrderType.MARKET)
+    with pytest.raises(ExecutionError):
+        validate_order(order, p, 100.0, Portfolio(1000.0, [p]).view(), fee_bound=flat16)
+    with pytest.raises(EngineError):
+        qtys({"A": 1.0}, FakeCtx(refs={"A": 100.0}, insts={"A": p}), flat16)
 
 
-def test_perp_exit_credit_is_net_of_bound() -> None:
-    """Exit 10 A (entry 100, posted 1000) credits 1000 - 16 = 984; B: 100 q + 16 <= 984."""
-    p = InstrumentKind.PERP
-    ctx = FakeCtx(
-        refs={"A": 100.0, "B": 100.0},
-        insts={"A": inst(kind=p), "B": inst("B", p)},
-        held={"A": 10.0},
-        posted={"A": 1000.0},
-        entry={"A": 100.0},
-    )
-    got = qtys({"B": 1.0}, ctx, flat16)
-    assert got == {"A": 10.0, "B": pytest.approx(9.68, abs=ABS)}
-    reduce = Order("x", "A", Side.SELL, 10.0, OrderType.MARKET)
-    got = qtys({"B": 1.0}, ctx, flat16, open_orders=[reduce])
-    assert got == {"B": pytest.approx(9.68, abs=ABS)}
-
-
-def test_perp_open_order_reserves_margin_and_bound() -> None:
-    """Open buy 2 A @ 100 reserves 200 + 16: 100 q + 16 <= 784 gives q = 7.68."""
-    p = InstrumentKind.PERP
-    ctx = FakeCtx(refs={"A": 100.0, "B": 100.0}, insts={"A": inst(kind=p), "B": inst("B", p)})
-    buy = Order("x", "A", Side.BUY, 2.0, OrderType.MARKET)
-    got = qtys({"A": 0.2, "B": 0.8}, ctx, flat16, open_orders=[buy])
-    assert got == {"B": pytest.approx(7.68, abs=ABS)}
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -1.0])
+def test_bad_bound_is_refused(bad: float) -> None:
+    order = Order("o", "A", Side.BUY, 1.0, OrderType.MARKET)
+    with pytest.raises(ExecutionError):
+        validate_order(
+            order, inst(), 100.0, Portfolio(1000.0, [inst()]).view(), fee_bound=lambda i, s, n: bad
+        )
+    with pytest.raises(ExecutionError):
+        qtys({"A": 1.0}, FakeCtx(refs={"A": 100.0}, insts={"A": inst()}), lambda i, s, n: bad)
