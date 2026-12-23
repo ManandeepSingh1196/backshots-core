@@ -388,20 +388,21 @@ def test_show_on_date_lists_rows_in_force() -> None:
     assert bad.exit_code == 1
 
 
-def test_load_pack_refuses_overlapping_rows_and_check_reports_them_once(tmp_path: Path) -> None:
+def test_a_pack_with_overlapping_rows_loads_and_is_reported_by_check(tmp_path: Path) -> None:
     p = _copy(tmp_path)
     with (p / "charges.toml").open("a") as fh:
         fh.write(
             "[[charges]]\nname = 'brokerage'\napplies_to = ['*']\nside = 'buy'\n"
             "on = 'notional'\nrate = 0.5\neffective_from = 2024-01-01\nsource = 's'\n"
         )
-    with pytest.raises(ConfigError, match=r"charges\.toml: .*overlap"):
-        load_pack(str(p))
-    (p / "calendar.toml").write_text('tz = "Nowhere/Land"\nsessions = ["09:30-16:00"]\n')
-    problems = check_pack(p)
-    assert sum("overlap" in x for x in problems) == 1
-    assert any("calendar.toml" in x and "Nowhere" in x for x in problems)
-    assert len(problems) == 2
+    assert len(load_pack(str(p)).charges) == 4  # still inspectable
+    for command in ("list", "show"):
+        args = ["packs", command] + ([str(p)] if command == "show" else [])
+        res = runner.invoke(app, args)
+        assert res.exit_code == 0, res.output
+    assert sum("overlap" in x for x in check_pack(p)) == 1
+    with pytest.raises(ConfigError, match=r"\(brokerage\) and .*\(brokerage\) overlap"):
+        load_config(None, [*BASE, "costs.fees=charges", f"market.pack='{p}'"])
 
 
 @pytest.mark.parametrize("name", ["pack.toml", "calendar.toml", "charges.toml"])
