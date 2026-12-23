@@ -91,7 +91,7 @@ slow = 100
 
 ```toml
 [costs]
-fees = "venue"                 # each instrument's maker/taker fee
+fees = "venue"                 # each instrument's maker/taker fee, or "charges" (see below)
 
 [costs.slippage]
 model = "fixed_bps"
@@ -103,6 +103,29 @@ model = "none"                 # "none", "per_disposal", "yearly_net" or "plugin
 [costs.ramp]
 model = "none"                 # "none" or "assumed"
 ```
+
+### Charges
+
+`fees = "charges"` prices fills with dated charge rows instead of the venue's maker/taker fee. **Runs do not support it yet:** the config loads and is validated, but `run`, `sweep`, `stress`, `walkforward` and `gate` refuse it with a config error.
+
+The rows come from the market pack's `charges.toml` and from `[[costs.charges]]` in a profile or config file. They have the same keys as [a pack's rows](packs.md#chargestoml), except that `source` is optional:
+
+```toml
+[costs]
+fees = "charges"
+
+[[costs.charges]]
+name = "brokerage"
+applies_to = ["spot"]
+side = "both"
+on = "notional"
+rate = 0.0005
+effective_from = 2025-04-01
+```
+
+A config row replaces by name: every pack row with that `name`, of any date, side or kind, is dropped, and only your rows of that name apply. Rows are never merged field by field. Pack rows with other names stay. Like any list, `costs.charges` from a later layer (config over profile) replaces the earlier list as a whole.
+
+Loading the config checks every row, that rows of one name don't overlap and that every `of` names a row. Rows with `fees = "venue"`, or `fees = "charges"` with no rows from the pack or the config, are config errors. A saved `config.toml` keeps only `market.pack_id`, so reloading it can't check `of` names that point at pack rows, or that the pack had rows at all. The rows are saved and hashed; with none, the key is left out and run hashes don't change.
 
 ### Tax
 

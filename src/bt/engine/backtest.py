@@ -332,6 +332,12 @@ def _new_portfolio(
     return Portfolio(initial, insts, margin_leverage=lev if _has_perp(cfg) else 1.0)
 
 
+def _refuse_charges(cfg: RunConfig) -> None:
+    """ConfigError for a charge config: no engine pass can price it yet."""
+    if cfg.costs.fees == "charges":
+        raise ConfigError('costs.fees = "charges" is not supported by runs yet')
+
+
 def _engine_pass(
     cfg: RunConfig,
     insts: Sequence[Instrument],
@@ -346,7 +352,10 @@ def _engine_pass(
 ) -> EngineResult:
     """One engine run on fresh components; the pre-tax shadow pass passes None for both.
 
-    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress)."""
+    The strategy is delayed by engine.signal_delay_bars plus `extra_delay_bars` (stress).
+    Every run, sweep, stress, walk-forward and gate pass goes through here, so charge configs
+    are refused here: ConfigError."""
+    _refuse_charges(cfg)
     delay = cfg.engine.signal_delay_bars + extra_delay_bars
     if delay > 0:
         strategy = DelayedStrategy(strategy, delay)
@@ -383,6 +392,7 @@ def run_backtest(
 
     The window is checked against the data split before any data is read: it may not reach the
     holdout set unless `allow_holdout` is True."""
+    _refuse_charges(config)  # before any data is read
     cfg = resolve_config(config)
     saved = None if sources is None else _project_sources(sources, cfg)
     check_window(

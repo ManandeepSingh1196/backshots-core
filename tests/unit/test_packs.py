@@ -386,3 +386,20 @@ def test_show_on_date_lists_rows_in_force() -> None:
     assert "(none)" in none.output.split("charges in force")[1]
     bad = runner.invoke(app, ["packs", "show", str(FIXTURE), "--on", "soon"])
     assert bad.exit_code == 1
+
+
+def test_a_pack_with_overlapping_rows_loads_and_is_reported_by_check(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    with (p / "charges.toml").open("a") as fh:
+        fh.write(
+            "[[charges]]\nname = 'brokerage'\napplies_to = ['*']\nside = 'buy'\n"
+            "on = 'notional'\nrate = 0.5\neffective_from = 2024-01-01\nsource = 's'\n"
+        )
+    assert len(load_pack(str(p)).charges) == 4  # still inspectable
+    for command in ("list", "show"):
+        args = ["packs", command] + ([str(p)] if command == "show" else [])
+        res = runner.invoke(app, args)
+        assert res.exit_code == 0, res.output
+    assert sum("overlap" in x for x in check_pack(p)) == 1
+    with pytest.raises(ConfigError, match=r"\(brokerage\) and .*\(brokerage\) overlap"):
+        load_config(None, [*BASE, "costs.fees=charges", f"market.pack='{p}'"])
