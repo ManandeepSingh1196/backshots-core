@@ -127,3 +127,22 @@ def test_deep_table_header_is_a_config_error(tmp_path: Path) -> None:
     p.write_text("[engine." + ".".join(["a"] * 3000) + "]\nx = 1\n", encoding="utf-8")
     with pytest.raises(ConfigError, match=r"deep\.toml"):
         load_profile(p)
+
+
+def test_big_int_in_profile_is_a_config_error(tmp_path: Path) -> None:
+    p = _write(tmp_path, "big.toml", "[engine]\norder_ttl_bars = " + "9" * 5000 + "\n")
+    with pytest.raises(ConfigError, match=r"bad TOML in profile .*big\.toml"):
+        load_profile(p)
+
+
+def test_undecodable_profile_is_still_cannot_read(tmp_path: Path) -> None:
+    p = tmp_path / "bin.toml"
+    p.write_bytes(b"\xff\xfe")
+    with pytest.raises(ConfigError, match="cannot read profile"):
+        load_profile(p)
+
+
+def test_very_long_key_in_profile_is_a_config_error(tmp_path: Path) -> None:
+    p = _write(tmp_path, "long.toml", "[costs." + ".".join(["a"] * 995) + "]\nx = 1\n")
+    with pytest.raises(ConfigError, match="nested too deeply"):
+        load_config(None, [*BASE, f"market.profile='{p}'"])

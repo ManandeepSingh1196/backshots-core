@@ -153,6 +153,13 @@ def load_instruments_file(path: Path) -> list[Instrument]:
     entry > [defaults] > INSTRUMENT_DEFAULTS; (venue_symbol, kind) is unique.
     """
     try:
+        return _read_instruments(path)
+    except (ValueError, OverflowError, RecursionError) as e:  # huge integer, too deeply nested
+        raise DataError(f"cannot read instruments file {path}: {e}") from e
+
+
+def _read_instruments(path: Path) -> list[Instrument]:
+    try:
         with path.open("rb") as fh:
             doc = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as e:

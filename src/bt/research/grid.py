@@ -43,6 +43,13 @@ def _canon(value: ParamValue) -> str:
 def load_grid(path: Path) -> ParamGrid:
     """Read a grid TOML with exactly one `[params]` table of non-empty, duplicate-free lists."""
     try:
+        return _read_grid(path)
+    except (ValueError, RecursionError) as exc:  # huge integer, too deeply nested
+        raise ConfigError(f"bad grid {path}: {exc}") from exc
+
+
+def _read_grid(path: Path) -> ParamGrid:
+    try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise ConfigError(f"grid not found: {path}") from exc

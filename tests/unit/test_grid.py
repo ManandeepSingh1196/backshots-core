@@ -167,3 +167,23 @@ def test_stability() -> None:
 def test_stability_wrong_length() -> None:
     with pytest.raises(InvariantError):
         stability_check(g(3), [1.0, 1.0], 0, 0.3)
+
+
+_HEX = "0x" + "f" * 5000  # parses, but is past Python's int-to-str limit
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[params]\nx = [" + "9" * 5000 + "]\n",
+        f"[params]\nx = [{_HEX}]\n",
+        f"[params]\nx = {_HEX}\n",
+        "[params]\nx = " + "[" * 5000 + "]" * 5000 + "\n",
+    ],
+    ids=["big_int", "big_hex", "big_hex_scalar", "deep"],
+)
+def test_grid_huge_integer_and_deep_nesting_are_config_errors(tmp_path: Path, text: str) -> None:
+    p = tmp_path / "g.toml"
+    p.write_text(text)
+    with pytest.raises(ConfigError, match=r"g\.toml"):
+        load_grid(p)

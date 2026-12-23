@@ -403,3 +403,19 @@ def test_a_pack_with_overlapping_rows_loads_and_is_reported_by_check(tmp_path: P
     assert sum("overlap" in x for x in check_pack(p)) == 1
     with pytest.raises(ConfigError, match=r"\(brokerage\) and .*\(brokerage\) overlap"):
         load_config(None, [*BASE, "costs.fees=charges", f"market.pack='{p}'"])
+
+
+@pytest.mark.parametrize("name", ["pack.toml", "calendar.toml", "charges.toml"])
+def test_big_int_in_a_pack_file_is_a_config_error(tmp_path: Path, name: str) -> None:
+    p = _copy(tmp_path)
+    (p / name).write_text("x = " + "9" * 5000 + "\n")
+    with pytest.raises(ConfigError, match=rf"bad {name}"):
+        load_pack(str(p))
+    assert any(f"bad {name}" in x for x in check_pack(p))
+
+
+def test_very_long_key_in_a_pack_calendar_is_a_config_error(tmp_path: Path) -> None:
+    p = _copy(tmp_path)
+    (p / "calendar.toml").write_text("[" + ".".join(["a"] * 995) + "]\nx = 1\n")
+    with pytest.raises(ConfigError, match="nested too deeply"):
+        load_config(None, [*BASE, f"market.pack='{p}'"])
