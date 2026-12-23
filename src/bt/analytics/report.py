@@ -515,14 +515,19 @@ def _window_short(config: RunConfig, ts: Sequence[datetime]) -> bool:
     delta = TIMEFRAME_DELTA[run.timeframe]
     lo, hi = _midnight(run.start), _midnight(run.end) + _DAY
     edges: list[tuple[datetime, datetime]] = []
-    for k in range(-1, (run.end - run.start).days + 2):
-        for o, c in cal.sessions(run.start + timedelta(days=k)):
+    # from two dates back: a session past midnight can reach a UTC window that late (UTC-12)
+    # ordinals, clamped so that neither a date nor its UTC sessions leave datetime's range
+    first_day = max(run.start.toordinal() - 2, date.min.toordinal() + 1)
+    last_day = min(run.end.toordinal() + 1, date.max.toordinal() - 2)
+    for n in range(first_day, last_day + 1):
+        for o, c in cal.sessions(date.fromordinal(n)):
             first, last = _ceil(max(o, lo), delta), _floor(min(c, hi) - _MICRO, delta)
             if first <= last:
                 edges.append((first, last))
     if not edges:
         return True
-    return ts[0] != edges[0][0] or ts[-1] < edges[-1][1]
+    # min and max: at a DST change a tail can end after the next day's session
+    return ts[0] != min(e[0] for e in edges) or ts[-1] < max(e[1] for e in edges)
 
 
 def _floor(t: datetime, delta: timedelta) -> datetime:
