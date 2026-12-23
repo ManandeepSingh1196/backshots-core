@@ -46,7 +46,8 @@ _BUCKET_KEYS: Final = frozenset(
 )
 _LATER: Final = frozenset({"effective_from", "source", "includes", "withholding"})
 _KINDS: Final = frozenset(k.value for k in InstrumentKind)
-# a carried loss no bigger than this (absolute, or relative to the loss as made) is float residue
+# A carried loss no bigger than this is float residue: absolute, or relative to the loss as made
+# (for an opening loss, to the amount passed in).
 _ZERO: Final = 1e-9
 _ZERO_REL: Final = 1e-12
 
