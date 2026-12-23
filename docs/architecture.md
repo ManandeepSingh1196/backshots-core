@@ -19,7 +19,7 @@ src/bt/
   cli/         the bt command
 ```
 
-`core` imports nothing else from `bt`. Most of the others only import from `core` and the modules beneath them, and a test checks the import rules.
+`core` imports nothing else from `bt`. Most of the others only import from `core` and the modules beneath them, and a test checks the import rules. One exception: `execution` may import `costs.charges` (and nothing else in `costs`), because the broker prices a run's charge lines inside its funds check.
 
 ## One run, start to finish
 
