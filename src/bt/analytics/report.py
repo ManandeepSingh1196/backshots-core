@@ -350,6 +350,30 @@ def _costs(config: RunConfig, m: Mapping[str, float]) -> list[str]:
     )
     out = ["Costs"]
     out += _table(["cost", config.run.report_currency, "USDT", "% of initial"], rows)
+    if config.costs.fees == "charges":
+        out += ["", *_charges_table(m)]
+    return out
+
+
+_BY_NAME: Final = "charges_by_name."
+_INTRADAY_BY_NAME: Final = "charges_intraday_by_name."
+_NAME_WIDTH: Final = 40
+
+
+def _charges_table(m: Mapping[str, float]) -> list[str]:
+    """Per charge name: its total and the part that came from intraday adjustments (USDT)."""
+    rows: list[list[str]] = []
+    for name in sorted(k.removeprefix(_BY_NAME) for k in m if k.startswith(_BY_NAME)):
+        # names come from pack and config files: no control characters, no over-long lines
+        shown = name if name.isprintable() else ascii(name)
+        if len(shown) > _NAME_WIDTH:
+            shown = shown[: _NAME_WIDTH - 3] + "..."
+        total, intraday = _g(m, _BY_NAME + name), _g(m, _INTRADAY_BY_NAME + name)
+        rows.append([shown, _usdt(total), _usdt(intraday)])
+    out = ["Charges (USDT)"]
+    out += _table(["name", "total", "of which intraday"], rows) if rows else ["No charges."]
+    out.append(f"intraday adjustment total: {_usdt(_g(m, 'intraday_adjustment_usdt'))} USDT")
+    out.append("The buy-and-hold benchmark pays the venue's taker fee, not these charges.")
     return out
 
 

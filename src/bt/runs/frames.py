@@ -26,11 +26,13 @@ from bt.analytics.metrics import (
 )
 from bt.core.tax import MODEL_PERP_SYMBOL
 from bt.core.types import Side
+from bt.costs.charges import ChargeQuote
 from bt.data.validate import TIMEFRAME_DELTA, Timeframe
 from bt.engine.loop import EngineResult
 from bt.runs.fingerprint import canonical_json
 
 _TS = pl.Datetime("us", "UTC")
+_D = pl.Date()
 _F = pl.Float64()
 _S = pl.String()
 _B = pl.Boolean()
@@ -94,6 +96,18 @@ ORDERS_MIXED_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
 )
 MESSAGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
     {"ts": _TS, "message": _S, "fields": _S}
+)
+CHARGES_SCHEMA: Final[Mapping[str, pl.DataType]] = MappingProxyType(
+    {
+        "ts": _TS,
+        "day": _D,
+        "stage": _S,
+        "name": _S,
+        "origin": _S,
+        "symbol": _S,
+        "order_id": _S,
+        "amount": _F,
+    }
 )
 
 
@@ -336,3 +350,21 @@ def messages_frame(result: EngineResult) -> pl.DataFrame:
         "fields": [canonical_json(dict(m.fields)) for m in msgs],
     }
     return _frame(cols, MESSAGES_SCHEMA)
+
+
+def charges_frame(quotes: Sequence[ChargeQuote]) -> pl.DataFrame:
+    """One row per committed charge line, in the order posted: `ts` is that of the fill that
+    caused it, `day` the line's trading day, `order_id` null for per-security and intraday
+    lines."""
+    rows = [(q.fill.ts, ln) for q in quotes for ln in q.lines]
+    cols: Mapping[str, Sequence[object]] = {
+        "ts": [ts for ts, _ in rows],
+        "day": [ln.day for _, ln in rows],
+        "stage": [ln.stage for _, ln in rows],
+        "name": [ln.name for _, ln in rows],
+        "origin": [ln.origin for _, ln in rows],
+        "symbol": [ln.symbol for _, ln in rows],
+        "order_id": [ln.order_id for _, ln in rows],
+        "amount": [ln.amount for _, ln in rows],
+    }
+    return _frame(cols, CHARGES_SCHEMA)
