@@ -38,7 +38,8 @@ class Calendar(Protocol):
     def is_trading_day(self, d: date) -> bool: ...
 
     def sessions(self, d: date) -> list[tuple[datetime, datetime]]:
-        """The sessions of local date `d`, as UTC instants; [] on a non-trading day."""
+        """The sessions that open on local date `d`, as UTC instants (a close may be on `d + 1`);
+        [] on a non-trading day."""
         ...
 
     def next_trading_day(self, d: date) -> date:
@@ -76,27 +77,46 @@ class AlwaysOpen:
 Parts = tuple[tuple[time, time], ...]
 
 
+def _span(o: time, c: time) -> tuple[datetime, datetime]:
+    """A part as naive times on a reference day; a close before its open is on the next day."""
+    d0 = date(2000, 1, 1)
+    return datetime.combine(d0, o), datetime.combine(d0 + _DAY if c < o else d0, c)
+
+
 def _check_parts(parts: Parts, where: str) -> None:
     for o, c in parts:
-        if c <= o:
-            raise ConfigError(f"{where}: close {c} must be after open {o} (no midnight crossing)")
-    ordered = sorted(parts)
-    for (_, c1), (o2, _) in pairwise(ordered):
+        if c == o:
+            raise ConfigError(f"{where}: close {c} must differ from open {o}")
+    for (_, c1), (o2, _) in pairwise(sorted(_span(o, c) for o, c in parts)):
         if o2 < c1:
             raise ConfigError(f"{where}: session parts overlap")
+
+
+def _check_next(parts: Parts, following: Parts, where: str) -> None:
+    """A part that crosses midnight must end by the first open of the following day."""
+    if following and any(c < o and min(following)[0] < c for o, c in parts):
+        raise ConfigError(f"{where}: session parts overlap")
 
 
 @dataclass(frozen=True)
 class SessionCalendar:
     """Weekly sessions in a timezone, minus holidays, with half days.
 
-    Invariants: every part has close > open (none crosses midnight) and the parts of a day do
-    not overlap (else ConfigError at construction); weekday 0 is Monday. A day's sessions are
-    [] on a holiday (a holiday wins over a half day), else the half day's parts, else the weekly
-    parts of its weekday; a half day on a weekday without weekly sessions is a trading day.
-    Local times are converted to UTC with the tz's rules, so DST is respected; a part that starts
-    or ends inside a DST gap resolves with fold=0 (the time before the clock change); a part
-    left empty that day is dropped and parts left overlapping are merged.
+    A part whose close is before its open ends on the next local date. A session belongs to the
+    trading day it opens on, all of it, so an exchange that labels an evening session with the
+    next day's date sees it one day earlier here.
+
+    Invariants: no part has close == open, the parts of a day do not overlap, and a part that
+    crosses midnight does not overlap the following day's parts (else ConfigError at construction);
+    weekday 0 is Monday. A day's sessions are those that open on it: [] on a holiday (a holiday wins
+    over a half day), else the half day's parts, else the weekly parts of its weekday; a half day on
+    a weekday without weekly sessions is a trading day. A holiday or half day replaces only the
+    parts that open on it: the previous day's tail still trades in its first hours.
+    Local times are converted to UTC with the tz's rules, each end on its own local date, so DST is
+    respected; a part that starts or ends inside a DST gap resolves with fold=0 (the time before the
+    clock change); a part left empty that day is dropped and parts of one day left overlapping are
+    merged. If a gap leaves a tail overlapping the next day's first part, bar_day gives the bar to
+    the next day.
 
     periods_per_year(tf): trading days a year x bars per average trading day.
     Trading days a year = weekdays with sessions x 365.2425 / 7, minus the holidays that fall on
@@ -118,6 +138,14 @@ class SessionCalendar:
             _check_parts(parts, f"weekday {wd}")
         for d, parts in self.half_days.items():
             _check_parts(parts, f"half day {d}")
+        for wd, parts in self.weekly.items():
+            following = self.weekly.get((wd + 1) % 7, ())
+            _check_next(parts, following, f"weekday {wd} into the next day")
+        for h in self.half_days:
+            if h in (date.min, date.max):
+                raise ConfigError(f"half day {h}: no date on both sides of it")
+            for d in (h - _DAY, h):
+                _check_next(self._parts(d), self._parts(d + _DAY), f"{d} into the next day")
 
     def _parts(self, d: date) -> Parts:
         if d in self.holidays:
@@ -130,12 +158,14 @@ class SessionCalendar:
         return bool(self._parts(d))
 
     def sessions(self, d: date) -> list[tuple[datetime, datetime]]:
-        def utc(t: time) -> datetime:
-            return datetime.combine(d, t, tzinfo=self.tz).astimezone(UTC)
+        def utc(day: date, t: time) -> datetime:
+            return datetime.combine(day, t, tzinfo=self.tz).astimezone(UTC)
 
         # A DST gap can empty or overlap parts once in UTC: drop the empty, merge the overlapping.
         out: list[tuple[datetime, datetime]] = []
-        for o, c in sorted((utc(o), utc(c)) for o, c in self._parts(d)):
+        for o, c in sorted(
+            (utc(d, o), utc(d + _DAY if c < o else d, c)) for o, c in self._parts(d)
+        ):
             if c <= o:
                 continue
             if out and o < out[-1][1]:
@@ -164,12 +194,9 @@ class SessionCalendar:
         if timeframe == "1d":
             return trading_days
         delta = TIMEFRAME_DELTA[timeframe]
-        d0 = date(2000, 1, 1)
 
         def bars(parts: Parts) -> int:
-            return sum(
-                -(-(datetime.combine(d0, c) - datetime.combine(d0, o)) // delta) for o, c in parts
-            )
+            return sum(-(-(end - start) // delta) for start, end in (_span(*p) for p in parts))
 
         return trading_days * sum(bars(self.weekly[wd]) for wd in days) / len(days)
 
@@ -191,18 +218,22 @@ def bar_day(
 ) -> date | None:
     """The trading day of a bar opening at `ts` (UTC), or None when it is outside the sessions.
 
-    A 1d bar: daily_bar_day, if that is a trading day. An intraday bar: its date in the
-    calendar's timezone, if it opens inside one of that date's sessions ([open, close)).
+    A 1d bar: daily_bar_day, if that is a trading day. An intraday bar: the date of the session
+    it opens inside ([open, close)), looked for among those of its date in the calendar's
+    timezone, then among the previous date's (a tail after midnight).
     `cache` keeps each day's sessions between calls."""
     if timeframe == "1d":
         d = daily_bar_day(calendar, ts)
         return d if calendar.is_trading_day(d) else None
-    d = ts.astimezone(calendar.tz).date()
+    local = ts.astimezone(calendar.tz).date()
     if cache is None:
         cache = {}
-    if d not in cache:
-        cache[d] = calendar.sessions(d)
-    return d if any(o <= ts < c for o, c in cache[d]) else None
+    for d in (local, local - _DAY):
+        if d not in cache:
+            cache[d] = calendar.sessions(d)
+        if any(o <= ts < c for o, c in cache[d]):
+            return d
+    return None
 
 
 ALWAYS_OPEN: Final = AlwaysOpen()

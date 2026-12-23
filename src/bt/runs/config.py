@@ -728,9 +728,9 @@ def _parts(raw: Sequence[str], where: str) -> Parts:
 class CalendarSection(BaseModel):
     """`market.calendar`: weekly sessions in a timezone with holidays and half days.
 
-    Invariants: frozen; tz is an IANA name; `sessions` is non-empty "HH:MM-HH:MM" local parts
-    that do not overlap and do not cross midnight; `weekdays` are three-letter names (default
-    mon-fri), stored in Monday-first order; holidays are sorted and never also half days;
+    Invariants: frozen; tz is an IANA name; `sessions` is non-empty "HH:MM-HH:MM" local parts that
+    do not overlap (a close before its open is on the next date); `weekdays` are three-letter names
+    (default mon-fri), stored in Monday-first order; holidays are sorted and never also half days;
     half_days replace that day's sessions."""
 
     model_config = _MODEL

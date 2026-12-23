@@ -56,7 +56,7 @@ Once 2.1 is in, 2.2, 2.3 and 2.4 can run in parallel. Options (2.6) and commodit
 
 | # | Item | Needs |
 | --- | --- | --- |
-| 3.1 | Sessions that cross midnight or have an evening part, in calendars and daily sampling | 0.2 |
+| 3.1 | **Done** in Unreleased. Sessions that cross midnight or have an evening part, in calendars and daily sampling | 0.2 |
 | 3.2 | Commodity contract specs: units, delivery months, tick values | 2.1 |
 
 ## Not planned
