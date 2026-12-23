@@ -28,7 +28,7 @@ _GRID_ABS_TOL: Final = 1e-6
 type FeeBound = Callable[[Instrument, Side, float], float]
 
 
-def checked_fee(fee_bound: FeeBound, inst: Instrument, side: Side, notional: float) -> float:
+def _checked_fee(fee_bound: FeeBound, inst: Instrument, side: Side, notional: float) -> float:
     """fee_bound's result; ExecutionError unless it is finite and >= 0."""
     fee = fee_bound(inst, side, notional)
     if not (math.isfinite(fee) and fee >= 0):
@@ -156,7 +156,7 @@ def validate_order(
         if fee_bound is None:
             need = qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
         else:
-            need = qty * p + checked_fee(fee_bound, inst, order.side, qty * p)
+            need = qty * p + _checked_fee(fee_bound, inst, order.side, qty * p)
         if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_cash")
     else:

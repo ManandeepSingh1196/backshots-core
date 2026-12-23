@@ -12,7 +12,11 @@ from bt.core.events import SkippedOrder, SkipReason
 from bt.core.margin import close_credit, split_close
 from bt.core.rounding import close_tolerance, floor_to_step
 from bt.core.types import Instrument, InstrumentKind, Order, OrderType, Side
-from bt.execution.rules import QTY_REL_TOL, FeeBound, checked_fee
+from bt.execution.rules import (
+    QTY_REL_TOL,
+    FeeBound,
+    _checked_fee,  # pyright: ignore[reportPrivateUsage]
+)
 from bt.strategy.context import Context
 
 REBALANCE_TAG: Final = "rebalance"
@@ -196,7 +200,7 @@ def _fit_scale(
             qty = _floor(k * abs(c.delta) / c.ref, c.inst)
             if _filter(c.inst, qty, c.ref) is None:
                 n = qty * c.ref * (1 + buffer)
-                parts.append(n + checked_fee(fee_bound, c.inst, c.side, n))
+                parts.append(n + _checked_fee(fee_bound, c.inst, c.side, n))
         return math.fsum(parts)
 
     if cost(1.0) <= budget:
@@ -215,7 +219,7 @@ def _net_sale(
     fee_bound: FeeBound, inst: Instrument, qty: float, ref: float, buffer: float
 ) -> float:
     n = qty * ref * (1 - buffer)
-    return n - checked_fee(fee_bound, inst, Side.SELL, n)
+    return n - _checked_fee(fee_bound, inst, Side.SELL, n)
 
 
 def _spot_orders(
@@ -317,7 +321,7 @@ def _spot_orders(
             reserves.append(o.qty * p * (1 + rate) * (1 + cash_buffer))
         else:
             n = o.qty * p * (1 + cash_buffer)
-            reserves.append(n + checked_fee(fee_bound, inst, Side.BUY, n))
+            reserves.append(n + _checked_fee(fee_bound, inst, Side.BUY, n))
     budget = max(0.0, cash + math.fsum(proceeds) - math.fsum(reserves))
 
     if buys:
