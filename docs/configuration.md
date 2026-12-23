@@ -157,7 +157,7 @@ target = "my_tax.uk:make_model"    # module:function
 params = { rate = 0.2 }            # passed to the function as keyword arguments
 ```
 
-The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods (plus `on_liquidation` for perp runs). See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files.
+The function has to return an object with `on_fill`, `on_funding`, `on_period_end` and `sale_withholding` methods (plus `on_liquidation` for perp runs). See the `TaxModel` protocol in `bt.core.tax`. The plugin's file is recorded in the run's `meta.json` along with the strategy files. A plugin gets only the running cash check, so a perp open that its tax leaves unpaid stops the run with an error.
 
 On perps, every close is a disposal taxed on its own gain (first in, first out, long or short), a flip closes the whole position first, and a liquidation is a loss disposal at the liquidation price. Funding you receive is taxed when it's credited; funding you pay is never deducted. Losses never offset other gains and nothing is carried forward. `perp_withholding_rate` defaults to 0 because many exchanges withhold nothing on perps; set it if yours does. `withholding_rate` only ever applies to spot.
 

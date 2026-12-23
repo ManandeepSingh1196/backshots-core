@@ -237,6 +237,10 @@ class _MixedViewProxy:
         self._p = portfolio
 
     @property
+    def _tax_payable(self) -> float:  # for BrokerSim (the spot book never owes any)
+        return self._p.tax_payable
+
+    @property
     def ts(self) -> datetime | None:
         return self._p.ts
 
