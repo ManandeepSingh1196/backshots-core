@@ -294,6 +294,24 @@ def test_buy_check_rounds_like_the_portfolio() -> None:
     assert rig.pf.cash == pytest.approx(10000000000.099998, abs=ABS)
 
 
+def test_fee_only_sale_above_its_proceeds_still_settles() -> None:
+    """No ledger, taker fee 200%: buy 1 at 1 costs 1 + 2 = 3, so cash 3 -> 0. Selling it at 1
+    brings in 1 and costs 2, so cash 0 -> -1: runs without charges settle it as they always did."""
+    pf = Portfolio(3.0, [SPOT])
+    broker = BrokerSim([SPOT], VenueFees(taker=2.0), FixedBps(0.0), pf.view(), EventLog())
+    broker.process(Step(T0, {}, []))
+    for n, side, cash in ((1, Side.BUY, 0.0), (2, Side.SELL, -1.0)):
+        broker.submit([Order(f"o{n}", "A", side, 1.0, OrderType.MARKET)])
+        ts = T0 + timedelta(hours=n)
+        fills = broker.process(Step(ts, {"A": Bar("A", ts, 1.0, 1.0, 1.0, 1.0, 1e6, 1e6)}, []))
+        assert [(f.fee, f.charges) for f in fills] == [
+            (pytest.approx(2.0, abs=ABS), pytest.approx(0.0, abs=ABS))
+        ]
+        pf.apply_fill(fills[0])
+        assert pf.cash == pytest.approx(cash, abs=ABS)
+    assert pf.position("A").qty == pytest.approx(0.0, abs=ABS)
+
+
 def test_sell_check_rounds_like_the_portfolio() -> None:
     """Cash 1.5 + 2**-20, sale of 1e10 charged 10000000001.500002: cash + (notional - paid) is
     -9.5e-7, inside the tolerance, but the portfolio's (cash + notional) - paid is -1.9e-6."""
