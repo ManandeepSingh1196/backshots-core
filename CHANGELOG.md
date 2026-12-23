@@ -4,7 +4,7 @@
 
 ### Added
 
-- Charges in the cash path (spot only): `Fill.charges` is paid with the fee and counted in `fees_paid`; it is not tax-deductible. `BrokerSim(charges=, trading_day=)` prices each fill from a `ChargeLedger` and rejects any fill that cannot pay, including sells and close-at-end sells (logged as `close_at_end_rejected`). `weights_to_orders` and `validate_order` take an optional spot-only `fee_bound`. Perp instruments are refused with charges or a fee bound. Runs without charges are unchanged.
+- Charges in the cash path (spot only): `Fill.charges` is paid with the fee and counted in `fees_paid`; it is not tax-deductible. `BrokerSim(charges=, trading_day=)` prices each fill from a `ChargeLedger` and rejects any fill that cannot pay, including sells and close-at-end sells (logged as `close_at_end_rejected`). `weights_to_orders` and `validate_order` take an optional spot-only `fee_bound`. Perp instruments are refused with charges or a fee bound. A spot sale with charges that would lower cash below zero raises `PortfolioError`. Completed runs without charges are unchanged.
 - Charge rows in the config. `costs.fees = "charges"` and `[[costs.charges]]` rows (the `charges.toml` keys, `source` optional) are validated when the config loads, together with the pack's rows. A config row replaces every pack row of the same `name`; rows are never merged. Research commands refuse a charges config. Venue-fee configs and run hashes are unchanged.
 - Charge runs. `bt run` works with `costs.fees = "charges"` on spot (a traded perp is refused, and so are the research commands). Orders are sized and reserved with an estimate of their charges, each fill pays its lines, a closing sell that can't pay leaves the position open (its tax is deferred), and a rejected kill-switch order is retried. The run folder gains `charges.parquet`, the metrics `charges_by_name.<name>`, `charges_intraday_by_name.<name>` and `intraday_adjustment_usdt`, and the report a Charges table. A config with a `market.pack_id` needs that pack. Runs without charges are unchanged.
 - Rules-based tax maths (`bt.costs.tax_rules`): tax buckets and an offset table parsed from plain tables, holding periods in calendar months or days, and a yearly assessment with netting, offsets, loss carry-forward and expiry, and exemptions. Nothing in the engine, packs or config uses it yet.
@@ -13,6 +13,8 @@
 ### Fixed
 
 - Bad input that printed a Python traceback is now a one-line error: very deeply nested or very long `--set` values and keys, very long keys or table headers in config and pack files, integers too large for Python to convert (in `--set` and in config, profile, pack, grid and instruments files), deeply nested grid and instruments files, and dates at the limits of the calendar. `run.start` and `run.end` must now be between 0002-01-01 and 9998-12-31, and `research.splits.validation_end` before 9999-01-01.
+- Perp and mixed runs with the built-in `per_disposal` or `yearly_net` tax no longer crash when a close and an open share a step and the tax on the close leaves too little for the open. The open is rejected with `insufficient_margin_at_fill`. Tax plugins are not covered: such a run still stops with an error.
+- A `yearly_net` run no longer fails with `tax_paid must be >= 0` because of float rounding after a year's tax is fully refunded.
 
 ## 0.4.0
 
