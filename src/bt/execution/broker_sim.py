@@ -1,5 +1,6 @@
 """Simulated broker: fills queued orders against the next bar, pessimistically."""
 
+import copy
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from bt.core.errors import ExecutionError
 from bt.core.events import CancelReason, EventLog, LogRecord, OrderRecord, RejectReason
 from bt.core.margin import split_close
 from bt.core.rounding import close_tolerance
-from bt.core.tax import LotBook, TaxModel
+from bt.core.tax import LotBook, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Book,
@@ -53,6 +54,31 @@ class _Exec:
 
 
 @dataclass(slots=True)
+class _Wallet:
+    """The perp cash the account will really have once this walk's fills and their tax are
+    applied: the same capping and payable rules as Portfolio.apply_tax."""
+
+    cash: float
+    payable: float
+
+    def _settle(self) -> None:
+        pay = min(self.payable, max(self.cash, 0.0))
+        self.cash -= pay
+        self.payable -= pay
+
+    def apply(self, delta: float, events: Sequence[TaxEvent]) -> None:
+        """One fill: its cash change, then its tax events."""
+        self.cash += delta
+        self._settle()
+        for e in events:
+            debit = min(e.tax, max(self.cash, 0.0)) if e.tax > 0 else e.tax
+            if e.kind in ("disposal", "funding", "business_accrual"):
+                self.payable += e.tax - debit
+            self.cash -= debit  # withholding that does not fit is dropped, not owed
+            self._settle()
+
+
+@dataclass(slots=True)
 class _Run:
     """Running budgets of one walk: available cash per book and per-symbol position state."""
 
@@ -62,6 +88,11 @@ class _Run:
     avg: dict[str, float]
     sold: dict[str, float] = field(default_factory=dict[str, float])  # qty sold/closed this walk
     start: dict[str, float] = field(default_factory=dict[str, float])  # start-of-step perp qty
+    wallet: float = 0.0  # start-of-step available perp cash
+    closed: bool = False  # a perp fill of this walk has closed something
+    delta: float = 0.0  # cash change (before tax) of the perp fill being settled
+    pending: list[tuple[Fill, float]] = field(default_factory=list[tuple[Fill, float]])
+    shadow: tuple[TaxModel, LotBook, _Wallet] | None = None
 
 
 def _book(inst: Instrument) -> Book:
@@ -104,7 +135,9 @@ class BrokerSim:
     credits running cash net of tax.sale_withholding (so a same-step buy cannot spend withheld
     tax); on a perp the same holds for the closing part of a fill against start-of-step lots
     (never its opening part), capped at the free cash, and withholding never rejects a fill;
-    `tax` and `lots` are both given or both absent.
+    a perp open is also rejected when the tax the walk's earlier fills will really be debited
+    (worked out on a copy of the tax model) leaves too little for it; `tax` and `lots` are both
+    given or both absent.
     A `charges` ledger is spot only (any perp instrument is refused). With it, the ledger prices
     every fill instead of `fees` (Fill.fee, Fill.charges), dated
     `trading_day(ts)` (default: the UTC date), and a fill that would leave cash below zero
@@ -279,12 +312,14 @@ class BrokerSim:
 
     def _start_run(self) -> _Run:
         views = {s: self._portfolio.position(s) for s in self._inst}
+        cash = self._book_cash()
         return _Run(
-            self._book_cash(),
+            cash,
             {s: v.qty for s, v in views.items()},
             {s: v.posted_margin for s, v in views.items()},
             {s: v.avg_entry for s, v in views.items()},
             start={s: v.qty for s, v in views.items()},
+            wallet=cash.get("perp", 0.0),
         )
 
     def _book_cash(self) -> dict[Book, float]:
@@ -380,7 +415,7 @@ class BrokerSim:
         if self._charges is not None and quote is not None:
             self._charges.commit(quote)
         self._log.record_order(OrderRecord(ts, order, OrderStatus.FILLED))
-        return Fill(
+        fill = Fill(
             order.id,
             order.symbol,
             ts,
@@ -392,6 +427,31 @@ class BrokerSim:
             ex.is_maker,
             charges,
         )
+        if inst.kind == InstrumentKind.PERP and self._tax is not None:
+            run.pending.append((fill, run.delta))
+        return fill
+
+    def _overdraws(self, run: _Run, delta: float) -> bool:
+        """True when an open costing `delta` does not fit the cash left after real tax.
+
+        Running cash knows only sale_withholding, not what on_fill will debit (a yearly_net
+        accrual, gains on lots opened this step, tax still payable). Only a close frees cash,
+        so before one the running check is enough."""
+        if self._tax is None or self._lots is None or not run.closed:
+            return False
+        if run.shadow is None:
+            # built-in models copy just their perp state; a plugin is deep-copied
+            fork: Callable[[], TaxModel] | None = getattr(self._tax, "_fork", None)
+            tax, lots = (
+                copy.deepcopy((self._tax, self._lots)) if fork is None else (fork(), self._lots)
+            )
+            payable = float(getattr(self._portfolio, "_tax_payable", 0.0))
+            run.shadow = (tax, lots, _Wallet(run.wallet, payable))
+        tax, lots, wallet = run.shadow
+        for fill, change in run.pending:
+            wallet.apply(change, tax.on_fill(fill, lots, self._inst[fill.symbol]))
+        run.pending.clear()
+        return wallet.cash + delta < -CASH_ABS_TOL
 
     def _settle_spot(
         self,
@@ -463,6 +523,10 @@ class BrokerSim:
             avail -= opening * price / self._portfolio.margin_leverage
             if avail - withheld < -CASH_ABS_TOL:  # the closing half's tax is not spendable
                 return "insufficient_margin_at_fill"
+        delta = avail - run.cash["perp"]
+        if opening > 0 and self._overdraws(run, delta):
+            return "insufficient_margin_at_fill"
+        run.delta, run.closed = delta, run.closed or closing > 0
         run.cash["perp"] = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
         run.sold[sym] = sold
         run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg

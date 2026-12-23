@@ -1,5 +1,6 @@
 """Tax models: `NoTax`, `PerDisposalTax` and the `YearlyNetTax` sensitivity model."""
 
+import copy
 import importlib
 import math
 import re
@@ -132,6 +133,14 @@ class PerDisposalTax:
         # perp symbol -> FIFO lots [signed qty, fill price], oldest first, all the same sign
         self._perp_lots: dict[str, list[list[float]]] = {}
         self._perp_symbols: set[str] = set()  # symbols seen with a PERP instrument
+
+    def _fork(self) -> "PerDisposalTax":
+        """A copy whose perp fills leave this model untouched (BrokerSim previews tax on it)."""
+        twin = copy.copy(self)
+        twin._held = dict(self._held)
+        twin._perp_lots = {s: [lot[:] for lot in book] for s, book in self._perp_lots.items()}
+        twin._perp_symbols = set(self._perp_symbols)
+        return twin
 
     @property
     def effective_rate(self) -> float:
@@ -333,6 +342,15 @@ class YearlyNetTax:
         self._net: dict[int, float] = {}  # tax year -> perp net
         self._liability: dict[int, float] = {}  # tax year -> liability accrued so far
         self._current_fy: int | None = None  # tax year of the latest perp accrual
+
+    def _fork(self) -> "YearlyNetTax":
+        """As PerDisposalTax._fork; spot state is shared, perp fills never touch it."""
+        twin = copy.copy(self)
+        twin._perp_pos = {s: pos[:] for s, pos in self._perp_pos.items()}
+        twin._perp_symbols = set(self._perp_symbols)
+        twin._net = dict(self._net)
+        twin._liability = dict(self._liability)
+        return twin
 
     @property
     def effective_rate(self) -> float:
