@@ -38,7 +38,8 @@ _MIN_HASH_REF = 4
 class RunData:
     """One run directory, parsed. Invariants: every RUN_FILES entry existed and parsed; frames
     match their *_SCHEMA; metrics null values are NaN; `charges` is set exactly for a charges
-    run, with no null but order_id, known stages and origins and finite amounts."""
+    run, with no null but order_id (set on fill and order lines, null on intraday ones), known
+    stages and origins, non-empty names and finite amounts."""
 
     run_dir: Path
     config: RunConfig
@@ -106,8 +107,12 @@ def _charges(run_dir: Path, config: RunConfig) -> pl.DataFrame | None:
     if not path.is_file():
         raise RunError(f"run {run_dir} is missing {CHARGES_FILE}")
     df = _frame(run_dir, CHARGES_FILE, CHARGES_SCHEMA)
+    stage, no_order = df["stage"], df["order_id"].is_null()
     ok = (
-        all(df[c].null_count() == 0 for c in df.columns if c != "order_id")
+        not (stage.is_in(["fill", "order"]) & no_order).any()
+        and not ((stage == "intraday") & ~no_order).any()
+        and (df["name"] != "").all()
+        and all(df[c].null_count() == 0 for c in df.columns if c != "order_id")
         and df["stage"].is_in(get_args(Stage)).all()
         and df["origin"].is_in(get_args(ChargeOrigin)).all()
         and df["amount"].is_finite().all()

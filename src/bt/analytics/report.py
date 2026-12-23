@@ -364,16 +364,18 @@ def _charges_table(m: Mapping[str, float]) -> list[str]:
     """Per charge name: its total and the part that came from intraday adjustments (USDT)."""
     rows: list[list[str]] = []
     for name in sorted(k.removeprefix(_BY_NAME) for k in m if k.startswith(_BY_NAME)):
-        # names come from pack and config files: no control characters, no over-long lines
+        # names come from pack and config files: no control characters; long ones go on
+        # several rows, so they stay whole and lines stay within the report width
         shown = name if name.isprintable() else ascii(name)
-        if len(shown) > _NAME_WIDTH:
-            shown = shown[: _NAME_WIDTH - 3] + "..."
+        head, *rest = [shown[i : i + _NAME_WIDTH] for i in range(0, len(shown), _NAME_WIDTH)]
         total, intraday = _g(m, _BY_NAME + name), _g(m, _INTRADAY_BY_NAME + name)
-        rows.append([shown, _usdt(total), _usdt(intraday)])
+        rows.append([head, _usdt(total), _usdt(intraday)])
+        rows += [[part, "", ""] for part in rest]
     out = ["Charges (USDT)"]
     out += _table(["name", "total", "of which intraday"], rows) if rows else ["No charges."]
     out.append(f"intraday adjustment total: {_usdt(_g(m, 'intraday_adjustment_usdt'))} USDT")
-    out.append("The buy-and-hold benchmark pays the venue's taker fee, not these charges.")
+    if _fin(_g(m, "benchmark_total_return")):
+        out.append("The buy-and-hold benchmark pays the venue's taker fee, not these charges.")
     return out
 
 

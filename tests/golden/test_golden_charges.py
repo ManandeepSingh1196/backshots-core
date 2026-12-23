@@ -117,4 +117,4 @@ def test_golden_charge_run(tmp_path: Path) -> None:
     report = got.report
     assert "Charges (USDT)" in report
     assert "intraday adjustment total: -29.92 USDT" in report
-    assert "benchmark pays the venue's taker fee" in report
+    assert "benchmark pays the venue's taker fee" not in report  # no BTCUSDT: no benchmark
