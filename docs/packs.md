@@ -40,7 +40,7 @@ Other `*.toml` files (`tax.toml`, `contracts.toml`) are allowed, copied and hash
 
 ## charges.toml
 
-Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`, and loading the pack fails if rows of one name overlap or an `of` name is wrong. A config selects them with `costs.fees = "charges"` and can replace them by name (see [configuration.md](configuration.md#charges)), but runs refuse such a config for now. Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
+Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`; `bt packs check` reports rows of one name that overlap and wrong `of` names, and a charges config using such a pack fails to load. A config selects them with `costs.fees = "charges"` and can replace them by name (see [configuration.md](configuration.md#charges)), but runs refuse such a config for now. Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
 
 ```toml
 [[charges]]
