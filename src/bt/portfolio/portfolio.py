@@ -51,7 +51,8 @@ class Portfolio:
     equity == cash + sum(qty * (mark - avg_entry)). Sums run in ascending symbol order.
     On both kinds equity - initial_cash == realized + unrealized - fees_paid - funding_paid
     - tax_paid + tax_payable (funding_paid is 0 on spot; liquidation losses are inside
-    realized; fees are never part of avg_entry or posted_margin). tax_payable >= 0 and only
+    realized; fees are never part of avg_entry or posted_margin). A fill costs fee + charges and
+    fees_paid sums both. tax_payable >= 0 and only
     arises on perps: a disposal, funding or accrual tax larger than the available cash debits
     only that cash and the rest waits in tax_payable, settled first from any later rise in
     available cash; available cash never falls below -1e-6 because of tax. A position's
@@ -200,8 +201,9 @@ class Portfolio:
             self._apply_perp_fill(fill, pos, step)
             return
         notional = fill.qty * fill.price
+        paid = fill.fee + fill.charges
         if fill.side == Side.BUY:
-            new_cash = self._cash - (notional + fill.fee)
+            new_cash = self._cash - (notional + paid)
             if new_cash < -_CASH_ABS_TOL:
                 raise PortfolioError(
                     f"fill {fill.order_id}: buy would leave cash {new_cash!r} (overspend)"
@@ -218,7 +220,10 @@ class Portfolio:
                 raise PortfolioError(
                     f"fill {fill.order_id}: sell {fill.qty!r} exceeds holding {pos.qty!r}"
                 )
-            new_cash = self._cash + notional - fill.fee
+            new_cash = self._cash + notional - paid
+            # Only a charged sale that lowers cash is refused; fee-only sales always settle.
+            if fill.charges > 0 and paid > notional and new_cash < -_CASH_ABS_TOL:
+                raise PortfolioError(f"fill {fill.order_id}: sell would leave cash {new_cash!r}")
             new_avg = pos.avg_entry
             trade_pnl = (fill.price - pos.avg_entry) * fill.qty
             new_realized = self._realized + trade_pnl
@@ -233,7 +238,7 @@ class Portfolio:
         self._realized = new_realized
         pos.realized_pnl += trade_pnl
         self._last_event_ts = fill.ts
-        self._fees_paid += fill.fee
+        self._fees_paid += paid
         self._slippage_paid += fill.slippage_cost
         self._marks.setdefault(fill.symbol, fill.price)
 
@@ -262,7 +267,8 @@ class Portfolio:
             new_avg = (old_abs * new_avg + opening * fill.price) / (old_abs + opening)
             new_qty = new_qty + delta
             posted += opening * fill.price / self._margin_leverage
-        new_cash = self._cash + pnl - fill.fee
+        paid = fill.fee + fill.charges
+        new_cash = self._cash + pnl - paid
         if opening > 0:
             if new_cash < -_CASH_ABS_TOL:
                 raise PortfolioError(f"fill {fill.order_id}: would leave wallet cash {new_cash!r}")
@@ -281,7 +287,7 @@ class Portfolio:
         pos.realized_pnl += pnl
         self._realized += pnl
         self._last_event_ts = fill.ts
-        self._fees_paid += fill.fee
+        self._fees_paid += paid
         self._slippage_paid += fill.slippage_cost
         self._marks.setdefault(fill.symbol, fill.price)
         self._settle_payable()
