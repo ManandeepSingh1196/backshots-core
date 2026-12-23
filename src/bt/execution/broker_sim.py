@@ -1,6 +1,5 @@
 """Simulated broker: fills queued orders against the next bar, pessimistically."""
 
-import copy
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -89,10 +88,9 @@ class _Run:
     sold: dict[str, float] = field(default_factory=dict[str, float])  # qty sold/closed this walk
     start: dict[str, float] = field(default_factory=dict[str, float])  # start-of-step perp qty
     wallet: float = 0.0  # start-of-step available perp cash
-    closed: bool = False  # a perp fill of this walk has closed something
     delta: float = 0.0  # cash change (before tax) of the perp fill being settled
     pending: list[tuple[Fill, float]] = field(default_factory=list[tuple[Fill, float]])
-    shadow: tuple[TaxModel, LotBook, _Wallet] | None = None
+    shadow: tuple[TaxModel, _Wallet] | None = None
 
 
 def _book(inst: Instrument) -> Book:
@@ -135,9 +133,9 @@ class BrokerSim:
     credits running cash net of tax.sale_withholding (so a same-step buy cannot spend withheld
     tax); on a perp the same holds for the closing part of a fill against start-of-step lots
     (never its opening part), capped at the free cash, and withholding never rejects a fill;
-    a perp open is also rejected when the tax the walk's earlier fills will really be debited
-    (worked out on a copy of the tax model) leaves too little for it; `tax` and `lots` are both
-    given or both absent.
+    with an exact PerDisposalTax or YearlyNetTax a perp open is also rejected when the tax the
+    walk's earlier fills will really be debited (worked out on a copy of the model) leaves too
+    little for it; `tax` and `lots` are both given or both absent.
     A `charges` ledger is spot only (any perp instrument is refused). With it, the ledger prices
     every fill instead of `fees` (Fill.fee, Fill.charges), dated
     `trading_day(ts)` (default: the UTC date), and a fill that would leave cash below zero
@@ -435,24 +433,23 @@ class BrokerSim:
         """True when an open costing `delta` does not fit the cash left after real tax.
 
         Running cash knows only sale_withholding, not what on_fill will debit (a yearly_net
-        accrual, gains on lots opened this step, tax still payable). Only a close frees cash,
-        so before one the running check is enough."""
-        if self._tax is None or self._lots is None or not run.closed:
+        accrual, gains on lots opened this step, tax still payable). Only an exact PerDisposalTax
+        or YearlyNetTax is previewed: a plugin or subclass cannot be copied safely, so it keeps
+        the running check alone."""
+        if self._tax is None or self._lots is None:
             return False
         if run.shadow is None:
-            # built-in models copy just their perp state; a plugin is deep-copied
-            fork: Callable[[], TaxModel] | None = getattr(self._tax, "_fork", None)
-            try:
-                tax, lots = (
-                    copy.deepcopy((self._tax, self._lots)) if fork is None else (fork(), self._lots)
-                )
-            except Exception:  # a plugin that cannot be copied keeps the running check only
+            # looked up on the type, so an object forwarding attributes to a built-in has none
+            fork: Callable[[TaxModel], TaxModel | None] | None
+            fork = getattr(type(self._tax), "_fork", None)
+            twin = None if fork is None else fork(self._tax)
+            if twin is None:
                 return False
             payable = float(getattr(self._portfolio, "_tax_payable", 0.0))
-            run.shadow = (tax, lots, _Wallet(run.wallet, payable))
-        tax, lots, wallet = run.shadow
+            run.shadow = (twin, _Wallet(run.wallet, payable))
+        twin, wallet = run.shadow
         for fill, change in run.pending:
-            wallet.apply(change, tax.on_fill(fill, lots, self._inst[fill.symbol]))
+            wallet.apply(change, twin.on_fill(fill, self._lots, self._inst[fill.symbol]))
         run.pending.clear()
         return wallet.cash + delta < -CASH_ABS_TOL
 
@@ -529,7 +526,7 @@ class BrokerSim:
         delta = avail - run.cash["perp"]
         if opening > 0 and self._overdraws(run, delta):
             return "insufficient_margin_at_fill"
-        run.delta, run.closed = delta, run.closed or closing > 0
+        run.delta = delta
         run.cash["perp"] = avail - min(withheld, max(avail, 0.0))  # capped at the cash there is
         run.sold[sym] = sold
         run.held[sym], run.posted[sym], run.avg[sym] = new_held, posted, avg

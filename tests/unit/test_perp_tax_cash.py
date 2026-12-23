@@ -4,14 +4,15 @@ The settings are the example ones: 30% with a 4% surcharge, so 31.2% of a gain. 
 leverage 1, so margin == notional.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from threading import Lock
+from types import SimpleNamespace
 
 import pytest
 
-from bt.core.errors import InvariantError
+from bt.core.errors import InvariantError, PortfolioError
 from bt.core.events import EventLog
-from bt.core.tax import TaxEvent, TaxModel
+from bt.core.tax import LotBook, TaxEvent, TaxModel
 from bt.core.types import (
     Bar,
     Fill,
@@ -23,7 +24,12 @@ from bt.core.types import (
     Side,
     Step,
 )
-from bt.costs.tax import NoTax, load_tax_plugin
+from bt.costs.tax import (
+    PerDisposalTax,
+    YearlyNetTax,
+    _CheckedPlugin,  # pyright: ignore[reportPrivateUsage]
+    load_tax_plugin,
+)
 from bt.engine import loop
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
@@ -37,8 +43,8 @@ T0 = datetime(2025, 5, 1, tzinfo=UTC)
 T1 = T0 + timedelta(hours=4)
 
 
-def perp(name: str) -> Instrument:
-    return Instrument(name, name, InstrumentKind.PERP, name, "USDT", 1, 1, 0, 0.01, 0, 0, 1, 0.02)
+def perp(name: str, fee: float = 0.0) -> Instrument:
+    return Instrument(name, name, InstrumentKind.PERP, name, "USDT", 1, 1, 0, 0.01, 0, fee, 1, 0.02)
 
 
 def spot(name: str) -> Instrument:
@@ -48,11 +54,18 @@ def spot(name: str) -> Instrument:
 class Rig:
     """A perp account (cash 100) driven through BrokerSim and the engine's own fill/tax path."""
 
-    def __init__(self, tax: TaxModel, *, mixed: bool = False) -> None:
-        insts = [perp("A"), perp("B")]
-        self.pf: Portfolio | MixedPortfolio = Portfolio(100.0, insts)
+    def __init__(
+        self,
+        tax: TaxModel,
+        *,
+        mixed: bool = False,
+        cash: float = 100.0,
+        insts: list[Instrument] | None = None,
+    ) -> None:
+        insts = insts or [perp("A"), perp("B")]
+        self.pf: Portfolio | MixedPortfolio = Portfolio(cash, insts)
         if mixed:
-            self.pf = MixedPortfolio(100.0, 100.0, [spot("S")], insts, margin_leverage=1.0)
+            self.pf = MixedPortfolio(cash, cash, [spot("S")], insts, margin_leverage=1.0)
             insts = [spot("S"), *insts]
         lots = FifoLotBook()
         self.log = EventLog()
@@ -103,18 +116,26 @@ def plugin_yearly_net() -> TaxModel:
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("tax", ["yearly_net", "plugin"])
-def test_open_that_the_accrual_leaves_unpaid_is_rejected(tax: str, mixed: bool) -> None:
-    # close A: 100 margin + 100 gain = 200; accrual 0.3 x 1.04 x 100 = 31.2 (plugin: 30)
-    # open 19 B @ 10 = 190 > 168.8 (170): rejected. The broker saw 200.
-    rig = Rig(yearly_net() if tax == "yearly_net" else plugin_yearly_net(), mixed=mixed)
+def test_open_that_the_accrual_leaves_unpaid_is_rejected(mixed: bool) -> None:
+    # close A: 100 margin + 100 gain = 200; accrual 0.3 x 1.04 x 100 = 31.2
+    # open 19 B @ 10 = 190 > 168.8: rejected. The broker saw 200.
+    rig = Rig(yearly_net(), mixed=mixed)
     long_a(rig)
     filled = rig.step(
         [order("close", "A", Side.SELL, 1.0), order("open", "B", Side.BUY, 19.0)], a_at_200(), 10.0
     )
     assert filled == ["close"]
     assert rig.rejections() == [("open", "insufficient_margin_at_fill")]
-    assert rig.available == pytest.approx(168.8 if tax == "yearly_net" else 170.0, abs=1e-9)
+    assert rig.available == pytest.approx(168.8, abs=1e-9)
+
+
+def test_a_plugin_keeps_the_running_check_and_its_unpaid_open_is_an_error() -> None:
+    # close A: 200 - 30 = 170 real, 200 in the broker; 19 B @ 10 = 190 reaches the portfolio
+    rig = Rig(plugin_yearly_net())
+    long_a(rig)
+    orders = [order("close", "A", Side.SELL, 1.0), order("open", "B", Side.BUY, 19.0)]
+    with pytest.raises(PortfolioError, match="insufficient margin"):
+        rig.step(orders, a_at_200(), 10.0)
 
 
 def test_open_that_fits_after_the_accrual_still_fills() -> None:
@@ -186,15 +207,147 @@ def test_snapshot_still_refuses_a_really_negative_tax_paid() -> None:
         pf.snapshot()
 
 
-class Uncopyable(NoTax):
-    def __init__(self) -> None:
-        self.lock = Lock()  # deepcopy raises TypeError
-
-
-def test_a_tax_model_that_cannot_be_copied_still_runs() -> None:
-    rig = Rig(Uncopyable())
-    long_a(rig)
-    filled = rig.step(
-        [order("close", "A", Side.SELL, 1.0), order("open", "B", Side.BUY, 20.0)], a_at_200(), 10.0
+def two_opens(rig: Rig, first: float, second: float) -> list[str]:
+    """Close A at 200, then two buys of B at 10."""
+    return rig.step(
+        [
+            order("close", "A", Side.SELL, 1.0),
+            order("open", "B", Side.BUY, first),
+            order("open2", "B", Side.BUY, second),
+        ],
+        a_at_200(),
+        10.0,
     )
-    assert filled == ["close", "open"]
+
+
+def total_tax(rig: Rig) -> float:
+    return sum(e.tax for e in rig.log.taxes())
+
+
+def test_a_second_open_is_checked_against_each_earlier_fill_once() -> None:
+    # 168.8 - 100 = 68.8 does not pay 8 x 10
+    rig = Rig(yearly_net())
+    long_a(rig)
+    assert two_opens(rig, 10.0, 8.0) == ["close", "open"]
+    assert rig.available == pytest.approx(68.8, abs=1e-9)
+
+
+def test_a_closure_plugin_is_not_previewed() -> None:
+    # 160 + 100 gain - 30 tax = 230; a preview through the closures taxed the close away
+    base = YearlyNetTax(0.3, carry_forward_years=4)
+    calls: list[str] = []
+
+    def on_fill(fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        calls.append(fill.order_id)
+        return base.on_fill(fill, lots, inst)
+
+    model = SimpleNamespace(
+        on_fill=on_fill,
+        on_funding=base.on_funding,
+        on_period_end=base.on_period_end,
+        sale_withholding=base.sale_withholding,
+        on_liquidation=base.on_liquidation,
+    )
+    rig = Rig(_CheckedPlugin("p:closure", model), cash=160.0)  # pyright: ignore[reportArgumentType]
+    long_a(rig)
+    assert two_opens(rig, 5.0, 1.0) == ["close", "open", "open2"]
+    assert calls == ["seed", "close", "open", "open2"]  # once per fill
+    assert total_tax(rig) == pytest.approx(30.0, abs=1e-9)
+    assert rig.pf.equity == pytest.approx(230.0, abs=1e-9)
+
+
+class Exemption:
+    """The first 50 of tax is exempt: state of its own, which a shallow copy would share."""
+
+    def __init__(self) -> None:
+        self.left = [50.0]
+        self.calls: list[str] = []
+
+    def take(self, fill: Fill, events: list[TaxEvent]) -> list[TaxEvent]:
+        self.calls.append(fill.order_id)
+        out: list[TaxEvent] = []
+        for e in events:
+            use = min(self.left[0], max(e.tax, 0.0))
+            self.left[0] -= use
+            out.append(replace(e, tax=e.tax - use))
+        return out
+
+
+class ExemptYearly(YearlyNetTax):
+    def __init__(self) -> None:
+        super().__init__(0.3, carry_forward_years=4)
+        self.own = Exemption()
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        return self.own.take(fill, super().on_fill(fill, lots, inst))
+
+
+class ExemptPerDisposal(PerDisposalTax):
+    def __init__(self) -> None:
+        super().__init__(0.3)
+        self.own = Exemption()
+
+    def on_fill(self, fill: Fill, lots: LotBook, inst: Instrument) -> list[TaxEvent]:
+        return self.own.take(fill, super().on_fill(fill, lots, inst))
+
+
+@pytest.mark.parametrize("cls", [ExemptYearly, ExemptPerDisposal])
+def test_a_subclass_of_a_built_in_is_not_previewed(
+    cls: type[ExemptYearly] | type[ExemptPerDisposal],
+) -> None:
+    tax = cls()
+    rig = Rig(tax)
+    long_a(rig)
+    assert two_opens(rig, 5.0, 1.0) == ["close", "open", "open2"]
+    assert tax.own.calls == ["seed", "close", "open", "open2"]
+    assert total_tax(rig) == 0.0  # 30 of the 50 exemption, used once
+    assert tax.own.left == [pytest.approx(20.0, abs=1e-9)]
+
+
+def long_two_a(rig: Rig) -> None:
+    """Long 2 A at 100 in one lot, all 200 of cash posted."""
+    rig.apply([Fill("seed", "A", T0, Side.BUY, 2.0, 100.0, 0.0, 0.0, False)])
+
+
+def test_previewing_a_partial_close_leaves_the_lot_to_be_taxed_later() -> None:
+    # sell 1 of 2 @ 200: tax 31.2; open 1 B; a step later sell the other: 31.2 again
+    rig = Rig(per_disposal(), cash=200.0)
+    long_two_a(rig)
+    rig.step(
+        [order("half", "A", Side.SELL, 1.0), order("open", "B", Side.BUY, 1.0)], a_at_200(), 10.0
+    )
+    rig.apply([Fill("rest", "A", T1, Side.SELL, 1.0, 200.0, 0.0, 0.0, False)])
+    assert total_tax(rig) == pytest.approx(62.4, abs=1e-9)
+
+
+def test_previewing_perp_withholding_does_not_hold_it_twice() -> None:
+    # 5% of the 200 sold is held, then released after the tax year ends (1 April)
+    rig = Rig(per_disposal(perp_withholding_rate=0.05))
+    long_a(rig)
+    filled = two_opens(rig, 1.0, 1.0)
+    assert filled == ["close", "open", "open2"]
+    released = rig.taxing.model.on_period_end(datetime(2026, 5, 1, tzinfo=UTC))
+    assert [(e.kind, e.tax) for e in released] == [
+        ("withholding_released", pytest.approx(-10.0, abs=1e-9))
+    ]
+
+
+@pytest.mark.parametrize(("qty", "ok"), [(9.0, False), (8.0, True)])
+def test_tax_the_walk_leaves_payable_is_taken_from_the_next_close(qty: float, ok: bool) -> None:
+    # A's taker fee is 90%. Close A @ 200: 100 + 100 - 180 = 20; tax 31.2 takes 20, 11.2 waits.
+    # Close C (margin 100): 100 - 11.2 = 88.8 for B @ 10. The broker has 100.
+    rig = Rig(per_disposal(), cash=200.0, insts=[perp("A", 0.9), perp("B"), perp("C")])
+    long_a(rig)
+    rig.apply([Fill("seed2", "C", T0, Side.BUY, 1.0, 100.0, 0.0, 0.0, False)])
+    rig.broker.submit(
+        [
+            order("closeA", "A", Side.SELL, 1.0),
+            order("closeC", "C", Side.SELL, 1.0),
+            order("open", "B", Side.BUY, qty),
+        ]
+    )
+    bars = {s: Bar(s, T1, p, p, p, p, 1e9, 1e12) for s, p in (("A", 200), ("B", 10), ("C", 100))}
+    fills = rig.broker.process(Step(T1, bars, []))
+    rig.apply(fills)
+    assert [f.order_id for f in fills] == ["closeA", "closeC", *(["open"] if ok else [])]
+    assert rig.available == pytest.approx(88.8 - (80.0 if ok else 0.0), abs=1e-9)

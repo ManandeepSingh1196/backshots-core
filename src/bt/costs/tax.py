@@ -134,12 +134,16 @@ class PerDisposalTax:
         self._perp_lots: dict[str, list[list[float]]] = {}
         self._perp_symbols: set[str] = set()  # symbols seen with a PERP instrument
 
-    def _fork(self) -> "PerDisposalTax":
-        """A copy whose perp fills leave this model untouched (BrokerSim previews tax on it)."""
+    def _fork(self) -> "PerDisposalTax | None":
+        """A copy whose perp fills leave this model's books untouched (BrokerSim previews tax on
+        it); None for a subclass, whose own state a copy would share.
+
+        _perp_symbols is shared: only accepted fills are previewed, so this model adds them too."""
+        if type(self) is not PerDisposalTax:
+            return None
         twin = copy.copy(self)
         twin._held = dict(self._held)
         twin._perp_lots = {s: [lot[:] for lot in book] for s, book in self._perp_lots.items()}
-        twin._perp_symbols = set(self._perp_symbols)
         return twin
 
     @property
@@ -343,11 +347,12 @@ class YearlyNetTax:
         self._liability: dict[int, float] = {}  # tax year -> liability accrued so far
         self._current_fy: int | None = None  # tax year of the latest perp accrual
 
-    def _fork(self) -> "YearlyNetTax":
+    def _fork(self) -> "YearlyNetTax | None":
         """As PerDisposalTax._fork; spot state is shared, perp fills never touch it."""
+        if type(self) is not YearlyNetTax:
+            return None
         twin = copy.copy(self)
         twin._perp_pos = {s: pos[:] for s, pos in self._perp_pos.items()}
-        twin._perp_symbols = set(self._perp_symbols)
         twin._net = dict(self._net)
         twin._liability = dict(self._liability)
         return twin
