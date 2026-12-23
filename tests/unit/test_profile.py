@@ -144,5 +144,5 @@ def test_undecodable_profile_is_still_cannot_read(tmp_path: Path) -> None:
 
 def test_very_long_key_in_profile_is_a_config_error(tmp_path: Path) -> None:
     p = _write(tmp_path, "long.toml", "[costs." + ".".join(["a"] * 995) + "]\nx = 1\n")
-    with pytest.raises(ConfigError):
+    with pytest.raises(ConfigError, match="nested too deeply"):
         load_config(None, [*BASE, f"market.profile='{p}'"])
