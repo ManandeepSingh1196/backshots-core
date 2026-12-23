@@ -229,6 +229,8 @@ def test_config_without_section_is_unchanged() -> None:
         ['market.calendar.holidays=["2025-02-30"]'],
         ['market.calendar.holidays=["not a date"]'],
         ['market.calendar.half_days={ "2025-13-01" = ["09:30-13:00"] }'],
+        ['market.calendar.half_days={ "9999-12-31" = ["09:30-13:00"] }'],
+        ['market.calendar.half_days={ "0001-01-01" = ["09:30-13:00"] }'],
         ['market.calendar.half_days={ "2025-11-28" = ["13:00-13:00"] }'],
         ["market.calendar.nope=1"],
         ["market.nope=1"],

@@ -142,6 +142,8 @@ class SessionCalendar:
             following = self.weekly.get((wd + 1) % 7, ())
             _check_next(parts, following, f"weekday {wd} into the next day")
         for h in self.half_days:
+            if h in (date.min, date.max):
+                raise ConfigError(f"half day {h}: no date on both sides of it")
             for d in (h - _DAY, h):
                 _check_next(self._parts(d), self._parts(d + _DAY), f"{d} into the next day")
 
