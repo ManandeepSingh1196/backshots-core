@@ -1,4 +1,4 @@
-"""A run on a New York calendar end to end (ticket T110)."""
+"""A run on a New York calendar end to end (ticket T110) and one past midnight (T121)."""
 
 import datetime as dt
 from pathlib import Path
@@ -193,3 +193,69 @@ def test_years_is_the_wall_clock_span_with_a_calendar(tmp_path: Path) -> None:
     # first bar Mon 2025-06-30 14:00 UTC, last Fri 2025-07-11 19:00 UTC: 11 days 5 hours
     assert ts[-1] - ts[0] == dt.timedelta(days=11, hours=5)
     assert res.metrics["years"] == pytest.approx((11 + 5 / 24) / 365.2425, rel=1e-12)
+
+
+# --- sessions that cross midnight (T121) ---
+
+# UTC 20:00-02:00, mon-fri. The window Tue 1 .. Sat 5 July 2025 starts in Monday's tail and ends
+# in Friday's: 2 bars, then 6 for each of Tuesday to Friday.
+_EVENINGS = [dt.datetime(2025, 6, 30, 20, tzinfo=dt.UTC) + dt.timedelta(days=i) for i in range(5)]
+NIGHT_TS = [
+    t
+    for o in _EVENINGS
+    for t in (o + dt.timedelta(hours=h) for h in range(6))
+    if t >= dt.datetime(2025, 7, 1, tzinfo=dt.UTC)
+]
+
+
+def _night_catalog(root: Path, stamps: list[dt.datetime]) -> None:
+    cat = Catalog(root)
+    days = [dt.date(2025, 7, 1) + dt.timedelta(days=i) for i in range(len(stamps) // 6 + 1)]
+    for i, (sym, p0) in enumerate(SYMBOLS.items()):
+        df = (
+            _bars(days, 110 + i, p0)
+            .head(len(stamps))
+            .with_columns(pl.Series("ts", stamps, KLINE_SCHEMA["ts"]))
+        )
+        cat.write_klines("spot", "1h", sym, df, ("synthetic",), {}, INGESTED_AT)
+    cat.write_instruments(tuple(_inst(s) for s in SYMBOLS), INGESTED_AT)
+
+
+def _night_cfg() -> RunConfig:
+    return load_config(
+        None,
+        [
+            "run.strategy=ma_cross",
+            f'run.strategies=["{EXAMPLES_SOURCE}"]',
+            "run.start=2025-07-01",
+            "run.end=2025-07-05",
+            "run.timeframe=1h",
+            f"universe.symbols={list(SYMBOLS)!r}".replace("'", '"'),
+            "universe.kind=spot",
+            "costs.slippage.model=fixed_bps",
+            "costs.tax.model=none",
+            "params.fast=3",
+            "params.slow=8",
+            "market.calendar.tz=UTC",
+            'market.calendar.sessions=["20:00-02:00"]',
+        ],
+    )
+
+
+def test_crossing_sessions_run_end_to_end(tmp_path: Path) -> None:
+    _night_catalog(tmp_path / "data", NIGHT_TS)
+    res = run_backtest(_night_cfg(), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
+    assert res.metrics["n_bars"] == pytest.approx(26, abs=1e-9)
+    assert res.metrics["missing_bars"] == pytest.approx(0.0, abs=1e-9)
+    run = read_run(res.run_dir)
+    ts = run.equity["ts"].to_list()
+    # row 0, then the 01:00 bar of Monday's tail and of each later session
+    assert daily_points(ts, "1h", calendar_of(_night_cfg())) == [0, 1, 7, 13, 19, 25]
+    assert "not the configured window" not in run.report
+
+
+def test_crossing_calendar_rejects_a_bar_after_the_tail(tmp_path: Path) -> None:
+    extra = dt.datetime(2025, 7, 2, 2, tzinfo=dt.UTC)
+    _night_catalog(tmp_path / "data", sorted([*NIGHT_TS, extra]))
+    with pytest.raises(DataError, match=r"2025-07-02T02:00:00.*outside the calendar"):
+        run_backtest(_night_cfg(), data_dir=tmp_path / "data", runs_dir=tmp_path / "runs")
