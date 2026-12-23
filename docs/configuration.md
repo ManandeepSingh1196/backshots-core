@@ -106,7 +106,7 @@ model = "none"                 # "none" or "assumed"
 
 ### Charges
 
-`fees = "charges"` prices fills with dated charge rows instead of the venue's maker/taker fee. **Runs do not support it yet:** the config loads and is validated, but `run`, `sweep`, `stress`, `walkforward` and `gate` refuse it with a config error.
+`fees = "charges"` prices fills with dated charge rows instead of the venue's maker/taker fee. `bt run` supports it for spot: a traded perp is a config error (a perp used only as a signal is fine). **The research commands (`sweep`, `stress`, `walkforward`, `gate`) do not support it yet** and refuse it with a config error.
 
 The rows come from the market pack's `charges.toml` and from `[[costs.charges]]` in a profile or config file. They have the same keys as [a pack's rows](packs.md#chargestoml), except that `source` is optional:
 
@@ -125,7 +125,18 @@ effective_from = 2025-04-01
 
 A config row replaces by name: every pack row with that `name`, of any date, side or kind, is dropped, and only your rows of that name apply. Rows are never merged field by field. Pack rows with other names stay. Like any list, `costs.charges` from a later layer (config over profile) replaces the earlier list as a whole.
 
-Loading the config checks every row, that rows of one name don't overlap and that every `of` names a row. Rows with `fees = "venue"`, or `fees = "charges"` with no rows from the pack or the config, are config errors. A saved `config.toml` keeps only `market.pack_id`, so reloading it can't check `of` names that point at pack rows, or that the pack had rows at all. The rows are saved and hashed; with none, the key is left out and run hashes don't change.
+Loading the config checks every row, that rows of one name don't overlap and that every `of` names a row. Rows with `fees = "venue"`, or `fees = "charges"` with no rows from the pack or the config, are config errors. A saved `config.toml` keeps only `market.pack_id`, so reloading it can't check `of` names that point at pack rows, or that the pack had rows at all. The rows are saved and hashed; with none, the key is left out and run hashes don't change. If the config has a `market.pack_id`, the run needs that exact pack (set `market.pack` to it).
+
+How a charges run behaves:
+
+- Every charge is priced and paid at a fill, in cash. A fill that would leave cash below zero after notional, fee and charges is rejected, sells included.
+- Rows are picked by the fill's trading day: the bar's day for `1d` bars, else the day its session opened on.
+- Orders are sized, checked and reserved with an estimate of their charges (also in `ctx.sale_credit`). The check at the fill is what decides.
+- A closing sell at the end of the run (`run.close_at_end`) that can't pay is rejected (`close_at_end_rejected` in `messages.parquet`): the position stays open and its tax is reported as deferred. A kill-switch order rejected the same way is tried again on later bars.
+- A delisting at the last price (`engine.delisted_mark = "last"`) pays no fee and no charges.
+- The buy-and-hold benchmark still pays the venue's taker fee, not your charge rows.
+
+Besides the usual files, the run folder gets `charges.parquet`, one row per charge line: `ts` (of the fill that caused it), `day`, `stage` (`fill`, `order`, `day` or `intraday`), `name`, `origin`, `symbol`, `order_id` (empty for per-security and intraday lines) and `amount`. It is written even when empty. The metrics gain `charges_by_name.<name>`, `charges_intraday_by_name.<name>` and `intraday_adjustment_usdt`; `cost_fees_usdt` includes every line, and the report has a Charges table. `trades.parquet` keeps its columns: `fee` is the fee part only, and `cash_flow` also pays the other charges.
 
 ### Tax
 

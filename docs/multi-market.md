@@ -108,7 +108,7 @@ class CostModel(Protocol):
     def on_day_end(self, day: date, fills: Sequence[FillContext]) -> list[ChargeLine]: ...
 ```
 
-Each `ChargeLine` has a name, an amount, and where it came from (pack or profile). For runs that use charge lines, the per-line breakdown goes into a new `charges.parquet`. `trades.parquet` keeps its current columns: its `fee` column holds the fee part only, and `cash_flow` also pays the other charges (`Fill.charges`).
+Each `ChargeLine` has a name, an amount, and where it came from (pack or profile). For runs that use charge lines, the per-line breakdown goes into `charges.parquet`. `trades.parquet` keeps its current columns: its `fee` column holds the fee part only, and `cash_flow` also pays the other charges (`Fill.charges`).
 
 A charge row looks like this:
 

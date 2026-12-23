@@ -40,7 +40,7 @@ Other `*.toml` files (`tax.toml`, `contracts.toml`) are allowed, copied and hash
 
 ## charges.toml
 
-Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`; `bt packs check` reports rows of one name that overlap and wrong `of` names, and a charges config using such a pack fails to load. A config selects them with `costs.fees = "charges"` and can replace them by name (see [configuration.md](configuration.md#charges)), but runs refuse such a config for now. Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
+Only `[[charges]]` tables are allowed. The rows are loaded into `Pack.charges`; `bt packs check` reports rows of one name that overlap and wrong `of` names, and a charges config using such a pack fails to load. A config selects them with `costs.fees = "charges"` and can replace them by name (see [configuration.md](configuration.md#charges)). `bt run` supports it for spot; the research commands don't yet. Every row needs `name`, `applies_to`, `side`, `on`, `effective_from` and, in a pack, `source`.
 
 ```toml
 [[charges]]
@@ -68,7 +68,7 @@ source = "https://example.org/tax"
 - `intraday = true` or `false` (default: any) is only for `notional` rows. A fill is charged at the `false` and any rows when it happens, because whether the position closes the same day isn't known yet. At the end of the trading day, per symbol, `q` is the smaller of the quantity bought and sold. Each order on a side is treated as `q / (that side's quantity)` intraday: its adjustment is that share times (the order recharged as if all intraday, at the any and `true` rows, minus what it was charged). These are posted as one `intraday` line per charge name, symbol and side. The line is negative only when the intraday charge really is lower, and a name's total for the day is never negative.
 - `min` and `max` clamp per order, per charge name, per fill day: each day an order fills is clamped on its own, with that day's row, and the adjustment is posted at the end of that day (`ChargeModel.on_day_end`, as a `day` line carrying the order id), so an order still open is clamped too. An order that fills on two days can pay two minimums or two caps. The intraday recharge is clamped by its own row's `min` and `max`, on the same order-day, so a name's total is never negative. Charges of one name from rows with different origins are posted as separate intraday lines.
 - A rate change is a new row with a new `effective_from`; the fill's trading day picks the row. Rows with the same `name` must not overlap in kinds, sides, `intraday` and dates.
-- Amounts are costs in the pack's base currency and are not rounded. Charge lines are computed by `bt.costs.charges.ChargeModel` (per fill, per order for fixed per-order amounts, per trading day for the clamp, per-security amounts and the intraday true-up); the engine does not call it yet.
+- Amounts are costs in the pack's base currency and are not rounded. Charge lines are computed by `bt.costs.charges.ChargeModel` (per fill, per order for fixed per-order amounts, per trading day for the clamp, per-security amounts and the intraday true-up), and a charges run prices and pays each of them at the fill that makes it due.
 
 ## Commands
 
