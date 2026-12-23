@@ -1,4 +1,5 @@
-"""Trading calendars (T110): sessions, DST, holidays, periods a year, config section."""
+"""Trading calendars (T110): sessions, DST, holidays, periods a year, config section.
+Sessions that cross midnight (T121)."""
 
 import datetime as dt
 import math
@@ -9,7 +10,7 @@ import pytest
 
 from bt.analytics.metrics import curve_stats, daily_points
 from bt.analytics.report import _window_short  # pyright: ignore[reportPrivateUsage]
-from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, daily_bar_day
+from bt.core.calendar import ALWAYS_OPEN, AlwaysOpen, SessionCalendar, bar_day, daily_bar_day
 from bt.core.errors import ConfigError, DataError
 from bt.core.types import Instrument, InstrumentKind
 from bt.data.feed import ParquetFeed
@@ -60,11 +61,11 @@ def test_two_parts_tokyo() -> None:
 
 
 def test_bad_parts_are_config_errors() -> None:
-    for parts in (((T(9), T(12)), (T(11), T(15))), ((T(9), T(9)),), ((T(10), T(9)),)):
+    for parts in (((T(9), T(12)), (T(11), T(15))), ((T(9), T(9)),)):
         with pytest.raises(ConfigError):
             SessionCalendar(NY, {0: parts}, frozenset(), {})
     with pytest.raises(ConfigError):
-        SessionCalendar(NY, {0: ((T(9), T(10)),)}, frozenset(), {D(2025, 1, 1): ((T(9), T(8)),)})
+        SessionCalendar(NY, {0: ((T(9), T(10)),)}, frozenset(), {D(2025, 1, 1): ((T(9), T(9)),)})
     # touching parts are fine (half-open)
     SessionCalendar(NY, {0: ((T(9), T(10)), (T(10), T(11)))}, frozenset(), {})
 
@@ -218,7 +219,8 @@ def test_config_without_section_is_unchanged() -> None:
     [
         ["market.calendar.tz=Mars/Base"],
         ['market.calendar.sessions=["9:30-16:00"]'],
-        ['market.calendar.sessions=["16:00-09:30"]'],
+        ['market.calendar.sessions=["18:00-18:00"]'],
+        ['market.calendar.sessions=["18:00-02:00", "01:00-05:00"]'],
         ['market.calendar.sessions=["09:00-12:00", "11:00-15:00"]'],
         ['market.calendar.sessions=["09:00-25:00"]'],
         ["market.calendar.sessions=[]"],
@@ -227,7 +229,7 @@ def test_config_without_section_is_unchanged() -> None:
         ['market.calendar.holidays=["2025-02-30"]'],
         ['market.calendar.holidays=["not a date"]'],
         ['market.calendar.half_days={ "2025-13-01" = ["09:30-13:00"] }'],
-        ['market.calendar.half_days={ "2025-11-28" = ["13:00-09:30"] }'],
+        ['market.calendar.half_days={ "2025-11-28" = ["13:00-13:00"] }'],
         ["market.calendar.nope=1"],
         ["market.nope=1"],
     ],
@@ -263,3 +265,143 @@ def test_feed_accepts_daily_stamps_per_rule_and_rejects_sunday(
     check(inst, pl.DataFrame({"ts": [stamp]}), "1d", cal)  # Monday: accepted
     with pytest.raises(DataError, match="outside the calendar"):
         check(inst, pl.DataFrame({"ts": [sunday]}), "1d", cal)
+
+
+# --- sessions that cross midnight (T121) ---
+
+IST = ZoneInfo("Asia/Kolkata")  # UTC+5:30
+EVENING = (T(18), T(2))
+
+
+def _evening(holidays: frozenset[dt.date] = frozenset()) -> SessionCalendar:
+    return SessionCalendar(IST, {wd: (EVENING,) for wd in range(5)}, holidays, {})
+
+
+def _ist(day: int, hour: int, minute: int = 0) -> dt.datetime:
+    """A January 2025 Kolkata wall time as UTC; the 3rd is a Friday."""
+    return dt.datetime(2025, 1, day, hour, minute, tzinfo=IST).astimezone(dt.UTC)
+
+
+def test_a_crossing_session_belongs_to_the_day_it_opens() -> None:
+    cal = _evening()
+    fri = D(2025, 1, 3)
+    assert cal.sessions(fri) == [(_utc(2025, 1, 3, 12, 30), _utc(2025, 1, 3, 20, 30))]
+    cache: dict[dt.date, list[tuple[dt.datetime, dt.datetime]]] = {}
+    for ts in (_ist(3, 18), _ist(3, 23, 30), _ist(4, 1, 30)):
+        assert bar_day(cal, ts, "30m") == fri
+        assert bar_day(cal, ts, "30m", cache) == fri
+    # the close, Saturday evening, and Monday's small hours (Sunday has no session)
+    for ts in (_ist(4, 2), _ist(4, 18), _ist(6, 1)):
+        assert bar_day(cal, ts, "30m") is None
+        assert bar_day(cal, ts, "30m", cache) is None
+
+
+def test_a_holiday_drops_the_parts_that_open_on_it() -> None:
+    cal = _evening(frozenset({D(2025, 1, 3)}))
+    assert cal.sessions(D(2025, 1, 3)) == []
+    assert bar_day(cal, _ist(4, 1, 30), "30m") is None
+    assert bar_day(cal, _ist(3, 1), "30m") == D(2025, 1, 2)  # Thursday's tail still trades
+
+
+def test_a_close_at_midnight_ends_the_next_date() -> None:
+    cal = SessionCalendar(IST, {4: ((T(18), T(0)),)}, frozenset(), {})
+    assert cal.sessions(D(2025, 1, 3)) == [(_utc(2025, 1, 3, 12, 30), _utc(2025, 1, 3, 18, 30))]
+    assert bar_day(cal, _ist(3, 23, 30), "30m") == D(2025, 1, 3)
+    assert bar_day(cal, _ist(4, 0), "30m") is None
+
+
+@pytest.mark.parametrize(
+    "weekly",
+    [
+        {0: (EVENING,), 1: (EVENING, (T(1), T(5)))},  # into one of Tuesday's two parts
+        {0: (EVENING, (T(20), T(21)))},  # inside the crossing part of its own day
+        {0: (EVENING,), 1: ((T(1), T(5)),)},
+        {6: (EVENING,), 0: ((T(1), T(5)),)},  # Sunday into Monday
+    ],
+)
+def test_overlapping_crossing_parts_are_config_errors(
+    weekly: dict[int, tuple[tuple[dt.time, dt.time], ...]],
+) -> None:
+    with pytest.raises(ConfigError, match="overlap"):
+        SessionCalendar(IST, weekly, frozenset(), {})
+
+
+def test_crossing_parts_may_touch() -> None:
+    parts = ((T(9), T(17)), EVENING)
+    SessionCalendar(IST, {0: parts, 1: parts}, frozenset(), {})
+    SessionCalendar(IST, {6: (EVENING,), 0: ((T(2), T(5)),)}, frozenset(), {})
+
+
+def test_half_days_are_checked_against_their_neighbours() -> None:
+    wed = D(2025, 1, 8)
+    week = {wd: (EVENING,) for wd in range(5)}
+    days = {wd: ((T(9), T(17)),) for wd in range(5)}
+    with pytest.raises(ConfigError, match="overlap"):  # Tuesday's tail into the half day
+        SessionCalendar(IST, week, frozenset(), {wed: ((T(1), T(5)),)})
+    with pytest.raises(ConfigError, match="overlap"):  # the half day's tail into Thursday
+        SessionCalendar(IST, days, frozenset(), {wed: ((T(23), T(10)),)})
+    with pytest.raises(ConfigError, match="overlap"):  # half day into half day
+        SessionCalendar(IST, {}, frozenset(), {wed: (EVENING,), D(2025, 1, 9): ((T(1), T(5)),)})
+    SessionCalendar(IST, week, frozenset(), {wed: ((T(2), T(5)),)})  # touching
+    SessionCalendar(IST, days, frozenset(), {wed: ((T(23), T(9)),)})
+    # a holiday has no parts, so nothing runs into the half day
+    SessionCalendar(IST, week, frozenset({D(2025, 1, 7)}), {wed: ((T(1), T(5)),)})
+
+
+@pytest.mark.parametrize(
+    ("sat", "open_", "close", "hours"),
+    [
+        (D(2025, 3, 8), _utc(2025, 3, 8, 23), _utc(2025, 3, 9, 8), 9),  # spring forward
+        (D(2025, 11, 1), _utc(2025, 11, 1, 22), _utc(2025, 11, 2, 9), 11),  # fall back
+    ],
+)
+def test_crossing_session_over_a_dst_change(
+    sat: dt.date, open_: dt.datetime, close: dt.datetime, hours: int
+) -> None:
+    cal = SessionCalendar(NY, {5: ((T(18), T(4)),)}, frozenset(), {})
+    assert cal.sessions(sat) == [(open_, close)]
+    assert close - open_ == dt.timedelta(hours=hours)
+    assert bar_day(cal, close - dt.timedelta(hours=1), "1h") == sat
+    assert bar_day(cal, close, "1h") is None
+
+
+def test_a_tail_closing_in_a_dst_gap_yields_to_the_next_day() -> None:
+    # 02:30 does not exist on 9 March: fold=0 puts the close at 07:30 UTC, after Sunday's 03:00
+    # EDT open (07:00 UTC)
+    cal = SessionCalendar(NY, {5: ((T(22), T(2, 30)),), 6: ((T(3), T(5)),)}, frozenset(), {})
+    assert bar_day(cal, _utc(2025, 3, 9, 6, 45), "15m") == D(2025, 3, 8)
+    assert bar_day(cal, _utc(2025, 3, 9, 7, 15), "15m") == D(2025, 3, 9)
+
+
+def test_periods_per_year_counts_the_true_length() -> None:
+    days = 5 * 365.2425 / 7
+    assert _evening().periods_per_year("1h") == pytest.approx(days * 8, abs=1e-9)
+    assert _evening().periods_per_year("1d") == pytest.approx(days, abs=1e-9)
+
+
+def test_daily_points_take_the_last_bar_after_midnight() -> None:
+    # Thursday and Friday sessions, hourly bars 13:00 .. 20:00 UTC (the last is 01:30 local)
+    ts = [_utc(2025, 1, d, h) for d in (2, 3) for h in range(13, 21)]
+    assert daily_points(ts, "1h", _evening()) == [0, 7, 15]
+
+
+def test_window_covers_a_tail_from_the_day_before() -> None:
+    utc = ["run.start=2025-01-07", "run.end=2025-01-07", "market.calendar.tz=UTC"]
+    utc.append('market.calendar.sessions=["18:00-02:00"]')
+    cfg = load_config(None, ["run.strategy=buy_hold", "run.timeframe=1h", *utc])
+    ts = [_utc(2025, 1, 7, h) for h in (0, 1, 18, 19, 20, 21, 22, 23)]
+    assert not _window_short(cfg, ts)
+    assert _window_short(cfg, ts[1:])
+    assert _window_short(cfg, ts[2:])
+    assert _window_short(cfg, ts[:-1])
+
+
+def test_window_covers_a_session_that_opened_two_local_dates_before() -> None:
+    # UTC-12: Sunday's 23:00-22:00 session ends Tuesday 10:00 UTC
+    sets = ["run.start=2025-01-07", "run.end=2025-01-07", "market.calendar.tz=Etc/GMT+12"]
+    sets.append('market.calendar.sessions=["23:00-22:00"]')
+    sets.append('market.calendar.weekdays=["mon","tue","wed","thu","fri","sat","sun"]')
+    cfg = load_config(None, ["run.strategy=buy_hold", "run.timeframe=1h", *sets])
+    ts = [_utc(2025, 1, 7, h) for h in range(24) if h != 10]
+    assert not _window_short(cfg, ts)
+    assert _window_short(cfg, ts[10:])
