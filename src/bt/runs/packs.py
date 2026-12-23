@@ -39,7 +39,8 @@ class Pack:
     Invariants: frozen; `files` are the top-level `*.toml` files and SOURCES.md of `root`, sorted;
     `sha256` covers their names and bytes as read at load time; `layer` holds only
     `run.base_currency` and `market.calendar` (each if the pack has it) and never `market.pack`;
-    `charges` are the rows of `charges.toml` (origin "pack").
+    `charges` are the rows of `charges.toml` (origin "pack"), which together make a valid
+    `ChargeSchedule`.
     """
 
     name: str
@@ -149,7 +150,9 @@ def _charges(contents: Mapping[str, bytes], ref: str) -> tuple[ChargeRow, ...]:
     if set(doc) - {"charges"}:
         raise ConfigError(f"pack {ref!r}: charges.toml may only hold [[charges]] tables")
     try:
-        return parse_charge_rows(doc.get("charges", []), "pack")
+        rows = parse_charge_rows(doc.get("charges", []), "pack")
+        ChargeSchedule(rows)  # the cross-row checks: overlaps, `of` names
+        return rows
     except ConfigError as exc:
         raise ConfigError(f"pack {ref!r}: charges.toml: {exc}") from exc
 
@@ -214,10 +217,6 @@ def check_pack(root: Path) -> list[str]:
     try:
         pack = _load_root(root, str(root))
         cal = pack.layer.get("market")
-        try:
-            ChargeSchedule(pack.charges)
-        except ConfigError as exc:
-            problems.append(f"charges.toml: {exc}")
     except ConfigError as exc:
         problems.append(str(exc))
         cal = None
