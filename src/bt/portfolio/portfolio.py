@@ -221,6 +221,9 @@ class Portfolio:
                     f"fill {fill.order_id}: sell {fill.qty!r} exceeds holding {pos.qty!r}"
                 )
             new_cash = self._cash + notional - paid
+            # Only a charged sale that lowers cash is refused; fee-only sales always settle.
+            if fill.charges > 0 and paid > notional and new_cash < -_CASH_ABS_TOL:
+                raise PortfolioError(f"fill {fill.order_id}: sell would leave cash {new_cash!r}")
             new_avg = pos.avg_entry
             trade_pnl = (fill.price - pos.avg_entry) * fill.qty
             new_realized = self._realized + trade_pnl
