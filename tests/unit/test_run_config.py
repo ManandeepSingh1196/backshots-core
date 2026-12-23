@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
+from typer.testing import CliRunner
 
+from bt.cli.main import app
 from bt.core.errors import BtError, ConfigError, RunError, StrategyError
 from bt.core.tax import TaxYear
 from bt.research.splits import Splits
@@ -1023,3 +1025,65 @@ def test_signals_accepted_sorted_and_round_trip(tmp_path: Path) -> None:
 )
 def test_signals_rejections(tmp_path: Path, ov: list[str]) -> None:
     _bad(tmp_path, MINIMAL, ov)
+
+
+_DIGITS = "9" * 5000  # past Python's int parsing limit (4300 digits)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "params.x=" + "[" * 5000 + "]" * 5000,
+        "params.x=" + "{a=" * 400 + "1" + "}" * 400,
+        "params.x={" + "a." * 5000 + "a=1}",
+        "params." + "a." * 5000 + "a=1",
+        "run.seed=" + _DIGITS,
+        "run.seed=0x" + "f" * 5000,
+    ],
+    ids=["list", "inline_table", "dotted_value", "dotted_key", "big_int", "big_hex_int"],
+)
+def test_bad_set_is_a_one_line_config_error(override: str) -> None:
+    base = ["run.strategy=cfg_test", "run.start=2022-01-01", "run.end=2022-02-01"]
+    with pytest.raises(ConfigError) as exc:
+        load_config(None, [*base, override])
+    assert "\n" not in str(exc.value)
+
+
+@pytest.mark.parametrize("literal", [_DIGITS, "0x" + "f" * 5000], ids=["decimal", "hex"])
+def test_big_int_in_config_file_is_config_error(tmp_path: Path, literal: str) -> None:
+    _bad(tmp_path, MINIMAL + f"[engine]\norder_ttl_bars = {literal}\n")
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2022-01-01", "9999-12-31"),
+        ("2022-01-01", "9999-01-01"),
+        ("0001-01-01", "2022-01-01"),
+        ("0001-12-31", "2022-01-01"),
+    ],
+)
+def test_window_at_the_calendar_limits_is_refused(start: str, end: str) -> None:
+    with pytest.raises(ConfigError, match="0002-01-01 and 9998-12-31"):
+        load_config(None, ["run.strategy=cfg_test", f"run.start={start}", f"run.end={end}"])
+
+
+def test_window_just_inside_the_limits_loads() -> None:
+    ov = ["run.strategy=cfg_test", "run.start=0002-01-01", "run.end=9998-12-31"]
+    assert load_config(None, ov).run.end == date(9998, 12, 31)
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["run.end=9999-12-31", "run.seed=" + _DIGITS, "params.x=" + "[" * 5000],
+    ids=["end_date", "big_int", "deep"],
+)
+def test_cli_prints_config_error_without_traceback(tmp_path: Path, override: str) -> None:
+    args = ["run", "--data-dir", str(tmp_path), "--runs-dir", str(tmp_path / "runs")]
+    for o in ("run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01", override):
+        args += ["--set", o]
+    res = CliRunner().invoke(app, args)
+    assert res.exit_code == 1
+    assert isinstance(res.exception, SystemExit)
+    assert "error: ConfigError" in res.output
+    assert "Traceback" not in res.output

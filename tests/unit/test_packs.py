@@ -402,3 +402,12 @@ def test_load_pack_refuses_overlapping_rows_and_check_reports_them_once(tmp_path
     assert sum("overlap" in x for x in problems) == 1
     assert any("calendar.toml" in x and "Nowhere" in x for x in problems)
     assert len(problems) == 2
+
+
+@pytest.mark.parametrize("name", ["pack.toml", "calendar.toml", "charges.toml"])
+def test_big_int_in_a_pack_file_is_a_config_error(tmp_path: Path, name: str) -> None:
+    p = _copy(tmp_path)
+    (p / name).write_text("x = " + "9" * 5000 + "\n")
+    with pytest.raises(ConfigError, match=rf"bad {name}"):
+        load_pack(str(p))
+    assert any(f"bad {name}" in x for x in check_pack(p))

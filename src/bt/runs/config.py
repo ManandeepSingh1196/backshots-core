@@ -48,6 +48,7 @@ ParamValue = JsonValue
 _KEY_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BARE_WORD = re.compile(r"^[A-Za-z0-9_.:/+~-]+$")  # ~ for home paths
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+_MAX_KEY_PARTS: Final = 32  # real keys have at most 4; a very long one overflows the stack
 
 
 def _number(v: object) -> float:
@@ -87,7 +88,7 @@ _MODEL = ConfigDict(frozen=True, extra="forbid")
 class RunSection(BaseModel):
     """Run identity and window.
 
-    Invariants: frozen; start <= end (inclusive); finite positive amounts.
+    Invariants: frozen; start <= end (inclusive), both in years 2 to 9998; finite positive amounts.
     """
 
     model_config = _MODEL
@@ -146,6 +147,9 @@ class RunSection(BaseModel):
 
     @model_validator(mode="after")
     def _check_window(self) -> "RunSection":
+        # A spare year each side: the engine and reports step past both ends and shift timezones.
+        if self.start.year <= date.min.year or self.end.year >= date.max.year:
+            raise ValueError("start and end must be between 0002-01-01 and 9998-12-31")
         if self.start > self.end:
             raise ValueError(f"start {self.start} is after end {self.end}")
         if self.report_currency == "USDT" and self.report_fx != 1.0:
@@ -938,6 +942,8 @@ def parse_override(raw: str) -> tuple[tuple[str, ...], ParamValue | date]:
     if not sep:
         raise ConfigError(f"override {raw!r} has no '='")
     parts = tuple(key.split("."))
+    if len(parts) > _MAX_KEY_PARTS:
+        raise ConfigError(f"override key has more than {_MAX_KEY_PARTS} parts")
     if not all(_KEY_PART.fullmatch(p) for p in parts):
         raise ConfigError(f"bad override key {key!r}")
     value = value.strip()
@@ -949,11 +955,13 @@ def parse_override(raw: str) -> tuple[tuple[str, ...], ParamValue | date]:
         if set(doc) != {"v"}:
             raise ConfigError(f"bad override value {value!r}")
         parsed = doc["v"]
+        _no_times(parsed)
     except tomllib.TOMLDecodeError as exc:
         if not _BARE_WORD.fullmatch(value):
             raise ConfigError(f"bad override value {value!r}: {exc}") from exc
         parsed = value
-    _no_times(parsed)
+    except (ValueError, RecursionError) as exc:  # huge integer, too deeply nested
+        raise ConfigError(f"bad override value for {key}: {exc}") from exc
     return parts, parsed  # pyright: ignore[reportReturnType]
 
 
@@ -1126,7 +1134,7 @@ def _load_layers(
             raise ConfigError(f"cannot read config {path}: {exc}") from exc
         try:
             file_raw = tomllib.loads(text)
-        except (tomllib.TOMLDecodeError, RecursionError) as exc:  # too deeply nested
+        except (ValueError, RecursionError) as exc:  # bad TOML, huge integer, deep nesting
             raise ConfigError(f"bad TOML in {path}: {exc}") from exc
     loaded: Pack | None = None
     named = _named_ref(file_raw, overrides, "pack")
@@ -1324,7 +1332,10 @@ def _fmt(v: object, sort_keys: bool = False) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
-        return str(v)
+        try:
+            return str(v)
+        except ValueError as exc:  # a hex literal gets past the parser's digit limit
+            raise ConfigError(f"integer too large: {exc}") from exc
     if isinstance(v, float):
         return repr(v)
     if isinstance(v, str):
