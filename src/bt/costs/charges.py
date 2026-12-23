@@ -151,8 +151,8 @@ class ChargeRow:
 
     @property
     def label(self) -> str:
-        """`charges[3] (brokerage)`, for messages."""
-        return _label(self.index, self.name)
+        """`pack charges[3] (brokerage)`, for messages; the index counts within its own file."""
+        return f"{self.origin} {_label(self.index, self.name)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,6 +645,7 @@ class ChargeLedger:
         self._fills: dict[str, list[FillContext]] = {}
         self._posted: dict[_Key, float] = {}
         self._orders: set[str] = set()
+        self._quotes: list[ChargeQuote] = []
         self._lines: list[ChargeLine] = []
         self._token: object = object()
 
@@ -704,8 +705,13 @@ class ChargeLedger:
         for ln in q.lines:
             self._posted[_key(ln)] = self._posted.get(_key(ln), 0.0) + ln.amount
         self._lines.extend(q.lines)
+        self._quotes.append(q)
         self._token = object()  # every earlier quote is now stale
 
     def lines(self) -> tuple[ChargeLine, ...]:
         """Every committed line, in commit order."""
         return tuple(self._lines)
+
+    def quotes(self) -> tuple[ChargeQuote, ...]:
+        """Every committed quote, in commit order."""
+        return tuple(self._quotes)
