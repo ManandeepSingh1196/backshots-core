@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 from bt.cli.main import app
 from bt.core.calendar import ALWAYS_OPEN
 from bt.core.errors import ConfigError, DataError, InvariantError, RunError
+from bt.data.validate import Timeframe
 from bt.engine.backtest import (
     _trading_day,  # pyright: ignore[reportPrivateUsage]
     run_backtest,
@@ -282,6 +283,73 @@ def test_target_weights_leave_room_for_the_charges(tmp_path: Path) -> None:
     assert got.orders["qty"].to_list() == pytest.approx([98.0, 98.0], abs=ABS)
 
 
+STEP_FEE = [
+    row("fee", "per_order", amount=0.0, effective_to=date(2023, 3, 6)),
+    row("fee", "per_order", amount=2000.0, effective_from=date(2023, 3, 7)),
+]
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "session", "decide", "stamps"),
+    [
+        # the next trading day
+        ("1d", None, "2023-03-06T00", ["2023-03-06", "2023-03-07"]),
+        # the next bar is outside every session: the step's day or the next trading day
+        ("1h", "10:00-15:00", "2023-03-06T14", ["2023-03-06T14:00", "2023-03-07T10:00"]),
+        # the next bar is known, and on the next day
+        ("1h", None, "2023-03-06T23", ["2023-03-06T23:00", "2023-03-07T00:00"]),
+    ],
+)
+def test_sizing_reserves_at_the_rate_of_the_fill_day(
+    tmp_path: Path, timeframe: Timeframe, session: str | None, decide: str, stamps: list[str]
+) -> None:
+    """Per order 0 to 03-06 and 2000 from 03-07: at 1000 a unit, 98 of 100_000 fit, not 100."""
+    data = write_data(tmp_path / "data", {AAA: [(t, 1000.0) for t in stamps]}, timeframe)
+    cfg = config(
+        STEP_FEE,
+        [f"{decide} {AAA} weight 1.0"],
+        end="2023-03-07",
+        run={"timeframe": timeframe},
+        calendar=None if session is None else {"tz": "UTC", "sessions": [session]},
+    )
+    _, got = run(cfg, data, tmp_path / "runs")
+    assert got.orders["status"].to_list() == ["new", "filled"]
+    assert got.orders["qty"].to_list() == pytest.approx([98.0, 98.0], abs=ABS)
+
+
+def test_a_tax_plugin_without_deferred_tax_is_refused_even_with_close_at_end(
+    tmp_path: Path,
+) -> None:
+    tax = {"model": "plugin", "target": "tests.support.tax_plugin:flat_tax_no_deferred"}
+    cfg = config(
+        [FLAT], [BUY], run={"close_at_end": True}, costs={"tax": {**tax, "params": {"rate": 0.3}}}
+    )
+    with pytest.raises(ConfigError, match="closing sell can be rejected"):
+        run(cfg, data_dir(tmp_path), tmp_path / "runs")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_long_and_unprintable_charge_names_are_reported_whole(tmp_path: Path) -> None:
+    long = "x" * 45
+    names = [long + "_a", long + "_b", "bad\x1b[31m\nname"]
+    cfg = config([row(n, "per_order", amount=1.0) for n in names], [BUY])
+    _, got = run(cfg, data_dir(tmp_path), tmp_path / "runs")
+    lines = got.report.splitlines()
+    first = [i for i, ln in enumerate(lines) if ln.startswith("x" * 40)]
+    assert [lines[i + 1].split(" |")[0].rstrip() for i in first] == ["xxxxx_a", "xxxxx_b"]
+    assert ascii(names[2]) in got.report
+    assert "\x1b" not in got.report
+    assert max(len(ln) for ln in lines) <= 100
+
+
+@pytest.mark.parametrize("bench", [False, True])
+def test_the_benchmark_note_needs_a_benchmark(tmp_path: Path, bench: bool) -> None:
+    bars = {AAA: DAYS, "BTCUSDT": DAYS} if bench else {AAA: DAYS}
+    data = write_data(tmp_path / "data", bars)
+    _, got = run(config([FLAT], [BUY]), data, tmp_path / "runs")
+    assert ("benchmark pays the venue's taker fee" in got.report) is bench
+
+
 def test_pending_buys_reserve_their_charges(tmp_path: Path) -> None:
     """55 and 40 units at 1000 are 95_000; with 3000 per order they need 101_000 > 100_000."""
     data = write_data(tmp_path / "data", {AAA: DAYS, BBB: DAYS})
@@ -374,9 +442,15 @@ def test_the_writer_needs_a_charges_frame_exactly_for_charges_runs(tmp_path: Pat
         pl.lit("me").alias("origin"),
         pl.lit(None, pl.String).alias("symbol"),
         pl.lit(1).alias("amount"),  # wrong type
+        pl.lit(None, pl.String).alias("order_id"),  # on an order line
+        [pl.lit("fill").alias("stage"), pl.lit(None, pl.String).alias("order_id")],
+        pl.lit("intraday").alias("stage"),  # with an order id
+        pl.lit("").alias("name"),
     ],
 )
-def test_the_reader_refuses_a_corrupt_charges_file(tmp_path: Path, change: pl.Expr) -> None:
+def test_the_reader_refuses_a_corrupt_charges_file(
+    tmp_path: Path, change: pl.Expr | list[pl.Expr]
+) -> None:
     res, got = run(config([FLAT], [BUY]), data_dir(tmp_path), tmp_path / "runs")
     assert got.charges is not None
     got.charges.with_columns(change).write_parquet(res.run_dir / "charges.parquet")

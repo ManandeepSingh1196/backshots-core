@@ -49,6 +49,7 @@ from bt.strategy.context import Context, SignalSource, StepContext
 _KILL_REL_TOL: Final = 1e-9
 _RESERVED_PREFIX: Final = "bt-"
 _REBALANCE_PREFIX: Final = "bt-rb-"
+_KILL_PREFIX: Final = "bt-kill"
 
 _Withholding = Callable[[str, float, float, float], float]
 type _Account = Portfolio | MixedPortfolio
@@ -618,7 +619,7 @@ def _submit_kill(
     """
     view = _new_view(portfolio, inst_by_sym, last_close, fee_bound=fee_bound)
     accepted: list[Order] = []
-    for order in _market_sells(portfolio, "bt-kill", ts, "kill_switch", inst_by_sym):
+    for order in _market_sells(portfolio, _KILL_PREFIX, ts, "kill_switch", inst_by_sym):
         if only is not None and order.symbol not in only:
             continue
         seen.add(order.id)
@@ -639,8 +640,27 @@ def _submit_kill(
     broker.submit(accepted)
 
 
+@dataclass(slots=True)
+class _KillLog:
+    """The last record of every kill order, read from the order log once (`read` records so far)."""
+
+    last: dict[str, OrderRecord] = field(default_factory=dict[str, OrderRecord])
+    read: int = 0
+
+    def update(self, log: EventLog) -> None:
+        records = log._orders  # pyright: ignore[reportPrivateUsage]  (orders() copies them all)
+        for i in range(self.read, len(records)):
+            if records[i].order.id.startswith(_KILL_PREFIX):
+                self.last[records[i].order.id] = records[i]
+        self.read = len(records)
+
+
 def _lapsed_kills(
-    portfolio: _Account, broker: BacktestBroker, log: EventLog, kill_ids: Mapping[str, str]
+    portfolio: _Account,
+    broker: BacktestBroker,
+    log: EventLog,
+    kill_ids: Mapping[str, str],
+    kills: _KillLog,
 ) -> set[str]:
     """Symbols still held, with no open order, whose last kill order expired (ttl_expired) or
     could not pay its charges at the fill."""
@@ -650,13 +670,11 @@ def _lapsed_kills(
     held -= {o.symbol for o in broker.open_orders()}
     if not held:
         return set()
-    last: dict[str, OrderRecord] = {}
-    for rec in log.orders():
-        last[rec.order.id] = rec
+    kills.update(log)
     return {
         sym
         for sym in held
-        if (r := last.get(kill_ids[sym])) is not None
+        if (r := kills.last.get(kill_ids[sym])) is not None
         and (
             (r.status == OrderStatus.CANCELED and r.reason == "ttl_expired")
             or (r.status == OrderStatus.REJECTED and r.reason == "insufficient_cash_at_fill")
@@ -819,11 +837,21 @@ def _run_engine(
     withholding = None if taxing is None else taxing.withholding
     if has_perp and taxing is not None:
         taxing.perp_model()  # fail before the first step, not at the first liquidation
-    if taxing is not None and not config.close_at_end:
-        _deferred_model(taxing).deferred_tax({}, taxing.lots)  # a plugin without it fails now
+    # a plugin without deferred_tax fails now; a charge run can be left holding a position
+    if taxing is not None and (not config.close_at_end or fee_bound_for is not None):
+        try:
+            _deferred_model(taxing).deferred_tax({}, taxing.lots)
+        except ConfigError as exc:
+            if fee_bound_for is None:
+                raise
+            raise ConfigError(
+                f"{exc}. A charges run needs deferred_tax even with close_at_end = true: "
+                "a closing sell can be rejected, which leaves a position"
+            ) from exc
     peak = portfolio.equity + portfolio.withheld_held - portfolio.tax_payable
     killed_at: datetime | None = None
     kill_ids: dict[str, str] = {}
+    kills = _KillLog()
     seen: set[str] = set()
     last_close: dict[str, float] = {}
     ready = False
@@ -919,7 +947,7 @@ def _run_engine(
                 )
         elif killed_at is not None:
             # A kill order can lapse (ttl_expired, e.g. no bar for the symbol): close again.
-            lapsed = _lapsed_kills(portfolio, broker, log, kill_ids)
+            lapsed = _lapsed_kills(portfolio, broker, log, kill_ids, kills)
             if lapsed:
                 _submit_kill(
                     ts,
@@ -998,10 +1026,7 @@ def _books_end(portfolio: MixedPortfolio) -> BookBalances:
 
 def _deferred_model(taxing: _Taxing) -> DeferredTaxModel:
     if not isinstance(taxing.model, DeferredTaxModel):
-        raise ConfigError(
-            "the tax model has no deferred_tax: add it or set close_at_end = true "
-            "(it is also needed when a closing sell could not pay its charges)"
-        )
+        raise ConfigError("the tax model has no deferred_tax: add it or set close_at_end = true")
     return taxing.model
 
 
