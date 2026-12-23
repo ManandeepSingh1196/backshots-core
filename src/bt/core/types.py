@@ -268,6 +268,8 @@ class Fill:
     """An execution.
 
     Invariants: ts is UTC; all floats finite; qty > 0; price > 0; slippage_cost >= 0.
+    `charges` are the fill's costs beyond `fee` (charge lines; may be negative). The account
+    pays `fee + charges`; tax models read `fee` only.
     """
 
     order_id: str
@@ -279,6 +281,7 @@ class Fill:
     fee: float
     slippage_cost: float
     is_maker: bool
+    charges: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", ensure_utc(self.ts, "Fill.ts"))
@@ -286,7 +289,12 @@ class Fill:
             self, "side", _coerce(Side, self.side, f"Fill {self.order_id}", "side", "side")
         )
         _finite(
-            "Fill", qty=self.qty, price=self.price, fee=self.fee, slippage_cost=self.slippage_cost
+            "Fill",
+            qty=self.qty,
+            price=self.price,
+            fee=self.fee,
+            slippage_cost=self.slippage_cost,
+            charges=self.charges,
         )
         _require(self.qty > 0, f"Fill {self.order_id}: qty must be > 0")
         _require(self.price > 0, f"Fill {self.order_id}: price must be > 0")

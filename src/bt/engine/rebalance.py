@@ -12,7 +12,11 @@ from bt.core.events import SkippedOrder, SkipReason
 from bt.core.margin import close_credit, split_close
 from bt.core.rounding import close_tolerance, floor_to_step
 from bt.core.types import Instrument, InstrumentKind, Order, OrderType, Side
-from bt.execution.rules import QTY_REL_TOL
+from bt.execution.rules import (
+    QTY_REL_TOL,
+    FeeBound,
+    _checked_fee,  # pyright: ignore[reportPrivateUsage]
+)
 from bt.strategy.context import Context
 
 REBALANCE_TAG: Final = "rebalance"
@@ -116,6 +120,7 @@ def weights_to_orders(
     cash_buffer: float = 0.0,
     margin_leverage: float = 1.0,
     sale_withholding: Callable[[str, float, float, float], float] | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     """Turn target weights into sorted market orders plus logged skips.
 
@@ -132,6 +137,11 @@ def weights_to_orders(
     ignored on spot. sale_withholding (spot only; None keeps the arithmetic unchanged) is
     (symbol, qty, ref, skip_qty) -> cash withheld on a sale; it is subtracted from each market
     sell's proceeds, so buys shrink by the existing scale factor instead of being rejected.
+    fee_bound (spot only; None = the instruments' maker/taker rates) gives the charges of an
+    order from its notional (buys and reserves at the buffered fill price, sales at the reference
+    price); buys then get the largest common scale
+    whose floored quantities, charges included, fit the budget. With perp instruments a
+    fee_bound is refused (EngineError), never ignored.
     """
     band, max_gross_leverage, cash_buffer = _check_args(band, max_gross_leverage, cash_buffer)
     margin_leverage = _check_leverage(margin_leverage)
@@ -141,6 +151,8 @@ def weights_to_orders(
     if len(kinds) > 1:
         raise EngineError("weights_to_orders: mixed spot and perp instruments")
     perp = kinds == {InstrumentKind.PERP}
+    if perp and fee_bound is not None:
+        raise EngineError("weights_to_orders: fee_bound is spot only")
     w_in = _check_weights(weights, symbols, allow_negative=perp)
     equity = float(ctx.equity)
     if not math.isfinite(equity):
@@ -167,8 +179,49 @@ def weights_to_orders(
             open_orders, cash_buffer, margin_leverage,
         )  # fmt: skip
     return _spot_orders(
-        ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer, sale_withholding
-    )
+        ctx, insts, symbols, w_in, equity, cash, band, open_orders, cash_buffer, sale_withholding,
+        fee_bound,
+    )  # fmt: skip
+
+
+def _fit_scale(
+    cands: Sequence[_Cand],
+    fee_bound: FeeBound,
+    buffer: float,
+    budget: float,
+) -> float:
+    """Largest k in [0, 1] at which the buys floored from k * delta cost at most budget:
+    notional + fee_bound(notional) each, notional at the buffered price. Orders that would be
+    skipped cost nothing, so the cost is 0 at k = 0 and non-decreasing in k. One common scale:
+    with flat fees it can leave cash unused (even buy nothing) where a single order would fit."""
+
+    def cost(k: float) -> float:
+        parts: list[float] = []
+        for c in cands:
+            qty = _floor(k * abs(c.delta) / c.ref, c.inst)
+            if _filter(c.inst, qty, c.ref) is None:
+                n = qty * c.ref * (1 + buffer)
+                parts.append(n + _checked_fee(fee_bound, c.inst, c.side, n))
+        return math.fsum(parts)
+
+    if cost(1.0) <= budget:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(60):  # relative resolution far below 1e-12
+        mid = (lo + hi) / 2
+        if cost(mid) <= budget:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _net_sale(
+    fee_bound: FeeBound, inst: Instrument, qty: float, ref: float, buffer: float
+) -> float:
+    """Sale proceeds: the buffer haircuts the proceeds, the charge stays on qty * ref."""
+    n = qty * ref
+    return n * (1 - buffer) - _checked_fee(fee_bound, inst, Side.SELL, n)
 
 
 def _spot_orders(
@@ -182,6 +235,7 @@ def _spot_orders(
     open_orders: Sequence[Order],
     cash_buffer: float,
     sale_withholding: Callable[[str, float, float, float], float] | None = None,
+    fee_bound: FeeBound | None = None,
 ) -> tuple[list[Order], list[SkippedOrder]]:
     refs: dict[str, float] = {}
     sells: list[_Cand] = []
@@ -234,7 +288,10 @@ def _spot_orders(
             skipped.append(_skip(ctx.now, c, c.qty, reason))
             continue
         orders.append(_order(ctx.now, c, c.qty))
-        gross = c.qty * c.ref * (1 - c.rate) * (1 - cash_buffer)
+        if fee_bound is None:
+            gross = c.qty * c.ref * (1 - c.rate) * (1 - cash_buffer)
+        else:
+            gross = _net_sale(fee_bound, c.inst, c.qty, c.ref, cash_buffer)
         if sale_withholding is not None:
             gross -= sale_withholding(c.symbol, c.qty, c.ref, counted.get(c.symbol, 0.0))
         proceeds.append(gross)
@@ -246,7 +303,10 @@ def _spot_orders(
         rate = max(inst.maker_fee, inst.taker_fee, 0.0)
         if o.side == Side.SELL:
             if o.type == OrderType.MARKET:
-                net = o.qty * refs[o.symbol] * (1 - rate) * (1 - cash_buffer)
+                if fee_bound is None:
+                    net = o.qty * refs[o.symbol] * (1 - rate) * (1 - cash_buffer)
+                else:
+                    net = _net_sale(fee_bound, inst, o.qty, refs[o.symbol], cash_buffer)
                 if sale_withholding is not None:
                     skip = open_skip.get(o.symbol, 0.0)
                     net -= sale_withholding(o.symbol, o.qty, refs[o.symbol], skip)
@@ -259,12 +319,19 @@ def _spot_orders(
             p = o.stop_price
         else:
             p = refs[o.symbol]
-        reserves.append(o.qty * p * (1 + rate) * (1 + cash_buffer))
+        if fee_bound is None:
+            reserves.append(o.qty * p * (1 + rate) * (1 + cash_buffer))
+        else:
+            n = o.qty * p * (1 + cash_buffer)
+            reserves.append(n + _checked_fee(fee_bound, inst, Side.BUY, n))
     budget = max(0.0, cash + math.fsum(proceeds) - math.fsum(reserves))
 
     if buys:
-        need = math.fsum(c.delta * (1 + c.rate) * (1 + cash_buffer) for c in buys)
-        k = min(1.0, budget / need)
+        if fee_bound is None:
+            need = math.fsum(c.delta * (1 + c.rate) * (1 + cash_buffer) for c in buys)
+            k = min(1.0, budget / need)
+        else:
+            k = _fit_scale(buys, fee_bound, cash_buffer, budget)
         for c in buys:
             qty = _floor(k * c.delta / c.ref, c.inst)
             reason = _filter(c.inst, qty, c.ref)

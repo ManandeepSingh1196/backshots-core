@@ -1,6 +1,7 @@
 """Exchange order rules shared by backtest and live: rounding and order validation."""
 
 import math
+from collections.abc import Callable
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Final, get_args
 
@@ -21,6 +22,18 @@ from bt.core.types import (
 
 CASH_ABS_TOL: Final = 1e-6
 _GRID_ABS_TOL: Final = 1e-6
+
+# (instrument, side, notional) -> the most charges an order of that notional can cost;
+# non-decreasing in notional. Replaces the maker/taker rate when a run uses charge rows.
+type FeeBound = Callable[[Instrument, Side, float], float]
+
+
+def _checked_fee(fee_bound: FeeBound, inst: Instrument, side: Side, notional: float) -> float:
+    """fee_bound's result; ExecutionError unless it is finite and >= 0."""
+    fee = fee_bound(inst, side, notional)
+    if not (math.isfinite(fee) and fee >= 0):
+        raise ExecutionError(f"fee_bound for {inst.symbol} must be finite and >= 0, got {fee!r}")
+    return fee
 
 
 def _dec(x: float) -> Decimal:
@@ -95,18 +108,27 @@ def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: Portfoli
 
 
 def validate_order(
-    order: Order, inst: Instrument, ref_price: float, portfolio: PortfolioView
+    order: Order,
+    inst: Instrument,
+    ref_price: float,
+    portfolio: PortfolioView,
+    *,
+    fee_bound: FeeBound | None = None,
 ) -> OrderAck:
     """Pure validation of an order against exchange rules and the portfolio view.
 
     Returns a NEW ack or a REJECTED ack carrying the first failing RejectReason.
     Raises ExecutionError only for programmer errors (wrong instrument, bad ref_price).
+    fee_bound (None = the instrument's maker/taker rate) is the cost a spot buy must have room
+    for. It is spot only: with a perp instrument it raises ExecutionError.
     """
     if order.symbol != inst.symbol:
         raise ExecutionError(f"order {order.id} is for {order.symbol}, not {inst.symbol}")
     if not math.isfinite(ref_price) or ref_price <= 0:
         raise ExecutionError(f"ref_price must be finite and > 0, got {ref_price!r}")
     perp = inst.kind == InstrumentKind.PERP
+    if perp and fee_bound is not None:
+        raise ExecutionError(f"order {order.id}: fee_bound is spot only")
     if perp and order.type != OrderType.MARKET:
         return _reject(order, "unsupported_order_type")
     qty = order.qty
@@ -131,8 +153,11 @@ def validate_order(
     if order.side == Side.BUY:
         if order.reduce_only:
             return _reject(order, "reduce_only_increases")
-        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
-        if qty * p * (1 + rate) > portfolio.available_cash + CASH_ABS_TOL:
+        if fee_bound is None:
+            need = qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        else:
+            need = qty * p + _checked_fee(fee_bound, inst, order.side, qty * p)
+        if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_cash")
     else:
         held = portfolio.position(order.symbol).qty

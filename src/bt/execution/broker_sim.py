@@ -1,14 +1,14 @@
 """Simulated broker: fills queued orders against the next bar, pessimistically."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
 from bt.core.clock import ensure_utc
 from bt.core.errors import ExecutionError
-from bt.core.events import CancelReason, EventLog, OrderRecord, RejectReason
+from bt.core.events import CancelReason, EventLog, LogRecord, OrderRecord, RejectReason
 from bt.core.margin import split_close
 from bt.core.rounding import close_tolerance
 from bt.core.tax import LotBook, TaxModel
@@ -26,6 +26,7 @@ from bt.core.types import (
     Side,
     Step,
 )
+from bt.costs.charges import ChargeLedger, FillContext
 from bt.execution.fees import FeeModel
 from bt.execution.rules import CASH_ABS_TOL
 from bt.execution.slippage import SlippageModel
@@ -104,6 +105,11 @@ class BrokerSim:
     tax); on a perp the same holds for the closing part of a fill against start-of-step lots
     (never its opening part), capped at the free cash, and withholding never rejects a fill;
     `tax` and `lots` are both given or both absent.
+    A `charges` ledger is spot only (any perp instrument is refused). With it, the ledger prices
+    every fill instead of `fees` (Fill.fee, Fill.charges), dated
+    `trading_day(ts)` (default: the UTC date), and a fill that would leave cash below zero
+    after notional, fee, charges and withholding is rejected, sells included. The ledger is
+    committed only for accepted fills. `trading_day` needs `charges`.
     Fills are returned, not recorded: the engine records them (the log gets order records).
     """
 
@@ -118,6 +124,8 @@ class BrokerSim:
         *,
         tax: TaxModel | None = None,
         lots: LotBook | None = None,
+        charges: ChargeLedger | None = None,
+        trading_day: Callable[[datetime], date] | None = None,
     ) -> None:
         if (tax is None) != (lots is None):
             raise ExecutionError("BrokerSim: tax and lots must be given together")
@@ -131,6 +139,10 @@ class BrokerSim:
         kinds = {i.kind for i in instruments}
         if len(kinds) > 1 and not isinstance(portfolio, _BookedView):
             raise ExecutionError("BrokerSim: spot and perp instruments need a view with book_cash")
+        if charges is not None and InstrumentKind.PERP in kinds:
+            raise ExecutionError("BrokerSim: charges are spot only")
+        if charges is None and trading_day is not None:
+            raise ExecutionError("BrokerSim: trading_day needs charges")
         if isinstance(ttl_bars, bool) or not isinstance(ttl_bars, int) or ttl_bars < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ExecutionError(f"BrokerSim: ttl_bars must be an int >= 1, got {ttl_bars!r}")
         self._fees = fees
@@ -140,6 +152,8 @@ class BrokerSim:
         self._ttl = ttl_bars
         self._tax = tax
         self._lots = lots
+        self._charges = charges
+        self._trading_day = trading_day
         self._open: list[_Open] = []
         self._seen: set[str] = set()
         self._last_ts: datetime | None = None
@@ -240,6 +254,10 @@ class BrokerSim:
             fill = self._settle(o, _Exec(price, base, False), ts, run)
             if fill is not None:
                 fills.append(fill)
+            elif self._charges is not None:  # the position stays open
+                self._log.record_message(
+                    LogRecord(ts, "close_at_end_rejected", (("symbol", o.symbol),))
+                )
         return fills
 
     def cancel_symbol(self, symbol: str, ts: datetime, reason: CancelReason) -> list[OrderAck]:
@@ -342,14 +360,25 @@ class BrokerSim:
         """Apply fill-time funds checks on the running budgets; log; return the fill."""
         inst = self._inst[order.symbol]
         qty = order.qty
-        fee = self._fees.fee(inst, order.side, qty, ex.price, ex.is_maker)
+        quote = None
+        if self._charges is None:
+            fee = self._fees.fee(inst, order.side, qty, ex.price, ex.is_maker)
+            charges = 0.0
+        else:
+            day = ts.date() if self._trading_day is None else self._trading_day(ts)
+            quote = self._charges.quote(
+                FillContext(order.id, order.symbol, inst.kind, order.side, qty, ex.price, ts, day)
+            )
+            fee, charges = quote.fee, quote.charges
         if inst.kind == InstrumentKind.PERP:
             reason = self._settle_perp(order, inst, ex.price, fee, run)
         else:
-            reason = self._settle_spot(order, inst, ex.price, fee, run)
+            reason = self._settle_spot(order, inst, ex.price, fee, charges, run)
         if reason is not None:
             self._reject(order, ts, reason)
             return None
+        if self._charges is not None and quote is not None:
+            self._charges.commit(quote)
         self._log.record_order(OrderRecord(ts, order, OrderStatus.FILLED))
         return Fill(
             order.id,
@@ -361,29 +390,46 @@ class BrokerSim:
             fee,
             abs(ex.price - ex.base) * qty,
             ex.is_maker,
+            charges,
         )
 
     def _settle_spot(
-        self, order: Order, inst: Instrument, price: float, fee: float, run: _Run
+        self,
+        order: Order,
+        inst: Instrument,
+        price: float,
+        fee: float,
+        charges: float,
+        run: _Run,
     ) -> RejectReason | None:
         qty = order.qty
         sym = order.symbol
         if order.side == Side.SELL:
             if qty > run.held[sym] + close_tolerance(run.held[sym], inst.qty_step):
                 return "insufficient_holdings_at_fill"
-            run.held[sym] -= qty
-            run.cash["spot"] += qty * price - fee
+            paid = fee + charges
+            if self._charges is None:
+                cash = run.cash["spot"] + (qty * price - paid)
+            else:  # rounded as Portfolio.apply_fill rounds it (it takes any tax off event by event)
+                cash = run.cash["spot"] + qty * price - paid
+            skip = run.sold.get(sym, 0.0)
             if self._tax is not None and self._lots is not None:
-                skip = run.sold.get(sym, 0.0)
-                run.cash["spot"] -= self._tax.sale_withholding(
-                    sym, qty, price, fee, self._lots, skip
-                )
-                run.sold[sym] = skip + qty
-        else:
-            cost = qty * price + fee
-            if cost > run.cash["spot"] + CASH_ABS_TOL:
+                cash -= self._tax.sale_withholding(sym, qty, price, fee, self._lots, skip)
+            if self._charges is not None and cash < -CASH_ABS_TOL:
                 return "insufficient_cash_at_fill"
-            run.cash["spot"] -= cost
+            run.held[sym] -= qty
+            run.cash["spot"] = cash
+            run.sold[sym] = skip + qty  # read only for withholding
+        else:
+            cost = qty * price + (fee + charges)
+            cash = run.cash["spot"] - cost
+            if self._charges is None:  # kept as it was: the two forms round differently
+                short = cost > run.cash["spot"] + CASH_ABS_TOL
+            else:  # as Portfolio.apply_fill checks it
+                short = cash < -CASH_ABS_TOL
+            if short:
+                return "insufficient_cash_at_fill"
+            run.cash["spot"] = cash
         return None
 
     def _settle_perp(

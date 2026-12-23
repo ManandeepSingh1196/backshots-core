@@ -25,7 +25,8 @@ PACKAGES = [
 ALLOWED: dict[str, tuple[str, ...]] = {
     "bt.core": ("bt.core",),
     "bt.strategy": ("bt.core", "bt.strategy"),
-    "bt.execution": ("bt.core", "bt.execution"),
+    # bt.costs.charges only: BrokerSim prices each fill from a ChargeLedger inside its funds check
+    "bt.execution": ("bt.core", "bt.execution", "bt.costs.charges"),
     "bt.portfolio": ("bt.core", "bt.portfolio"),
     "bt.costs": ("bt.core", "bt.costs"),
     "bt.examples": ("bt.core", "bt.strategy"),
@@ -126,6 +127,13 @@ def test_checker_resolves_relative_imports(tmp_path: Path) -> None:
     ok = tmp_path / "ok"
     _write(ok, "src/bt/execution/y.py", "from . import fees\n")
     assert _run(ok) == []
+
+
+def test_execution_may_import_charges_only(tmp_path: Path) -> None:
+    _write(tmp_path, "src/bt/execution/y.py", "from bt.costs.charges import ChargeLedger\n")
+    assert _run(tmp_path) == []
+    _write(tmp_path, "src/bt/execution/z.py", "from bt.costs.tax import NoTax\n")
+    assert len(_run(tmp_path)) == 1
 
 
 def test_checker_flags_strategy_importing_data(tmp_path: Path) -> None:
