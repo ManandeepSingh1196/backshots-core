@@ -1083,7 +1083,7 @@ def test_cli_prints_config_error_without_traceback(tmp_path: Path, override: str
     for o in ("run.strategy=buy_hold", "run.start=2022-01-01", "run.end=2022-02-01", override):
         args += ["--set", o]
     res = CliRunner().invoke(app, args)
-    assert res.exit_code == 1
+    assert res.exit_code == 2
     assert isinstance(res.exception, SystemExit)
     assert "error: ConfigError" in res.output
     assert "Traceback" not in res.output
