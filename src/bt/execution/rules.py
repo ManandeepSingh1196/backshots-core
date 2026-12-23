@@ -1,6 +1,7 @@
 """Exchange order rules shared by backtest and live: rounding and order validation."""
 
 import math
+from collections.abc import Callable
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Final, get_args
 
@@ -21,6 +22,16 @@ from bt.core.types import (
 
 CASH_ABS_TOL: Final = 1e-6
 _GRID_ABS_TOL: Final = 1e-6
+
+# (instrument, side, notional) -> the most charges an order of that notional can cost;
+# non-decreasing in notional. Replaces the maker/taker rate when a run uses charge rows.
+type FeeBound = Callable[[Instrument, Side, float], float]
+
+
+def _fee_need(inst: Instrument, side: Side, notional: float, fee_bound: FeeBound | None) -> float:
+    if fee_bound is None:
+        return notional * max(inst.maker_fee, inst.taker_fee, 0.0)
+    return fee_bound(inst, side, notional)
 
 
 def _dec(x: float) -> Decimal:
@@ -75,7 +86,9 @@ def _reject(order: Order, reason: RejectReason) -> OrderAck:
     return OrderAck(order.id, OrderStatus.REJECTED, reason)
 
 
-def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: PortfolioView) -> OrderAck:
+def _validate_perp(
+    order: Order, inst: Instrument, p: float, portfolio: PortfolioView, fee_bound: FeeBound | None
+) -> OrderAck:
     """Perp checks, steps 2-5; qty min and step checks are done by the caller."""
     qty = order.qty
     if not order.reduce_only and qty * p < inst.min_notional * (1 - QTY_REL_TOL):
@@ -87,20 +100,28 @@ def _validate_perp(order: Order, inst: Instrument, p: float, portfolio: Portfoli
     if order.reduce_only and opening > close_tolerance(held, inst.qty_step):
         return _reject(order, "reduce_only_increases")
     if opening > 0:
-        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
-        need = opening * p / portfolio.margin_leverage + qty * p * rate
+        need = opening * p / portfolio.margin_leverage + _fee_need(
+            inst, order.side, qty * p, fee_bound
+        )
         if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_margin")
     return OrderAck(order.id, OrderStatus.NEW)
 
 
 def validate_order(
-    order: Order, inst: Instrument, ref_price: float, portfolio: PortfolioView
+    order: Order,
+    inst: Instrument,
+    ref_price: float,
+    portfolio: PortfolioView,
+    *,
+    fee_bound: FeeBound | None = None,
 ) -> OrderAck:
     """Pure validation of an order against exchange rules and the portfolio view.
 
     Returns a NEW ack or a REJECTED ack carrying the first failing RejectReason.
     Raises ExecutionError only for programmer errors (wrong instrument, bad ref_price).
+    fee_bound (None = the instrument's maker/taker rate) is the cost a buy or a perp opening
+    must have room for.
     """
     if order.symbol != inst.symbol:
         raise ExecutionError(f"order {order.id} is for {order.symbol}, not {inst.symbol}")
@@ -115,7 +136,7 @@ def validate_order(
     if not _on_grid(qty, inst.qty_step):
         return _reject(order, "qty_off_step")
     if perp:
-        return _validate_perp(order, inst, ref_price, portfolio)
+        return _validate_perp(order, inst, ref_price, portfolio, fee_bound)
     if order.type == OrderType.LIMIT:
         assert order.limit_price is not None
         p = order.limit_price
@@ -131,8 +152,11 @@ def validate_order(
     if order.side == Side.BUY:
         if order.reduce_only:
             return _reject(order, "reduce_only_increases")
-        rate = max(inst.maker_fee, inst.taker_fee, 0.0)
-        if qty * p * (1 + rate) > portfolio.available_cash + CASH_ABS_TOL:
+        if fee_bound is None:
+            need = qty * p * (1 + max(inst.maker_fee, inst.taker_fee, 0.0))
+        else:
+            need = qty * p + fee_bound(inst, order.side, qty * p)
+        if need > portfolio.available_cash + CASH_ABS_TOL:
             return _reject(order, "insufficient_cash")
     else:
         held = portfolio.position(order.symbol).qty
