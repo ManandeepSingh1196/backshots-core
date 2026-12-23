@@ -407,7 +407,11 @@ class BrokerSim:
         if order.side == Side.SELL:
             if qty > run.held[sym] + close_tolerance(run.held[sym], inst.qty_step):
                 return "insufficient_holdings_at_fill"
-            cash = run.cash["spot"] + (qty * price - (fee + charges))
+            paid = fee + charges
+            if self._charges is None:
+                cash = run.cash["spot"] + (qty * price - paid)
+            else:  # rounded as Portfolio.apply_fill rounds it (it takes any tax off event by event)
+                cash = run.cash["spot"] + qty * price - paid
             skip = run.sold.get(sym, 0.0)
             if self._tax is not None and self._lots is not None:
                 cash -= self._tax.sale_withholding(sym, qty, price, fee, self._lots, skip)
@@ -417,10 +421,15 @@ class BrokerSim:
             run.cash["spot"] = cash
             run.sold[sym] = skip + qty  # read only for withholding
         else:
-            cost = qty * price + fee + charges
-            if cost > run.cash["spot"] + CASH_ABS_TOL:
+            cost = qty * price + (fee + charges)
+            cash = run.cash["spot"] - cost
+            if self._charges is None:  # kept as it was: the two forms round differently
+                short = cost > run.cash["spot"] + CASH_ABS_TOL
+            else:  # as Portfolio.apply_fill checks it
+                short = cash < -CASH_ABS_TOL
+            if short:
                 return "insufficient_cash_at_fill"
-            run.cash["spot"] -= cost
+            run.cash["spot"] = cash
         return None
 
     def _settle_perp(

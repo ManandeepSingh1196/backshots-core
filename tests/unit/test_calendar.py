@@ -423,3 +423,33 @@ def test_window_at_the_last_dates_does_not_overflow() -> None:
     ts = [_utc(9999, 12, d, h) for d in (28, 29, 30) for h in (0, 1, 18, 19, 20, 21, 22, 23)]
     assert not _window_short(cfg, ts)
     assert _window_short(cfg, ts[1:])
+
+
+def test_tail_over_a_skipped_local_date() -> None:
+    # Apia skipped 2011-12-30 (UTC-10 -> UTC+14 at 10:00 UTC): Thursday 29's 18:00-02:00 session
+    # is 04:00-12:00 UTC on the 30th, and from 10:00 UTC the local date is already the 31st.
+    apia = SessionCalendar(ZoneInfo("Pacific/Apia"), {3: ((T(18), T(2)),)}, frozenset(), {})
+    days = [bar_day(apia, _utc(2011, 12, 30, h), "1h") for h in (3, 4, 9, 10, 11, 12)]
+    thu = D(2011, 12, 29)
+    assert days == [None, thu, thu, thu, thu, None]
+
+
+def test_bar_day_on_the_first_dates() -> None:
+    cal = SessionCalendar(ZoneInfo("UTC"), {0: ((T(9), T(17)),)}, frozenset(), {})
+    assert bar_day(cal, _utc(1, 1, 1, 10), "1h") == D(1, 1, 1)  # a Monday
+    assert bar_day(cal, _utc(1, 1, 1, 8), "1h") is None
+    assert bar_day(cal, _utc(1, 1, 2, 10), "1h") is None
+
+
+def test_window_ends_with_a_tail_that_outlasts_the_next_session() -> None:
+    # New York, clocks forward on 2025-03-09: Saturday's 22:00-02:30 is 03:00-07:30 UTC and
+    # Sunday's 03:00-03:15 is 07:00-07:15 UTC, so the last 15m bar is the tail's, at 07:15.
+    sets = ["run.start=2025-03-09", "run.end=2025-03-09", "run.timeframe=15m"]
+    sets += ["market.calendar.tz=America/New_York", 'market.calendar.sessions=["09:30-16:00"]']
+    sets.append(
+        'market.calendar.half_days={"2025-03-08"=["22:00-02:30"],"2025-03-09"=["03:00-03:15"]}'
+    )
+    cfg = load_config(None, ["run.strategy=buy_hold", *sets])
+    ts = [_utc(2025, 3, 9, 3) + k * dt.timedelta(minutes=15) for k in range(18)]  # .. 07:15
+    assert not _window_short(cfg, ts)
+    assert _window_short(cfg, ts[:-1])

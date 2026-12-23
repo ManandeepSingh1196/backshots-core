@@ -220,7 +220,8 @@ def bar_day(
 
     A 1d bar: daily_bar_day, if that is a trading day. An intraday bar: the date of the session
     it opens inside ([open, close)), looked for among those of its date in the calendar's
-    timezone, then among the previous date's (a tail after midnight).
+    timezone, then among those of the two dates before it (a tail after midnight; two, because a
+    zone that moves across the date line skips a date).
     `cache` keeps each day's sessions between calls."""
     if timeframe == "1d":
         d = daily_bar_day(calendar, ts)
@@ -228,7 +229,8 @@ def bar_day(
     local = ts.astimezone(calendar.tz).date()
     if cache is None:
         cache = {}
-    for d in (local, local - _DAY):
+    for n in range(local.toordinal(), max(local.toordinal() - 3, 0), -1):  # 1 is date.min
+        d = date.fromordinal(n)
         if d not in cache:
             cache[d] = calendar.sessions(d)
         if any(o <= ts < c for o, c in cache[d]):
