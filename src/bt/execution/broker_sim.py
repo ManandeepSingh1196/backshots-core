@@ -442,9 +442,12 @@ class BrokerSim:
         if run.shadow is None:
             # built-in models copy just their perp state; a plugin is deep-copied
             fork: Callable[[], TaxModel] | None = getattr(self._tax, "_fork", None)
-            tax, lots = (
-                copy.deepcopy((self._tax, self._lots)) if fork is None else (fork(), self._lots)
-            )
+            try:
+                tax, lots = (
+                    copy.deepcopy((self._tax, self._lots)) if fork is None else (fork(), self._lots)
+                )
+            except Exception:  # a plugin that cannot be copied keeps the running check only
+                return False
             payable = float(getattr(self._portfolio, "_tax_payable", 0.0))
             run.shadow = (tax, lots, _Wallet(run.wallet, payable))
         tax, lots, wallet = run.shadow

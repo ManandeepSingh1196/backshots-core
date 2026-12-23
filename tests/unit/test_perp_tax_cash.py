@@ -5,6 +5,7 @@ leverage 1, so margin == notional.
 """
 
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 
 import pytest
 
@@ -23,7 +24,7 @@ from bt.core.types import (
     Side,
     Step,
 )
-from bt.costs.tax import load_tax_plugin
+from bt.costs.tax import NoTax, load_tax_plugin
 from bt.engine import loop
 from bt.execution.broker_sim import BrokerSim
 from bt.execution.fees import VenueFees
@@ -197,3 +198,17 @@ def test_a_tax_event_that_takes_nothing_is_fine_on_a_wallet_funding_emptied() ->
     )  # pyright: ignore[reportPrivateUsage]
     assert rig.available == pytest.approx(-50.0, abs=1e-9)
     assert [e.tax for e in rig.log.taxes()] == [0.0, 0.0]
+
+
+class Uncopyable(NoTax):
+    def __init__(self) -> None:
+        self.lock = Lock()  # deepcopy raises TypeError
+
+
+def test_a_tax_model_that_cannot_be_copied_still_runs() -> None:
+    rig = Rig(Uncopyable())
+    long_a(rig)
+    filled = rig.step(
+        [order("close", "A", Side.SELL, 1.0), order("open", "B", Side.BUY, 20.0)], a_at_200(), 10.0
+    )
+    assert filled == ["close", "open"]
