@@ -407,3 +407,19 @@ def test_window_covers_a_session_that_opened_two_local_dates_before() -> None:
     ts = [_utc(2025, 1, 7, h) for h in range(24) if h != 10]
     assert not _window_short(cfg, ts)
     assert _window_short(cfg, ts[10:])
+
+
+def test_window_at_the_first_dates_does_not_overflow() -> None:
+    sets = ["run.start=0001-01-02", "run.end=0001-01-02", "market.calendar.tz=UTC"]
+    sets.append('market.calendar.sessions=["09:30-16:00"]')
+    assert not _short(sets, range(10, 16), (1, 1, 2))
+    assert _short(sets, range(11, 16), (1, 1, 2))
+
+
+def test_window_at_the_last_dates_does_not_overflow() -> None:
+    sets = ["run.start=9999-12-28", "run.end=9999-12-30", "market.calendar.tz=UTC"]
+    sets.append('market.calendar.sessions=["18:00-02:00"]')
+    cfg = load_config(None, ["run.strategy=buy_hold", "run.timeframe=1h", *sets])
+    ts = [_utc(9999, 12, d, h) for d in (28, 29, 30) for h in (0, 1, 18, 19, 20, 21, 22, 23)]
+    assert not _window_short(cfg, ts)
+    assert _window_short(cfg, ts[1:])
