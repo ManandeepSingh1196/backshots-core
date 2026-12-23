@@ -515,7 +515,8 @@ def _window_short(config: RunConfig, ts: Sequence[datetime]) -> bool:
     delta = TIMEFRAME_DELTA[run.timeframe]
     lo, hi = _midnight(run.start), _midnight(run.end) + _DAY
     edges: list[tuple[datetime, datetime]] = []
-    for k in range(-1, (run.end - run.start).days + 2):
+    # from two dates back: a session past midnight can reach a UTC window that late (UTC-12)
+    for k in range(-2, (run.end - run.start).days + 2):
         for o, c in cal.sessions(run.start + timedelta(days=k)):
             first, last = _ceil(max(o, lo), delta), _floor(min(c, hi) - _MICRO, delta)
             if first <= last:
